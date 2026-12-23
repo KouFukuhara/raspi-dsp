@@ -1048,15 +1048,61 @@ $('hat-start').onclick=async()=>{
         const options={targets:hatSelectedTargets(),target_revision:hatOptions?.revision,snr_mode:$('hat-snr-mode').value,layout:$('hat-layout').value,
             engine_confirmed:true,fir:filterMode!=='iir',fir_only:filterMode==='fir',timing:$('hat-timing').checked,
             electrical_diagnostics:true,compare_filters:filterMode==='compare',crossover:$('hat-cross-mode').value!=='off',diagnostic_optimization:$('hat-diagnostic-optimization').checked};
+        options.virtual_design=!$('hat-delay-manual').checked&&!$('hat-peq-manual').checked&&$('hat-cross-mode').value!=='manual';
         if(budget)options.multipoint_budget=budget;
         if($('hat-cross-mode').value==='manual') options.crossover_trial={frequency_hz:Number($('hat-cross-frequency').value),family:$('hat-cross-family').value,order:Number($('hat-cross-order').value)};
         if(options.crossover&&$('hat-delay-manual').checked){options.manual_delays=readManualDelays();options.manual_output_adjustments=readManualAdjustments();}
         if($('hat-peq-manual').checked){if(options.fir_only)throw Error('手動PEQにはIIR方式を選択してください');options.manual_filters=readManualPEQ();}
-        const result=await api('/api/hat/start',{confirmed:true,combined_confirmed:true,loopback_confirmed:true,revision:hatRevision,options});
+        const result=await api('/api/hat/start',{confirmed:true,combined_confirmed:true,loopback_confirmed:true,revision:hatRevision,options},120000);
         hatToken=result.token;sessionStorage.setItem('raspi-hat-token',hatToken);
         sendHatHeartbeat();
         hatRunning=true;$('hat-confirm').checked=false;$('hat-combined-confirm').checked=false;$('hat-engine-confirm').checked=false;
     }catch(e){$('hat-measure-status').textContent=e.message;}
+};
+async function refreshOfflineSources(){
+    const select=$('hat-offline-source'), old=select.value;
+    try{
+        const sources=await api('/api/hat/offline-sources');
+        select.replaceChildren(...sources.map(row=>new Option(new Date(row.created_at*1000).toLocaleString()+' · '+row.positions.join(' / ')+' · '+row.id.slice(0,8),row.id)));
+        if(sources.some(row=>row.id===old))select.value=old;
+        $('hat-offline-start').disabled=!sources.length||hatRunning;
+        $('hat-offline-status').textContent=sources.length?'基準Aを選択できます':'現在の設定に対応する基準Aがありません';
+    }catch(error){$('hat-offline-status').textContent=error.message;}
+}
+function renderOfflinePrediction(report,container=$('hat-offline-results')){
+    container.replaceChildren();
+    container.append(node('p','予測候補 · '+(report.selected||'有効候補なし')+' · 実機検証待ち'));
+    const table=node('table');const header=node('tr');for(const text of ['方式','独立反復の改善量','判定'])header.append(node('th',text));table.append(header);
+    for(const [kind,mode] of Object.entries(report.modes||{})){
+        const row=node('tr');for(const text of [kind.toUpperCase(),Number(mode.score_db).toFixed(2)+' dB',mode.reason])row.append(node('td',text));table.append(row);
+    }
+    container.append(table);
+    if(report.coherent_search)container.append(node('p','クロスオーバー・位相・遅延：'+report.coherent_search.reason));
+    const selected=report.modes?.[report.selected];
+    if(selected){
+        const table=node('table');const header=node('tr');
+        for(const text of ['出力','基準A','予測後（独立反復）'])header.append(node('th',text));table.append(header);
+        for(const [output,row] of Object.entries(selected.outputs||{})){
+            const name=hatConfig?.outputs?.find(r=>r.id===output)?.name||output;
+            const tr=node('tr');for(const value of [name,row.validation_before_db[0].toFixed(2)+' dB',row.validation_after_db[0].toFixed(2)+' dB'])tr.append(node('td',value));table.append(tr);
+        }
+        container.append(table);
+    }
+    const download=node('button','予測結果を保存');download.className='secondary';
+    download.onclick=()=>downloadHatJson(report,'virtual-design-'+report.created_date+'-'+report.id.slice(0,8)+'.json');
+    container.append(download);
+}
+$('hat-offline-refresh').onclick=refreshOfflineSources;
+$('hat-offline-design').addEventListener('toggle',()=>{if($('hat-offline-design').open)refreshOfflineSources();});
+$('hat-offline-start').onclick=async()=>{
+    const button=$('hat-offline-start');button.disabled=true;
+    $('hat-offline-status').textContent='基準Aから候補を探索しています';
+    try{
+        const report=await api('/api/hat/offline-design',{revision:hatRevision,target_revision:hatOptions.revision,targets:hatSelectedTargets(),id:$('hat-offline-source').value},120000);
+        renderOfflinePrediction(report);
+        $('hat-offline-status').textContent='仮想比較完了（実機未適用）';
+    }catch(error){$('hat-offline-status').textContent=error.message;}
+    finally{button.disabled=hatRunning||!$('hat-offline-source').value;}
 };
 $('hat-stop').onclick=()=>api('/api/stop',{});
 $('hat-position-resume').onclick=async()=>{
@@ -1215,7 +1261,7 @@ function renderHatResults(report){
     const groups=points.length?points.flatMap(point=>point.groups.map(group=>({...group,name:hatPositionName(point.position)+' · '+group.name}))):report?.combined?.groups||[];
     const initial=(report?.initial_positions||[]).flatMap(point=>point.outputs.map(row=>({...row,name:hatPositionName(point.position)+' · '+row.name+' 初期A'})));
     const rows=[...individual,...groups,...initial];
-    const key=JSON.stringify([rows,report?.multipoint,report?.combined?.accepted,report?.selected_filters,report?.selected_firs,report?.selected_delays,report?.timing,report?.crossover,report?.phase,report?.filter_comparison,report?.multipoint_modes,report?.multipoint_feedback,report?.target_search,report?.pure_fir_comparison,report?.options?.target_name]);
+    const key=JSON.stringify([rows,report?.multipoint,report?.combined?.accepted,report?.selected_filters,report?.selected_firs,report?.selected_delays,report?.timing,report?.crossover,report?.phase,report?.filter_comparison,report?.multipoint_modes,report?.multipoint_feedback,report?.target_search,report?.pure_fir_comparison,report?.options?.target_name,report?.virtual_design]);
     if(key===hatResultKey)return;
     hatResultKey=key;
     const results=$('hat-results');results.replaceChildren();
@@ -1225,6 +1271,7 @@ function renderHatResults(report){
         if(cross)setCrossFields(cross);
         renderDesignFields(report);
     }
+    if(report?.virtual_design){const preview=node('div');preview.className='design-setup';renderOfflinePrediction(report.virtual_design,preview);results.append(preview);}
     if(!rows.length)return;
     let min=0,max=0;
     for(const row of rows)for(const curve of [row.before,row.after,row.target])for(const value of curve||[]){

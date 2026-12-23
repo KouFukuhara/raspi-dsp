@@ -77,6 +77,23 @@ def search_options(config, rows, options=None):
     return options
 
 
+def search_plans(config, rows):
+    """Explicit crossover domains; additional approved drivers may add domains."""
+    configured=config['hat_workflow'].get('crossover_searches')
+    if configured is None:
+        return [search_options(config,rows)]
+    if not isinstance(configured,list) or not 1<=len(configured)<=3:
+        raise ValueError('クロスオーバー探索グループ数不正')
+    plans=[search_options(config,rows,entry) for entry in configured]
+    pairs=set()
+    for plan in plans:
+        for output,direction in [(o,'highpass') for o in plan['high_outputs']]+[(o,'lowpass') for o in plan['low_outputs']]:
+            if (output,direction) in pairs:
+                raise ValueError('クロスオーバー探索グループの方向重複')
+            pairs.add((output,direction))
+    return plans
+
+
 def candidate_config(config, trial, options):
     result = deepcopy(config)
     for row in result['outputs']:

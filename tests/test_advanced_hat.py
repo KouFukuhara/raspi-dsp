@@ -67,6 +67,28 @@ class AdvancedHatTest(unittest.TestCase):
             self.assertFalse(np.any(output[:,1:]))
             self.assertLessEqual(np.max(abs(output)),10**(self.row['measurement_max_dbfs']/20))
 
+    def test_independent_wideband_reference_with_low_frequency_target(self):
+        from script.raspi_drc import reference_measurement as ref
+        frames,target,marker,p1,p2=ref.reference_frames((1000,8000),(30,160),4,-25,-25)
+        self.assertFalse(np.any(frames[:,0]*frames[:,1]))
+        self.assertFalse(np.any(target[:5*core.FS]))
+        recorded=np.pad(frames[:,0],(2400,3000))+np.pad(frames[:,1],(2592,2808))
+        recorded=np.interp(np.arange(len(recorded))/1.00004,np.arange(len(recorded)),recorded)
+        options=self.hw['advanced'];quality=dict(self.config['quality'],allow_partial_band=True,full_band_measurement=True)
+        result=ref.alignment(recorded,marker,p1,p2,options,quality)
+        self.assertAlmostEqual(result['drift_ppm'],40,delta=2)
+        self.assertAlmostEqual(result['reference_arrivals'][0],(p1*core.FS+2400)*1.00004,delta=2)
+        magnitude,valid,transfer,phase,info=ref.analyze(recorded,target,marker,p1,p2,(30,160),4,
+            (np.array([20.,20000.]),np.zeros(2)),quality,options)
+        frequency=core.GRID[np.argmin(abs(core.GRID-80))]
+        index=np.argmin(abs(core.GRID-80))
+        expected=-2*np.pi*frequency*192/core.FS
+        self.assertTrue(valid[index])
+        self.assertTrue(phase[index])
+        self.assertAlmostEqual(float(np.angle(transfer[index]*np.exp(-1j*expected))),0,delta=.2)
+        with self.assertRaises(core.QualityError):
+            ref.alignment(np.zeros_like(recorded),marker,p1,p2,options,quality)
+
     def test_acoustic_reference_with_independent_clock(self):
         marker=core.sweep(500,6000,.45,-30,.025)
         positions=[2,4,6,8,10]

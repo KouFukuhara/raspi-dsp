@@ -124,7 +124,7 @@ def analyze_short(y, tone, start):
     return info
 
 
-def analyze(x,y,marker,p1,p2,lo,hi,duration,cal,q,*, timing=None):
+def analyze(x,y,marker,p1,p2,lo,hi,duration,cal,q,*, timing=None, alignment=None):
     if not np.isfinite(y).all():
         raise ValueError('録音に不正値')
     peak = float(np.max(abs(y)))
@@ -134,7 +134,12 @@ def analyze(x,y,marker,p1,p2,lo,hi,duration,cal,q,*, timing=None):
     if peak>=.98:
         raise QualityError('録音クリップ', **info)
     try:
-        a,c1,s1=locate(y,marker,p1); b,c2,s2=locate(y,marker,p2)
+        if alignment is None:
+            a,c1,s1=locate(y,marker,p1); b,c2,s2=locate(y,marker,p2)
+        else:
+            a,b=alignment['reference_arrivals']
+            c1,c2=alignment['reference_correlations']
+            s1=s2=alignment['reference_polarity']
     except ValueError as e:
         raise QualityError(str(e), **info) from e
     scale=(b-a)/((p2-p1)*FS); ppm=(scale-1)*1e6

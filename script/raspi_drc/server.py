@@ -516,6 +516,27 @@ class Handler(BaseHTTPRequestHandler):
                 self.json({'error': str(error)}, 400)
         elif self.path == '/api/hat/slots':
             self.json(hat_profile.slots())
+        elif self.path == '/api/hat/offline-sources':
+            config = load()
+            rows=active_outputs(config)
+            sources=[]
+            for folder in (RUNS_DIR/'hat_measurement').glob('*/initial-positions'):
+                try:
+                    run=hat_profile.directory(folder.parent.name)
+                    conditions=hat_profile.read(run/'conditions.json')
+                    if conditions.get('settings_hash')!=fingerprint(config):
+                        continue
+                    positions=[]
+                    for point in folder.iterdir():
+                        if point.is_dir() and all((point/f'ch{r["physical_channel"]}'/'A-configuration.json').is_file()
+                            and all(any((point/f'ch{r["physical_channel"]}').glob(f'A-{i}*.npz'))
+                                    for i in range(1,config['measurement']['repeats']+1)) for r in rows):
+                            positions.append(point.name)
+                    if positions:
+                        sources.append(dict(id=run.name,positions=sorted(positions),created_at=run.stat().st_mtime))
+                except (OSError,ValueError,KeyError,TypeError):
+                    continue
+            self.json(sorted(sources,key=lambda row:row['created_at'],reverse=True))
         elif self.path == '/api/hat/history':
             self.json(hat_profile.history())
         elif urlsplit(self.path).path == '/api/hat/report-html':
@@ -922,6 +943,23 @@ class Handler(BaseHTTPRequestHandler):
                             raise
                         finally:
                             client.close()
+                elif self.path == '/api/hat/offline-design':
+                    if running:
+                        raise ValueError('測定・適用ジョブの終了を待ってください')
+                    from .virtual_design import from_run
+                    config=load()
+                    settings_hash=fingerprint(config)
+                    if body.get('revision')!=settings_hash:
+                        raise ValueError('設定が変更されました。再確認してください')
+                    available=hat_design_options(config)
+                    if body.get('target_revision')!=available['revision']:
+                        raise ValueError('ターゲット設定が変更されました')
+                    target=hat_target_selection(body.get('targets',['standard']),available)
+                    config['target_points']=target['target_points']
+                    source=hat_profile.directory(body['id'])
+                    prediction=from_run(source,config,settings_hash=settings_hash)
+                    self.json(prediction)
+                    return
                 elif self.path == '/api/hat/start':
                     if body.get('confirmed') is not True:
                         raise ValueError('車載測定条件の承認が必要です')
@@ -951,7 +989,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError('ターゲット設定が変更されました。再確認してください')
                     target = hat_target_selection(options.get('targets', [options.get('target', 'standard')]), available)
                     mode = options.get('snr_mode',config['quality']['snr_mode'])
-                    if mode not in ('quiet','engine_running') or any(type(options.get(key,False)) is not bool for key in ('fir','fir_only','timing','crossover','compare_filters','diagnostic_optimization','electrical_diagnostics')) or options.get('fir_only') and not options.get('fir'):
+                    if mode not in ('quiet','engine_running') or any(type(options.get(key,False)) is not bool for key in ('fir','fir_only','timing','crossover','compare_filters','diagnostic_optimization','electrical_diagnostics','virtual_design')) or options.get('fir_only') and not options.get('fir'):
                         raise ValueError('測定・高度補正条件不正')
                     if (options.get('fir') or options.get('timing')) and not available['advanced']:
                         raise ValueError('高度補正設定がありません')
@@ -989,6 +1027,10 @@ class Handler(BaseHTTPRequestHandler):
                                    fir=options.get('fir',False),fir_only=options.get('fir_only',False),timing=options.get('timing',False),
                                    crossover=options.get('crossover',False),crossover_plan=crossover_plan,
                                    compare_filters=options.get('compare_filters',False))
+                    if raw_options.get('virtual_design'):
+                        if diagnostic_request is not None or not options['compare_filters'] or requested_manual_filters is not None or manual_delays is not None or manual_adjustments is not None or crossover_trial is not None:
+                            raise ValueError('仮想自動補正は個別手動指定と併用できません')
+                        options['virtual_design']=True
                     if manual_delays is not None:
                         options['manual_delays']=manual_delays
                     if manual_adjustments is not None:
@@ -1019,6 +1061,12 @@ class Handler(BaseHTTPRequestHandler):
                             diagnostics.request(config,'loopback',output,adc)
                         options['electrical_diagnostics'] = True
                         options['diagnostics_revision'] = fingerprint(available['diagnostics'])
+                    if raw_options.get('electrical_source_run') is not None:
+                        from .hat_workflow import saved_electrical_diagnostics
+                        if raw_options.get('electrical_diagnostics') or raw_options.get('retry_from') is not None:
+                            raise ValueError('電気診断条件の重複')
+                        saved_electrical_diagnostics(config,raw_options['electrical_source_run'])
+                        options['electrical_source_run']=raw_options['electrical_source_run']
                     if raw_options.get('retry_from') is not None:
                         from .hat_workflow import measurement_budget
                         options['retry_from'] = raw_options['retry_from']

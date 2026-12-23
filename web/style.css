@@ -51,3 +51,8 @@ header a{color:#abb9c8;font-size:13px;text-decoration:none}header a:hover{color:
 [hidden] { display: none !important; }
 #source-control #hat-mode { margin-top: 1rem; }
 #hat-progress-grid article { padding: .75rem; border: 1px solid var(--border, #344452); border-radius: .5rem; }
+
+#hat-offline-design,#hat-crossover-editor { margin: 14px 0; padding: 12px; border: 1px solid #3d4b59; border-radius: 8px; min-width: 0; }
+#hat-offline-design summary,#hat-crossover-editor summary,#hat-acoustic-diagnostic summary { cursor: pointer; font-weight: 600; }
+#hat-offline-design[open] summary,#hat-crossover-editor[open] summary,#hat-acoustic-diagnostic[open] summary { margin-bottom: 12px; }
+#hat-offline-results table { width: 100%; margin: 12px 0; }

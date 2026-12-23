@@ -424,6 +424,22 @@ class HatWorkflowTest(unittest.TestCase):
                     self.assertTrue((destination/'positions'/position/'combined-all'/f'{label}-1.npz').exists())
             self.assertTrue(self.client.muted)
 
+    def test_virtual_design_measures_only_ranked_family(self):
+        self.config['outputs'][2].update(enabled=False, muted=True)
+        self.hw['max_iterations'] = 1
+        with tempfile.TemporaryDirectory() as folder:
+            destination=self.run_worker(Path(folder),lambda:None,
+                lambda probe,*args:self.capture(probe,*args),
+                options=dict(layout='single',fir=True,compare_filters=True,virtual_design=True))
+            report=hat_profile.read(destination/'report.json')
+            self.assertTrue(report['virtual_design']['predicted'])
+            self.assertTrue(report['complete'])
+            measured=[kind for kind,row in report['multipoint_modes'].items() if row.get('complete')]
+            self.assertEqual(len(measured),1)
+            self.assertEqual(measured[0],report['virtual_design']['selected'])
+            self.assertTrue(self.client.muted)
+            self.assertTrue((destination/'virtual-design'/'model.npz').is_file())
+
     def test_multipoint_mode_ranking_and_legacy_grid(self):
         frequencies=hat.core.GRID[(hat.core.GRID>=200)&(hat.core.GRID<=2000)]
         def result(after):

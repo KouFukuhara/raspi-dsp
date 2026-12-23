@@ -33,6 +33,15 @@ def render(report, run_id, created_date=''):
     phase = report.get('phase', {}).get('mimo_prediction')
     phase_note = '' if not phase else f"相対MIMO予測誤差：{phase['relative_error_before']:.3f} → {phase['relative_error_after']:.3f}"
 
+    prediction = report.get('virtual_design')
+    prediction_html = ''
+    if prediction:
+        prediction_html=('<h2>仮想比較（独立反復・予測）</h2><p>'+escape(str(prediction.get('selected') or '候補なし'))+'</p>')
+        prediction_html+='<table><tr><th>方式</th><th>平均予測改善量</th><th>判定</th></tr>'
+        for name,mode in prediction['modes'].items():
+            prediction_html+='<tr>'+''.join('<td>'+escape(str(v))+'</td>' for v in
+                (name,f"{mode['score_db']:.2f} dB",mode['reason']))+'</tr>'
+        prediction_html+='</table><p>'+escape(prediction.get('coherent_search',{}).get('reason',''))+'</p>'
     table = ['<tr><th>出力</th><th>PEQ</th><th>FIR</th><th>遅延</th><th>クロスオーバー</th></tr>']
     for output, filters in selected_filters.items():
         peq = ' / '.join(f"{f['frequency_hz']} Hz {f['gain_db']} dB Q {f['q']}" for f in filters) or '—'
@@ -90,7 +99,7 @@ def render(report, run_id, created_date=''):
     return ('<!doctype html><html lang="ja"><meta charset="utf-8"><title>車載フィルターレポート</title>'
             '<style>body{font:16px system-ui;max-width:1100px;margin:24px auto;padding:12px}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:7px;text-align:left}svg{width:100%;height:auto}ul{columns:2}</style>'
             '<h1>車載フィルターレポート</h1><p>'+escape(created_date+' / '+run_id)+'</p><p>選択方式 '+escape(selected)+'</p>'
-            '<h2>フィルター設定</h2><p>'+escape(target_note)+'</p><p>'+escape(phase_note)+'</p><table>'+''.join(table)+'</table>'
+            +prediction_html+'<h2>フィルター設定</h2><p>'+escape(target_note)+'</p><p>'+escape(phase_note)+'</p><table>'+''.join(table)+'</table>'
             '<h2>補正前後の実測比較（Hz / dB）</h2><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 380">'+''.join(svg)+'</svg>'
             '<p>青：基準A、赤：候補実測B、灰：ターゲット。線の欠落は有効帯域外。</p><details><summary>系列一覧</summary><ul>'+''.join(legend)+'</ul></details>'
             '<h2>音響・電気測定</h2><p>'+escape(report.get('spl_reference_status',''))+'</p><ul>'+''.join('<li>'+escape(line)+'</li>' for line in diagnostics)+'</ul>'
