@@ -1,6 +1,8 @@
 """Attenuated startup and muted shutdown for CamillaDSP."""
 import argparse
 import json
+import signal
+import threading
 import time
 from pathlib import Path
 
@@ -185,7 +187,9 @@ def main():
     parser.add_argument('phase', choices=('start', 'stop', 'hat-boot'))
     args = parser.parse_args()
     if args.phase == 'hat-boot':
-        hat_boot()
+        cancel = threading.Event()
+        signal.signal(signal.SIGTERM, lambda *_: cancel.set())
+        hat_boot(cancel=cancel)
         return
     client = None
     deadline = time.monotonic()+20
