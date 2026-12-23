@@ -47,7 +47,9 @@ def hat_design_options(config):
     except (ValueError, KeyError, TypeError, OSError):
         crossover_plan = None
     diagnostic_options=diagnostics.settings()
-    return dict(targets=targets, target_limits=limits, revision=fingerprint([targets,limits,crossover_plan,diagnostic_options]), diagnostics=diagnostic_options,
+    from .hat_workflow import multipoint_comparison_settings
+    multi_budget = multipoint_comparison_settings()
+    return dict(multipoint_budget=multi_budget,targets=targets, target_limits=limits, revision=fingerprint([targets,limits,crossover_plan,diagnostic_options,multi_budget]), diagnostics=diagnostic_options,
                 spl_reference_registered=diagnostics.spl_reference_path().is_file(), snr_mode=config['quality']['snr_mode'],
                 crossover=crossover_plan,
                 advanced=config['hat_workflow'].get('advanced'), positions=measurement_positions(config))
@@ -502,6 +504,18 @@ class Handler(BaseHTTPRequestHandler):
             self.json(hat_profile.slots())
         elif self.path == '/api/hat/history':
             self.json(hat_profile.history())
+        elif urlsplit(self.path).path == '/api/hat/report-html':
+            try:
+                from .hat_report import render
+                params = parse_qs(urlsplit(self.path).query, max_num_fields=1)
+                destination = hat_profile.directory(params['id'][0])
+                report = hat_profile.read(destination/'report.json')
+                manifest = destination/'manifest.json'
+                created = hat_profile.read(manifest).get('created_date','') if manifest.is_file() else ''
+                payload = render(report, destination.name, created)
+                self.send_bytes(payload.encode('utf-8'), 'text/html; charset=utf-8')
+            except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+                self.json({'error': str(error)}, 400)
         elif urlsplit(self.path).path == '/api/hat/report':
             try:
                 params = parse_qs(urlsplit(self.path).query, max_num_fields=1)
@@ -914,14 +928,12 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError('ターゲット設定が変更されました。再確認してください')
                     target = hat_target_selection(options.get('targets', [options.get('target', 'standard')]), available)
                     mode = options.get('snr_mode',config['quality']['snr_mode'])
-                    if mode not in ('quiet','engine_running') or any(type(options.get(key,False)) is not bool for key in ('fir','fir_only','timing','crossover','compare_filters','diagnostic_optimization')) or options.get('fir_only') and not options.get('fir'):
+                    if mode not in ('quiet','engine_running') or any(type(options.get(key,False)) is not bool for key in ('fir','fir_only','timing','crossover','compare_filters','diagnostic_optimization','electrical_diagnostics')) or options.get('fir_only') and not options.get('fir'):
                         raise ValueError('測定・高度補正条件不正')
                     if (options.get('fir') or options.get('timing')) and not available['advanced']:
                         raise ValueError('高度補正設定がありません')
                     layout = options.get('layout', 'single')
                     positions = selected_positions(config, layout)
-                    if len(positions)>1 and options.get('compare_filters'):
-                        raise ValueError('方式の自動比較は固定1点で使用してください')
                     if options.get('timing') and (len(active_outputs(config))<2 or not config['hat_workflow'].get('combined_measurement_groups')):
                         raise ValueError('時間補正には複数出力の合成測定が必要です')
                     crossover_plan = None
@@ -976,6 +988,18 @@ class Handler(BaseHTTPRequestHandler):
                         options['diagnostic_optimization']=True
                         options['diagnostics_revision']=fingerprint(available['diagnostics'])
 
+                    if raw_options.get('electrical_diagnostics'):
+                        from . import diagnostics
+                        if body.get('loopback_confirmed') is not True or diagnostic_request is not None:
+                            raise ValueError('専用ループバック配線と測定の確認が必要です')
+                        for output, adc in diagnostics.LOOPBACK_PORTS.items():
+                            diagnostics.request(config,'loopback',output,adc)
+                        options['electrical_diagnostics'] = True
+                        options['diagnostics_revision'] = fingerprint(available['diagnostics'])
+                    if raw_options.get('multipoint_budget') is not None:
+                        from .hat_workflow import measurement_budget
+                        options['multipoint_budget'] = raw_options['multipoint_budget']
+                        measurement_budget(config, options)
                     if not options['crossover']:
                         options.pop('crossover'); options.pop('crossover_plan',None)
                     if not options['compare_filters']:

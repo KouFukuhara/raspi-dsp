@@ -218,7 +218,7 @@ def tone_result(probe,row,frequency,level,d,config,cal,stem,spend,progress):
             result['thd_repeat_percent']=repeats
         # Distortion below the measured broadband noise floor cannot be resolved.
         noise_percent=100*core.rms(noise_samples)/max(signal_rms,1e-15)
-        result.update(valid=True,snr_db=snr,noise_floor_percent=noise_percent,
+        result.update(valid=True,snr_db=snr,recorded_rms_dbfs=float(core.db(core.rms(steady-np.mean(steady)))),noise_floor_percent=noise_percent,
                       thd_resolved=result['thd_percent']>noise_percent,thdn_basis='recorded')
     except (ValueError,core.QualityError) as error:
         result=dict(valid=False,reason=str(error))

@@ -3,7 +3,7 @@
   "sample_rate": 48000,
   "physical_inputs": 8,
   "physical_outputs": 8,
-  "source": "rca",
+  "source": "airplay",
   "airplay_capture_device": "hw:CARD=Loopback,DEV=1,SUBDEV=0",
   "input_channels": [
     1,

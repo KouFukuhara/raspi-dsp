@@ -170,3 +170,38 @@ def loopback_transfer(reference, recorded, rate, *, floor_db=-60):
     transfer=np.zeros_like(X)
     transfer[valid]=Y[valid]/X[valid]
     return np.fft.rfftfreq(len(x),1/rate),transfer,valid
+
+
+def regularized_relative_inverse(transfer, routing, *, regularization=.25, maximum_phase_deg=45., maximum_cut_db=6.):
+    """Bounded complex least-squares correction for a shared-reference model.
+
+    A solution is a prediction. It must be mapped to realizable filters and
+    verified acoustically before adoption.
+    """
+    transfer=np.asarray(transfer,dtype=complex)
+    routing=np.asarray(routing,dtype=float)
+    if transfer.ndim!=3 or routing.ndim!=2 or transfer.shape[1]!=routing.shape[0] or not (
+            np.isfinite(transfer).all() and np.isfinite(routing).all() and regularization>0):
+        raise ValueError('相対MIMOモデルの条件不正')
+    outputs=transfer.shape[1]
+    identity=np.eye(outputs)
+    corrections=np.ones((outputs,transfer.shape[2]),dtype=complex)
+    before,after=[],[]
+    for index in range(transfer.shape[2]):
+        matrix=(transfer[:,:,index][:,:,None]*routing[None,:,:]).transpose(0,2,1).reshape(-1,outputs)
+        original=matrix@np.ones(outputs)
+        desired=np.sum(abs(matrix),axis=1)*np.exp(1j*np.angle(original))
+        scale=max(float(np.max(abs(matrix))),1e-12)
+        design=np.vstack((matrix/scale,np.sqrt(regularization)*identity))
+        wanted=np.r_[desired/scale,np.sqrt(regularization)*np.ones(outputs)]
+        solution=np.linalg.lstsq(design,wanted,rcond=None)[0]
+        solution=np.clip(abs(solution),10**(-maximum_cut_db/20),1)*np.exp(
+            1j*np.clip(np.angle(solution),-np.deg2rad(maximum_phase_deg),np.deg2rad(maximum_phase_deg)))
+        old_error=np.linalg.norm(original-desired)
+        new_error=np.linalg.norm(matrix@solution-desired)
+        if new_error<old_error:
+            corrections[:,index]=solution
+        before.append(float(old_error))
+        after.append(float(min(old_error,new_error)))
+    return corrections,dict(relative_error_before=float(np.sqrt(np.mean(np.square(before)))),
+                            relative_error_after=float(np.sqrt(np.mean(np.square(after)))))

@@ -57,8 +57,8 @@ def validate_fir(config, row, coefficients, peq=()):
 
 
 def design_fir(config, row, result, *, phase="minimum"):
-    """Fit cuts to the measured residual; linear mode is an offline design candidate."""
-    if phase not in ("minimum","linear"):
+    """Fit bounded residual magnitude for minimum, linear, or mixed phase."""
+    if phase not in ("minimum","linear","mixed"):
         raise ValueError("FIR位相方式不正")
     options = config['hat_workflow']['advanced']
     freqs = np.asarray(result['frequency_hz'])
@@ -93,8 +93,18 @@ def design_fir(config, row, result, *, phase="minimum"):
         # An odd effective length avoids an obligatory Nyquist zero. The final
         # zero pads the coefficient file to the existing configured tap count.
         center=(options['fir_taps']-2)//2
-        zero_phase=np.fft.fftshift(np.fft.irfft(10**(desired/20),nfft))
-        impulse=np.r_[zero_phase[nfft//2-center:nfft//2+center+1]*np.hanning(2*center+1),0.]
+        spectrum = 10**(desired/20)
+        if phase == 'mixed':
+            # A halfway phase blend of the minimum- and linear-phase responses.
+            # The common causal shift is identical to the linear-phase design.
+            cepstrum = np.fft.irfft(desired*np.log(10)/20, nfft)
+            causal = np.zeros_like(cepstrum)
+            causal[0] = cepstrum[0]
+            causal[1:nfft//2] = 2*cepstrum[1:nfft//2]
+            causal[nfft//2] = cepstrum[nfft//2]
+            spectrum = spectrum*np.exp(.5j*np.fft.rfft(causal).imag)
+        centered = np.fft.fftshift(np.fft.irfft(spectrum,nfft))
+        impulse=np.r_[centered[nfft//2-center:nfft//2+center+1]*np.hanning(2*center+1),0.]
     impulse /= max(1., float(np.max(abs(np.fft.rfft(impulse,nfft)))))
     identity = np.zeros(len(impulse));identity[center]=1
     # Truncation and the existing PEQ can consume the available cut/edge margin.

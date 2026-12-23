@@ -81,6 +81,9 @@ class CrossoverTest(unittest.TestCase):
         transfer[:,1]=-1
         routes=np.ones((2,1))
         np.testing.assert_allclose(acoustics.coherent_sum(transfer,routes,f),0)
+        inverse,score=acoustics.regularized_relative_inverse(transfer,routes)
+        self.assertLessEqual(np.max(abs(inverse)),1.000001)
+        self.assertLessEqual(score['relative_error_after'],score['relative_error_before'])
         predicted=acoustics.coherent_sum(transfer,routes,f,delays={1:300})
         self.assertAlmostEqual(abs(predicted[0,0,0]),2)
         t=np.arange(48000)/48000
@@ -109,6 +112,10 @@ class CrossoverTest(unittest.TestCase):
         coeff=advanced.design_fir(self.config,self.rows[0],result,phase='linear')
         self.assertIsNotNone(coeff)
         np.testing.assert_allclose(coeff[:-1],coeff[-2::-1],atol=1e-12)
+        mixed=advanced.design_fir(self.config,self.rows[0],result,phase='mixed')
+        self.assertIsNotNone(mixed)
+        advanced.validate_fir(self.config,self.rows[0],mixed)
+        self.assertFalse(np.allclose(mixed,coeff))
         self.assertAlmostEqual(acoustics.calibrated_spl(np.full(100,.1),reference_rms_dbfs=-20,reference_spl_db=94),94)
         x=np.random.default_rng(42).normal(0,.1,48000)
         _,transfer,valid=acoustics.loopback_transfer(x,x*.5,48000)

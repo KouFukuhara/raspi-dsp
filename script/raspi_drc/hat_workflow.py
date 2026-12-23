@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import signal
 import socket
+import subprocess
 import time
 import uuid
 from datetime import date
@@ -22,7 +23,7 @@ from . import combined, advanced, crossover, diagnostics
 from .measurement import measure_repeats, output_plan
 from .model import atomic_json, fingerprint, load, number
 from .numerics import core
-from .paths import CALIBRATION_DIR, RUNS_DIR
+from .paths import CALIBRATION_DIR, CONFIG_DIR, RUNS_DIR
 from .usb_level_check import UsbProbe, require, FS
 from .usb_measurement import Monitor
 from .usb_trial import CamillaControl, TrialTransition
@@ -36,6 +37,25 @@ def measurement_positions(config):
                     for position in positions)
             and len(set(positions)) == len(positions), '測定位置の設定が不正です')
     return positions
+
+
+def multipoint_comparison_settings():
+    values = json.loads((CONFIG_DIR/'multipoint_comparison.json').read_text())
+    number(values['comparison_duration_s'], 2, 12, '方式比較スイープ時間')
+    number(values['max_total_signal_seconds'], 1, 1800, '累積測定時間')
+    number(values['max_job_seconds'], 1, 3600, 'ジョブ上限時間')
+    return values
+
+
+def measurement_budget(config, options):
+    hw = config['hat_workflow']
+    approved = options.get('multipoint_budget')
+    if approved is None:
+        return {key: hw[key] for key in ('max_total_signal_seconds','max_job_seconds')}
+    require(options.get('layout')=='multi' and options.get('compare_filters'), '多点方式比較専用の時間条件です')
+    expected = multipoint_comparison_settings()
+    require(approved == expected, '承認済み多点比較時間条件が変更されました')
+    return {key: expected[key] for key in ('max_total_signal_seconds','max_job_seconds')}
 
 
 def selected_positions(config, layout):
@@ -232,10 +252,8 @@ def resume_combined_group(config, folder, routes, details, weights, selected, be
                     and quality['peak_dbfs'] < config['measurement']['level_search']['mic_peak_max_dbfs'],
                     '合成再開元の出力・録音品質不正')
             with np.load(paths[0], allow_pickle=False) as data:
-                magnitude, valid = data['magnitude'], data['valid']
-                require(np.array_equal(data['frequency'], core.GRID) and magnitude.shape == valid.shape == core.GRID.shape
-                        and np.isfinite(magnitude).all() and valid.dtype == np.bool_
-                        and ranges(valid) == quality['valid_ranges_hz'], '合成再開元の測定データ不一致')
+                magnitude, valid = core.expand_measurement_grid(data['frequency'], data['magnitude'], data['valid'])
+                require(ranges(valid) == quality['valid_ranges_hz'], '合成再開元の測定データ不一致')
                 magnitudes.append(magnitude)
                 masks.append(valid)
                 qualities.append(quality)
@@ -248,7 +266,8 @@ def resume_combined_group(config, folder, routes, details, weights, selected, be
 
 def measure_combined(config, rows, playback_pair, best, confirmed_peaks, destination,
                      client, transition, monitor, calibration, spend, progress, record, firs=None, delays=None,
-                     paths=None, captured_groups=None, retry_measurement=None, resume_groups=None, crossover_changed=False):
+                     paths=None, captured_groups=None, retry_measurement=None, resume_groups=None, crossover_changed=False,
+                     candidate_captures=None):
     hw = config['hat_workflow']
     result = []
     duration = config['measurement']['duration_s']
@@ -281,7 +300,10 @@ def measure_combined(config, rows, playback_pair, best, confirmed_peaks, destina
         level = None
         captured = []
         deferred_reason = None
-        for label, route in zip(('A', 'B', 'A2'), (routes[0], routes[1], routes[0])):
+        labels = ['A', 'B', 'A2'] if candidate_captures is None else [
+            'A', *('B-'+kind for kind in candidate_captures), 'A2']
+        measurement_routes = [*routes, routes[0]]
+        for label, route in zip(labels, measurement_routes):
             progress('合成 '+label, output=name)
             check_microphone(hw)
             transition.switch(route, 'combined_measurement_muted')
@@ -315,7 +337,7 @@ def measure_combined(config, rows, playback_pair, best, confirmed_peaks, destina
                 check_microphone(hw)
                 recorded, peaks, predicted, _, trigger = probe.capture_signal(x, stem, lo, hi)
                 return recorded[trigger:,0], dict(output_peak_dbfs=peaks, predicted_peak_dbfs=predicted)
-            required_band = combined.baseline_band(config, selected, captured[0]) if captured and captured_groups is None else None
+            required_band = combined.baseline_band(config, selected, captured[0]) if captured and captured_groups is None and candidate_captures is None else None
             if required_band is not None and not required_band.any() and config['quality'].get('partial_band_retries') is None:
                 raise InsufficientBand('合成基準測定の連続有効帯域不足')
             if required_band is not None and not required_band.any():
@@ -328,6 +350,11 @@ def measure_combined(config, rows, playback_pair, best, confirmed_peaks, destina
         name_label = selected[0]['name'] if len(rows) == 1 else {'all':'全体（L+R）','left':'左系統','right':'右系統'}[name]
         metadata = dict(id=name, name=name_label,
                         outputs=list(weights), input_dbfs=level, **details)
+        if candidate_captures is not None:
+            for index, captures in enumerate(candidate_captures.values()):
+                captures[name] = (None, dict(metadata, reason=deferred_reason)) if deferred_reason else (
+                    [captured[0], captured[index+1], captured[-1]], metadata)
+            continue
         if deferred_reason is not None:
             if captured_groups is not None:
                 captured_groups[name] = (None, dict(metadata, reason=deferred_reason))
@@ -412,6 +439,102 @@ def compare_positions(config, rows, paths, recordings, best, firs, *, advanced_c
     accepted = all(point['accepted'] for point in points)
     return dict(points=points, complete=True, accepted=accepted,
                 reason='全測定位置で合成応答の改善を確認' if accepted else '全測定位置の改善基準を満たしません')
+
+
+def multipoint_mean_groups(points):
+    """Create a design reference from bins common to every physical position."""
+    by_group = {}
+    for point in points:
+        for group in point['groups']:
+            by_group.setdefault(group['id'], []).append(group)
+    result = []
+    for name, groups in by_group.items():
+        require(len(groups)==len(points) and all(g.get('baseline_drift_db') is not None for g in groups),
+                '全位置の残差設計用基準データ不足')
+        grid = np.asarray(core.GRID)
+        for group in groups:
+            grid = np.intersect1d(grid, group['frequency_hz'])
+        require(combined.trim_band(np.isin(core.GRID,grid)).any(), '全位置の残差設計用共通帯域不足')
+        indices = [np.searchsorted(group['frequency_hz'], grid) for group in groups]
+        row = dict(groups[0])
+        row['frequency_hz'] = grid.tolist()
+        for key in ('before','after','target'):
+            row[key] = np.mean([np.asarray(group[key])[index] for group,index in zip(groups,indices)],axis=0).tolist()
+        row['anchor_db'] = float(np.mean([g['anchor_db']-g['attenuation_db'] for g in groups]))
+        row['attenuation_db'] = 0.
+        row['baseline_drift_db'] = max(g['baseline_drift_db'] for g in groups)
+        result.append(row)
+    return result
+
+
+def search_target_curves(config, points):
+    """Rank small target-shape changes against the same measured response."""
+    groups=[group for point in points for group in point.get('groups',[]) if group.get('id')=='all' and group.get('frequency_hz')]
+    if not groups:
+        return []
+    grid=np.asarray(core.GRID)
+    for group in groups:
+        grid=np.intersect1d(grid,group['frequency_hz'])
+    if not combined.trim_band(np.isin(core.GRID,grid)).any():
+        return []
+    base=np.asarray(config['target_points'],dtype=float)
+    frequency=np.unique(np.r_[base[:,0],20.,100.,300.,3000.,10000.,20000.])
+    original=np.interp(np.log(frequency),np.log(base[:,0]),base[:,1])
+    curves=[]
+    for low, high in ((0,0),(-1,0),(1,0),(0,-1),(0,1),(-1,-1),(1,1)):
+        offset=np.interp(np.log(frequency),np.log([20,100,300,3000,10000,20000]),[low,low,0,0,high,high])
+        values=np.clip(original+offset,-12,12)
+        comparison=np.interp(np.log(grid),np.log(frequency),values)
+        err=[]
+        for group in groups:
+            index=np.searchsorted(group['frequency_hz'],grid)
+            err.append(core.rms(np.asarray(group['after'])[index]-comparison))
+        deviation=core.rms(values-original)
+        curves.append(dict(target_points=np.column_stack((frequency,values)).tolist(),low_db=low,high_db=high,
+            error_db=float(np.mean(err)),worst_error_db=float(max(err)),target_deviation_db=deviation,
+            score=float(np.mean(err)+.5*max(err)+deviation)))
+    return sorted(curves,key=lambda curve:curve['score'])
+
+
+def rank_multipoint_modes(results, config):
+    accepted = {kind: result for kind, result in results.items() if result.get('accepted')}
+    if not accepted:
+        return dict(selected='baseline', reason='全測定位置の改善基準を満たす方式なし')
+    if len(accepted) == 1:
+        return dict(selected=next(iter(accepted)), reason='全測定位置で合格した方式')
+    scores = {kind: [] for kind in accepted}
+    indexed = {kind: {(point['position'], group['id']): group
+                       for point in result['points'] for group in point['groups']}
+               for kind, result in accepted.items()}
+    common = set.intersection(*(set(groups) for groups in indexed.values()))
+    if not common:
+        return dict(selected='baseline', reason='方式間の共通測定経路不足')
+    for key in common:
+        grid = np.asarray(core.GRID)
+        for groups in indexed.values():
+            grid = np.intersect1d(grid, groups[key]['frequency_hz'])
+        if not combined.trim_band(np.isin(core.GRID, grid)).any():
+            return dict(selected='baseline', reason='方式間の共通有効帯域不足')
+        for kind, groups in indexed.items():
+            group = groups[key]
+            indices = np.searchsorted(group['frequency_hz'], grid)
+            target = np.asarray(group['target'])[indices]
+            scores[kind].append(core.rms(np.asarray(group['before'])[indices]-target) -
+                                core.rms(np.asarray(group['after'])[indices]-target))
+    for kind, result in accepted.items():
+        for point in result['points']:
+            balance = point.get('stereo_balance')
+            if balance is not None:
+                scores[kind].append(balance['before_db']-balance['after_db'])
+    means = {kind: float(np.mean(values)) for kind, values in scores.items()}
+    winner = max(means, key=means.get)
+    threshold = max(config['quality']['improvement_db'], max(group['baseline_drift_db']
+                    for groups in indexed.values() for group in groups.values()))
+    for kind in ('iir','fir','hybrid'):
+        if kind in means and means[winner]-means[kind] <= threshold:
+            winner = kind
+            break
+    return dict(selected=winner, reason='全位置・共通有効帯域の実測改善を比較', improvements_db=means, threshold_db=threshold)
 
 
 def measure_timing(config, rows, best, firs, confirmed_peaks, destination, capture_device,
@@ -598,12 +721,11 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
     diagnostic_request = options.get('diagnostic_request')
     if diagnostic_request is not None:
         diagnostic_request=diagnostics.request(config,**diagnostic_request)
-    require(isinstance(options,dict) and all(type(options.get(key,False)) is bool for key in ('fir','fir_only','timing','crossover','compare_filters','diagnostic_optimization')),
+    require(isinstance(options,dict) and all(type(options.get(key,False)) is bool for key in ('fir','fir_only','timing','crossover','compare_filters','diagnostic_optimization','electrical_diagnostics')),
             '高度補正条件不正')
     require(not options.get('fir_only') or options.get('fir'),'FIRのみの設計条件不正')
     positions = selected_positions(config, options.get('layout', 'single'))
     multipoint = len(positions) > 1
-    require(not multipoint or not options.get('compare_filters'), '方式の自動比較は固定1点で使用してください')
     require(options.get('snr_mode',config['quality']['snr_mode']) in ('quiet','engine_running'),'測定環境設定不正')
     require(not (options.get('fir') or options.get('timing')) or config['hat_workflow'].get('advanced') is not None,
             '高度補正設定がありません')
@@ -613,6 +735,9 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
         config['target_points'] = options['target_points']
     if 'snr_mode' in options:
         config['quality']['snr_mode'] = options['snr_mode']
+    config['hat_workflow'].update(measurement_budget(config, options))
+    if options.get('compare_filters'):
+        config['quality']['full_band_measurement']=True
     if options.get('fir_only'):
         config['peq']['max_filters']=0
     hw = config['hat_workflow']
@@ -653,7 +778,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                   settings_hash=settings_hash, options=options,
                   target_points=config['target_points'], snr_mode=config['quality']['snr_mode'],
                   calibration_sha256=None if diagnostic_request and diagnostic_request['mode']=='loopback' else hashlib.sha256(calibration_path.read_bytes()).hexdigest())
-    current_diagnostics=diagnostics.settings() if diagnostic_request is not None or options.get('diagnostic_optimization') else None
+    current_diagnostics=diagnostics.settings() if diagnostic_request is not None or options.get('diagnostic_optimization') or options.get('electrical_diagnostics') else None
     if current_diagnostics is not None:
         report['diagnostics_settings']=current_diagnostics
     if diagnostic_request is not None:
@@ -694,8 +819,14 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
             transition = TrialTransition(client, destination, original, monitor)
             remaining = hw['max_total_signal_seconds']
             final_sweep_cost=config['measurement']['repeats']*(config['measurement']['duration_s']+.9)
-            final_group_cost=(3*len(hw.get('combined_measurement_groups',[]))*final_sweep_cost+
-                              len(hw.get('combined_measurement_groups',[]))*hw['signal_seconds']*config['measurement']['level_search']['max_attempts'])
+            all_modes = bool(options.get('compare_filters'))
+            comparison_config = deepcopy(config)
+            if all_modes:
+                comparison_config['measurement']['duration_s'] = min(config['measurement']['duration_s'], multipoint_comparison_settings()['comparison_duration_s'])
+            group_sweep_cost = config['measurement']['repeats']*(comparison_config['measurement']['duration_s']+.9)
+            group_count = len(verification_paths(config, rows))
+            final_group_cost=((5 if all_modes else 3)*group_count*group_sweep_cost+
+                              group_count*hw['signal_seconds']*config['measurement']['level_search']['max_attempts'])
             if multipoint:
                 final_group_cost *= len(positions)
             final_reserve=(len(rows)*3*final_sweep_cost+final_group_cost+
@@ -711,7 +842,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
             diagnostic_wall_costs={r['id']:diagnostics.profile_wall_cost(r,optimizer_diagnostic_options,config)
                                    for r in rows} if optimizer_diagnostic_options else {}
             final_sweep_wall=config['measurement']['repeats']*(config['measurement']['duration_s']+15)
-            final_group_wall=len(hw.get('combined_measurement_groups',[]))*(3*final_sweep_wall+8)
+            final_group_wall=group_count*((5 if all_modes else 3)*config['measurement']['repeats']*(comparison_config['measurement']['duration_s']+15)+8)
             if multipoint:
                 final_group_wall *= len(positions)
             final_wall_reserve=len(rows)*(final_sweep_wall+8)+final_group_wall+sum(diagnostic_wall_costs.values())
@@ -737,6 +868,26 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                 atomic_json(destination/'progress.json',dict(stage='診断測定完了・元の構成へ復元'))
                 return
 
+            if options.get('electrical_diagnostics'):
+                report['electrical_diagnostics'] = []
+                for output, adc in diagnostics.LOOPBACK_PORTS.items():
+                    progress('専用ループバック測定', output=output)
+                    folder = destination/('electrical-'+output)
+                    folder.mkdir()
+                    request = diagnostics.request(config,'loopback',output,adc)
+                    result = diagnostics.run(config,request,folder,client,transition,monitor,spend,progress,
+                        None,calibration,diagnostic_settings=dict(current_diagnostics,auto=True))
+                    report['electrical_diagnostics'].append(result)
+                    atomic_json(destination/'report.json',report)
+                transition.quiet_mute()
+            spl_reference = None
+            if optimizer_diagnostic_options is not None:
+                try:
+                    spl_reference = diagnostics.read_spl_reference(hw,report['microphone'])
+                    report['spl_reference_status'] = '基準校正済み'
+                except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                    report['spl_reference_status'] = str(error)
+
             def revalidate():
                 if current_settings is not None:
                     require(fingerprint(current_settings()) == settings_hash, '再開待機中に設定が変わりました')
@@ -758,6 +909,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
             best = {}
             firs = {}
             pure_firs = {}
+            phase_firs = {'linear':{},'mixed':{}}
             delays = {}
             confirmed_peaks = {}
             if resume_from:
@@ -770,7 +922,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                     if report['timing'].get('accepted') is True:
                         delays = report['timing']['delay_samples']
                 atomic_json(destination/'report.json', report)
-            def individual_pass(folder, output_results, baseline_only=False):
+            def individual_pass(folder, output_results, baseline_only=False, *, manual_override=None, design_advanced=True):
                 nonlocal remaining
                 for row in rows[len(output_results):]:
                     chdir = folder/f'ch{row["physical_channel"]}'
@@ -851,7 +1003,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                             [lo,hi], duration, calibration, dict(config['quality'], snr_band_hz=[lo, hi]), repeats, capture,
                             retry=lambda repeat, error: retry_measurement(label, output, repeat, error), required_band=required_band)
                         decay_by_stage[label] = [q['impulse_decay'] for q in qualities if 'impulse_decay' in q]
-                        if diagnostic_options is not None and (label=='A' or label.startswith('B') or label in ('FIR-B','FIR-ONLY-B')):
+                        if diagnostic_options is not None and (label=='A' or label.startswith('B') or label in ('FIR-B','FIR-ONLY-B') or label.startswith('FIR-PHASE-B')):
                             folder=chdir/('diagnostic-'+label)
                             initial=diagnostic_data.get('A')
                             if label=='A' or initial and initial['accepted']:
@@ -873,6 +1025,16 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                                 diagnostic_data[label]=diagnostics.optimizer_diagnostics(probe,row,level,diagnostic_options,config,
                                     calibration,folder,spend,diagnostic_progress,baseline=initial if label!='A' else None,
                                     initial_measurement=(average,valid,spread,level))
+                                if spl_reference is not None:
+                                    cf,cg=calibration
+                                    reference_frequency=spl_reference['reference_frequency_hz']
+                                    reference_gain=np.interp(np.log(reference_frequency),np.log(cf),cg)
+                                    for tone in diagnostic_data[label].get('thd',[]):
+                                        if tone.get('valid') and 'recorded_rms_dbfs' in tone:
+                                            relative_gain=np.interp(np.log(tone['frequency_hz']),np.log(cf),cg)-reference_gain
+                                            tone['spl_db']=float(tone['recorded_rms_dbfs']-spl_reference['reference_rms_dbfs']+
+                                                spl_reference['reference_spl_db']-relative_gain)
+                                    atomic_json(folder/'report.json',diagnostic_data[label])
                                 # The optimizer evaluates this separately from the acoustic response mask.
 
                         if label == 'A':
@@ -893,12 +1055,22 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                             iteration_wall=2*final_sweep_wall+diagnostic_wall_costs[output]
                             iterations=min(iterations,max(0,int((wall_remaining()-reserved_wall-baseline_wall)//iteration_wall)))
 
+                    def usable_band():
+                        band = np.ones(len(core.GRID), dtype=bool)
+                        if not baseline_only:
+                            for point in report.get('initial_positions', []):
+                                measured = next(item for item in point['outputs'] if item['id']==output)
+                                band &= np.isin(core.GRID, measured['frequency_hz'])
+                        if diagnostic_options is not None:
+                            band &= np.isin(core.GRID, diagnostic_data.get('A',{}).get('valid_frequency_hz',[]))
+                        return band
+
                     try:
                         result = optimize(config, row, measure, iterations,
                                           lambda event: atomic_json(chdir/f'iteration-{event["iteration"]}.json', event),
                                           measure_with_band=lambda label, filters, band: measure(label, filters, required_band=band),
-                                          manual_filters=manual_filters[output] if manual_filters is not None and not baseline_only else None,
-                                          constraint_mask=(lambda: np.isin(core.GRID,diagnostic_data.get('A',{}).get('valid_frequency_hz',[]))) if diagnostic_options is not None else None,
+                                          manual_filters=manual_override[output] if manual_override is not None else manual_filters[output] if manual_filters is not None and not baseline_only else None,
+                                          constraint_mask=usable_band if diagnostic_options is not None or not baseline_only and report.get('initial_positions') else None,
                                           candidate_check=(lambda label: diagnostic_data.get(label,{}).get('accepted',False)) if diagnostic_options is not None else None)
                     except (InsufficientBand,core.QualityError) as error:
                         if (config['quality'].get('partial_band_retries') is not None and isinstance(error, InsufficientBand)
@@ -915,7 +1087,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                     if diagnostic_options is not None:
                         result['diagnostics']=diagnostic_data
                     best[output] = result['best_filters']
-                    if not baseline_only and options.get('fir') and result['frequency_hz'] and ((search is None and diagnostic_options is None) or remaining>=reserved+3*final_sweep_cost+diagnostic_costs.get(output,0.)) and (diagnostic_options is None or wall_remaining()>=reserved_wall+3*final_sweep_wall+diagnostic_wall_costs[output]):
+                    if not baseline_only and design_advanced and options.get('fir') and result['frequency_hz'] and ((search is None and diagnostic_options is None) or remaining>=reserved+3*final_sweep_cost+diagnostic_costs.get(output,0.)) and (diagnostic_options is None or wall_remaining()>=reserved_wall+3*final_sweep_wall+diagnostic_wall_costs[output]):
                         fir = advanced.design_fir(config,row,result)
                         if fir is not None:
                             # Check headroom before emitting the candidate; the comparison
@@ -951,7 +1123,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                                 result['fir_trial']=dict(accepted=False,reason='FIR候補のピーク余裕不足')
                         if 'fir_trial' not in result:
                             result['fir_trial']=dict(accepted=False,reason='有効帯域・制約内のFIR改善候補なし')
-                    if not baseline_only and options.get('compare_filters') and result['frequency_hz']:
+                    if not baseline_only and design_advanced and options.get('compare_filters') and result['frequency_hz']:
                         pure_result = dict(result,after=result['before'],best_filters=[])
                         pure = advanced.design_fir(config,row,pure_result)
                         if pure is not None:
@@ -969,14 +1141,30 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                                     _,valid,_=measure('FIR-ONLY-B',[],pure,required_band=required)
                                     if diagnostic_data.get('FIR-ONLY-B',{}).get('accepted') and np.all(valid[required]):
                                         pure_firs[output]=pure
-                        linear = advanced.design_fir(config,row,pure_result,phase='linear')
-                        if linear is not None:
-                            frequencies=np.asarray(result['frequency_hz'])
-                            residual=np.asarray(result['before'])-np.asarray(result['target'])
-                            result['linear_fir_prediction']=dict(predicted=True,
-                                before_db=core.rms(residual),after_db=core.rms(residual+advanced.fir_response(linear,frequencies)),
-                                group_delay_samples=(len(linear)-2)//2,
-                                reason='全出力の遅延整合と実測確認が必要')
+                        for phase in ('linear','mixed'):
+                            phase_fir = advanced.design_fir(config,row,pure_result,phase=phase)
+                            if phase_fir is not None:
+                                frequencies=np.asarray(result['frequency_hz'])
+                                residual=np.asarray(result['before'])-np.asarray(result['target'])
+                                result[phase+'_fir_prediction']=dict(predicted=True,
+                                    before_db=core.rms(residual),after_db=core.rms(residual+advanced.fir_response(phase_fir,frequencies)),
+                                    group_delay_samples=(len(phase_fir)-2)//2,
+                                    reason='全出力の遅延整合と実測確認が必要')
+                                timing_verified = report.get('timing',{}).get('reference_verified')
+                                extra_signal=len(positions)*group_count*group_sweep_cost
+                                extra_wall=len(positions)*group_count*config['measurement']['repeats']*(comparison_config['measurement']['duration_s']+15)
+                                if all_modes and timing_verified and remaining>=reserved+final_sweep_cost+diagnostic_costs.get(output,0)+extra_signal and (
+                                        diagnostic_options is None or wall_remaining()>=reserved_wall+final_sweep_wall+diagnostic_wall_costs[output]+extra_wall):
+                                    _, preview = protected_preview(config,hw['measurement_capture_device'],hw['playback_device'],
+                                        measurement_output=output,firs={output:phase_fir})
+                                    if baseline_gain<=preview['outputs'][row['physical_channel']-1]['headroom_gain_db']:
+                                        label='FIR-PHASE-B-'+phase
+                                        required=np.isin(core.GRID,frequencies)
+                                        _,valid,_=measure(label,[],phase_fir,required_band=required)
+                                        if np.all(valid[required]) and (diagnostic_options is None or diagnostic_data.get(label,{}).get('accepted')):
+                                            phase_firs[phase][output]=phase_fir
+                                            result[phase+'_fir_prediction']['individual_verified']=True
+
 
                     if any(decay_by_stage.values()):
                         result['impulse_decay'] = decay_by_stage
@@ -984,12 +1172,38 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
 
                     atomic_json(destination/'report.json', report)
 
+            if all_modes:
+                report['initial_positions'] = []
+                baseline_dir = destination/'initial-positions'
+                baseline_dir.mkdir()
+                for position in positions:
+                    if position != positions[0]:
+                        wait_for_position(position, destination, transition, monitor, wait_monitor or monitor, revalidate)
+                    folder = baseline_dir/position
+                    folder.mkdir()
+                    outputs = []
+                    individual_pass(folder, outputs, baseline_only=True)
+                    report['initial_positions'].append(dict(position=position, outputs=outputs))
+                    atomic_json(destination/'report.json', report)
+                position = positions[0]
+                if multipoint:
+                    wait_for_position(position, destination, transition, monitor, wait_monitor or monitor, revalidate)
+                report['initial_outputs'] = report['initial_positions'][0]['outputs']
+                best.clear()
+                firs.clear()
+                if search is None and options.get('timing') and len(rows)>1:
+                    empty = {row['id']: [] for row in rows}
+                    delays, report['timing'] = measure_timing(config, rows, empty, {}, confirmed_peaks,
+                        destination, expected_capture, client, transition, monitor, spend, progress)
             if search is not None:
                 report['crossover'] = dict(trials=[], initial_outputs=[], accepted=False)
                 baseline_folder = destination/'crossover-baseline'
                 baseline_folder.mkdir()
                 progress('クロスオーバー探索・個別基準')
-                individual_pass(baseline_folder, report['crossover']['initial_outputs'], baseline_only=True)
+                if all_modes:
+                    report['crossover']['initial_outputs'] = report['initial_outputs']
+                else:
+                    individual_pass(baseline_folder, report['crossover']['initial_outputs'], baseline_only=True)
                 empty = {row['id']: [] for row in rows}
                 low, high = crossover.evaluation_band(search)
                 winner = None
@@ -1051,6 +1265,33 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                                     row.update(manual_adjustments[row['id']])
                         proposed.append((options.get('manual_delays',dict(delays)),candidate_design))
                     else:
+                        # Convert the regularized complex model near the crossover
+                        # into a bounded native delay/trim candidate. The existing
+                        # phase and A/B/A2 gates decide whether it can be used.
+                        model_label='B' if timing_report.get('phase_after_degrees') else 'A'
+                        model_path=destination/'timing'/(model_label+'-shared-reference-model.npz')
+                        if model_path.is_file():
+                            from .acoustics import regularized_relative_inverse
+                            with np.load(model_path,allow_pickle=False) as data:
+                                frequency=np.asarray(data['frequency'])
+                                transfer=data['transfer_real']+1j*data['transfer_imag']
+                                correction, metrics=regularized_relative_inverse(transfer,data['routing'])
+                                nearest=int(np.argmin(abs(frequency-winner[2]['frequency_hz'])))
+                                f=float(frequency[nearest])
+                                if abs(np.log2(f/winner[2]['frequency_hz']))<=1/6:
+                                    shift=-np.angle(correction[:,nearest])*config['sample_rate']/(2*np.pi*f)
+                                    output_ids=data['output_ids'].tolist()
+                                    raw={output:int(round(delays.get(output,0)+value)) for output,value in zip(output_ids,shift)}
+                                    offset=min(0,min(raw.values()))
+                                    proposed_delays={output:value-offset for output,value in raw.items()}
+                                    candidate_design=deepcopy(config)
+                                    gains={output:float(20*np.log10(abs(value))) for output,value in zip(output_ids,correction[:,nearest])}
+                                    for row in candidate_design['outputs']:
+                                        if row['id'] in gains:
+                                            row['trim_db']=float(max(-12,row.get('trim_db',0)+gains[row['id']]))
+                                    report['phase']['mimo_prediction']=dict(metrics,frequency_hz=f,delays=proposed_delays,trims_db=gains)
+                                    if max(proposed_delays.values())<=hw['advanced']['timing_max_ms']*config['sample_rate']/1000:
+                                        proposed.append((proposed_delays,candidate_design))
                         for outputs in (search['high_outputs'],search['low_outputs']):
                             trial_delays = dict(delays)
                             step = round(search['phase_step_ms']*config['sample_rate']/1000)
@@ -1120,7 +1361,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                 best.clear()
                 firs.clear()
                 confirmed_peaks.clear()
-            if search is None and options.get('diagnostic_optimization') and not resume_from:
+            if search is None and options.get('diagnostic_optimization') and not resume_from and not all_modes:
                 report['initial_outputs'] = []
                 baseline_folder = destination/'initial-baseline'
                 baseline_folder.mkdir()
@@ -1142,7 +1383,168 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                 report['timing'] = timing_report
                 atomic_json(destination/'report.json',report)
             base_delays = dict(delays) if search is not None else {}
-            if multipoint:
+            if all_modes:
+                # Every candidate is measured between the same A and A2 at every
+                # position, with identical level and verified peak bounds.
+                designs = {}
+                empty = {row['id']: [] for row in rows}
+                if any(best.values()) or delays or config != baseline_config:
+                    designs['iir'] = (dict(best), {}, dict(delays))
+                if firs and any(best.values()):
+                    designs['hybrid'] = (dict(best), dict(firs), dict(delays))
+                elif firs:
+                    designs['fir'] = (empty, dict(firs), dict(delays))
+                if pure_firs:
+                    designs['fir'] = (empty, dict(pure_firs), dict(delays))
+                phase_mode_names = []
+                for phase, coefficients in phase_firs.items():
+                    if set(coefficients)==set(empty):
+                        extra_signal = len(positions)*group_count*group_sweep_cost*(len(phase_mode_names)+1)
+                        extra_wall = len(positions)*group_count*config['measurement']['repeats']*(comparison_config['measurement']['duration_s']+15)*(len(phase_mode_names)+1)
+                        if remaining>=final_group_cost+extra_signal and wall_remaining()>=final_group_wall+extra_wall:
+                            name='fir_'+phase
+                            designs[name]=(empty,dict(coefficients),dict(delays))
+                            phase_mode_names.append(name)
+                require(designs, '多点で検証できる補正候補がありません')
+                native_paths = [protected_preview(baseline_config, expected_capture, hw['playback_device'])]
+                native_paths.extend(protected_preview(config, expected_capture, hw['playback_device'],
+                    filters=filters, firs=coefficients, delays=alignment) for filters, coefficients, alignment in designs.values())
+                native_paths = combined.match_playback_paths(native_paths)
+                paths = verification_paths(config, rows)
+                captures = {kind: {} for kind in designs}
+                report['multipoint'] = dict(complete=False, measured_positions=[], comparison_duration_s=comparison_config['measurement']['duration_s'])
+                report['multipoint_modes'] = {kind: dict(complete=False, reason='測定待ち' if kind in designs else '安全・品質制約内の候補なし')
+                                              for kind in ('iir','fir','hybrid',*phase_mode_names)}
+                points_dir = destination/'positions'
+                points_dir.mkdir()
+                comparison_config = deepcopy(config)
+                comparison_config['measurement']['duration_s'] = min(config['measurement']['duration_s'], multipoint_comparison_settings()['comparison_duration_s'])
+                for position in positions:
+                    if position != positions[0]:
+                        wait_for_position(position, destination, transition, monitor, wait_monitor or monitor, revalidate)
+                    point_dir = points_dir/position
+                    point_dir.mkdir()
+                    point_captures = {kind: {} for kind in designs}
+                    measure_combined(comparison_config, rows, native_paths, best, confirmed_peaks, point_dir,
+                        client, transition, monitor, calibration, spend, progress, lambda _: None,
+                        paths=paths, candidate_captures=point_captures, retry_measurement=retry_measurement)
+                    for kind in designs:
+                        captures[kind][position] = point_captures[kind]
+                    report['multipoint']['measured_positions'].append(position)
+                    atomic_json(destination/'report.json', report)
+                for kind, (filters, coefficients, alignment) in designs.items():
+                    try:
+                        result = compare_positions(config, rows, paths, captures[kind], filters, coefficients,
+                            advanced_changed=bool(alignment) or config != baseline_config)
+                    except InsufficientBand as error:
+                        result = dict(complete=False, accepted=False, reason=str(error))
+                    except ValueError as error:
+                        result = dict(complete=False, accepted=False, reason=str(error))
+                    report['multipoint_modes'][kind] = result
+                selection = rank_multipoint_modes(report['multipoint_modes'], config)
+                report['multipoint_feedback'] = []
+                if 'iir' in designs and len(rows)>1 and manual_filters is None:
+                    for iteration in range(1,hw['max_iterations']):
+                        source = report['multipoint_modes']['iir']
+                        if not source.get('complete'):
+                            break
+                        # Reserve a full individual A/B/A2 and a new all-position
+                        # joint A/B/A2 before allowing another design to emit sound.
+                        feedback_group_cost = len(positions)*group_count*(3*group_sweep_cost+hw['signal_seconds']*config['measurement']['level_search']['max_attempts'])
+                        feedback_signal_cost = feedback_group_cost+len(rows)*3*final_sweep_cost+2*sum(diagnostic_costs.values())
+                        feedback_wall_cost = len(positions)*group_count*(3*config['measurement']['repeats']*(comparison_config['measurement']['duration_s']+15)+8)+len(rows)*3*final_sweep_wall+2*sum(diagnostic_wall_costs.values())
+                        if remaining < feedback_signal_cost or wall_remaining() < feedback_wall_cost:
+                            report['multipoint_feedback'].append(dict(iteration=iteration, accepted=False, reason='次の全位置検証に必要な時間余裕不足'))
+                            break
+                        try:
+                            joint_filters, prediction = combined.design_balanced_peq(config, rows, report['outputs'],
+                                designs['iir'][0], multipoint_mean_groups(source['points']))
+                        except ValueError as error:
+                            report['multipoint_feedback'].append(dict(iteration=iteration, accepted=False, reason=str(error)))
+                            break
+                        if joint_filters == designs['iir'][0] or not any(joint_filters.values()):
+                            report['multipoint_feedback'].append(dict(iteration=iteration, accepted=False, reason='全位置の残差改善候補なし・収束'))
+                            break
+                        iteration_dir = destination/('multipoint-feedback-'+str(iteration))
+                        iteration_dir.mkdir()
+                        position = positions[0]
+                        wait_for_position(position, destination, transition, monitor, wait_monitor or monitor, revalidate)
+                        saved_best, saved_firs, saved_pure = dict(best), dict(firs), dict(pure_firs)
+                        individual_dir = iteration_dir/'individual'
+                        individual_dir.mkdir()
+                        outputs = []
+                        individual_pass(individual_dir, outputs, manual_override=joint_filters, design_advanced=False)
+                        verified = dict(best)
+                        best, firs, pure_firs = saved_best, saved_firs, saved_pure
+                        if not any(verified.values()) or verified == designs['iir'][0]:
+                            report['multipoint_feedback'].append(dict(iteration=iteration, accepted=False, reason='個別候補の実測・診断制約で見送り'))
+                            break
+                        trial_pair = combined.matched_playback(baseline_config, expected_capture, hw['playback_device'],
+                            verified, delays=delays, candidate_config=config)
+                        feedback_captures = {}
+                        for position in positions:
+                            if position != positions[0]:
+                                wait_for_position(position, destination, transition, monitor, wait_monitor or monitor, revalidate)
+                            point_dir = iteration_dir/position
+                            point_dir.mkdir()
+                            feedback_captures[position] = {}
+                            measure_combined(comparison_config, rows, trial_pair, verified, confirmed_peaks, point_dir,
+                                client, transition, monitor, calibration, spend, progress, lambda _: None,
+                                paths=paths, captured_groups=feedback_captures[position], retry_measurement=retry_measurement)
+                        try:
+                            trial_result = compare_positions(config, rows, paths, feedback_captures, verified, {},
+                                advanced_changed=bool(delays) or config != baseline_config)
+                        except ValueError as error:
+                            report['multipoint_feedback'].append(dict(iteration=iteration, accepted=False, reason=str(error)))
+                            break
+                        feedback_rank = rank_multipoint_modes({'iir':source,'feedback':trial_result},config)
+                        improved = feedback_rank['selected']=='feedback'
+                        report['multipoint_feedback'].append(dict(iteration=iteration, accepted=improved,
+                            reason=feedback_rank['reason'], prediction=prediction, individual_outputs=outputs, result=trial_result))
+                        if not improved:
+                            break
+                        designs['iir'] = (verified, {}, dict(delays))
+                        native_paths = list(native_paths)
+                        native_paths[list(designs).index('iir')+1] = trial_pair[1]
+                        report['multipoint_modes']['iir'] = trial_result
+                        selection = rank_multipoint_modes(report['multipoint_modes'], config)
+                        atomic_json(destination/'report.json', report)
+                while selection['selected'] in phase_mode_names:
+                    kind = selection['selected']
+                    filters, coefficients, alignment = designs[kind]
+                    timing_cost=max(1,len(rows)-1)*hw['advanced']['timing_repeats']*12
+                    if remaining < timing_cost or wall_remaining() < timing_cost+20:
+                        verification = dict(reference_verified=False,reason='最終時間基準再測定の余裕不足')
+                    else:
+                        if multipoint and position != positions[0]:
+                            position=positions[0]
+                            wait_for_position(position,destination,transition,monitor,wait_monitor or monitor,revalidate)
+                        folder=destination/('verification-'+kind)
+                        folder.mkdir()
+                        _, verification=measure_timing(config,rows,filters,coefficients,confirmed_peaks,folder,
+                            expected_capture,client,transition,monitor,spend,progress,
+                            initial_delays=alignment,reference_only=True)
+                    timing_ok=verification.get('reference_verified') and max(abs(value) for value in verification['before'].values())<=hw['advanced']['timing_repeat_ms']*FS/1000
+                    report['multipoint_modes'][kind]['timing_verification']=verification
+                    if timing_ok:
+                        break
+                    report['multipoint_modes'][kind].update(accepted=False,reason='最終共通時間基準の品質・時間差制約不足')
+                    selection=rank_multipoint_modes(report['multipoint_modes'],config)
+                report['filter_comparison'] = selection
+                if selection['selected']=='baseline':
+                    report['multipoint'].update(complete=True,accepted=False,reason=selection['reason'])
+                    atomic_json(destination/'multipoint-rejected.json',dict(outputs=len(rows)))
+                atomic_json(destination/'report.json', report)
+                require(selection['selected'] != 'baseline', selection['reason'])
+                kind = selection['selected']
+                report['multipoint'] = report['multipoint_modes'][kind]
+                report['multipoint']['comparison_duration_s'] = comparison_config['measurement']['duration_s']
+                if len(rows)>1:
+                    report['combined'] = dict(report['multipoint']['points'][0], complete=True,
+                        reason='全測定位置で選択方式の改善を確認')
+                best, firs, delays = designs[kind]
+                candidate, manifest = native_paths[list(designs).index(kind)+1]
+            elif multipoint:
                 advanced_changed = bool(delays) or config != baseline_config
                 require(any(best.values()) or bool(firs) or advanced_changed, '多点測定で検証する補正候補がありません')
                 playback_pair = combined.matched_playback(baseline_config, expected_capture, hw['playback_device'], best, firs,
@@ -1304,6 +1706,11 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                     rows = output_plan(config)
             else:
                 candidate, manifest = protected_preview(config, expected_capture, hw['playback_device'], filters=best, firs=firs, delays=delays)
+            measured_points=report.get('multipoint',{}).get('points')
+            if not measured_points and report.get('combined',{}).get('groups'):
+                measured_points=[dict(groups=report['combined']['groups'])]
+            if measured_points:
+                report['target_search']=search_target_curves(config,measured_points)
             candidate, manifest = combined.unity_playback(candidate, manifest)
             report['playback_gain_mode'] = manifest['playback_gain_mode']
             report['selected_filters'] = best
@@ -1362,7 +1769,7 @@ def main():
             or approval.get('combined_confirmed') is True, '複数出力の合成測定承認が必要です')
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt('停止要求')))
     with socket.socket(fileno=args.monitor_fd) as connection:
-        monitor = Monitor(connection, hw['monitor_timeout_s'], hw['max_job_seconds'])
+        monitor = Monitor(connection, hw['monitor_timeout_s'], measurement_budget(config, approval.get('options',{}))['max_job_seconds'])
         run(config, args.destination, monitor, options=approval.get('options'),
             wait_monitor=lambda: monitor(allow_stale=True), current_settings=load, resume_from=approval.get('resume_from'))
 

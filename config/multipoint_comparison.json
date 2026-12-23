@@ -1,0 +1,5 @@
+{
+  "comparison_duration_s": 3,
+  "max_total_signal_seconds": 1800,
+  "max_job_seconds": 3600
+}

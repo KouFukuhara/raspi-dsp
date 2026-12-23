@@ -384,6 +384,68 @@ class HatWorkflowTest(unittest.TestCase):
                 for label in ('A', 'B', 'A2'):
                     self.assertTrue((destination/'positions'/position/'combined-all'/f'{label}-1.npz').exists())
 
+    def test_multipoint_mode_comparison_measures_all_positions_before_design(self):
+        self.config['outputs'][2].update(enabled=False, muted=True)
+        self.config['measurement']['positions'] = ['driver_center', 'driver_left']
+        self.hw['max_iterations'] = 1
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            destination = root/'job'
+            visited = []
+
+            def move():
+                self.assertTrue(self.client.muted)
+                request = hat_profile.read(destination/'progress.json')
+                visited.append(request['position'])
+                atomic_json(destination/'position-confirmation.json', request)
+
+            def electrical(config, request, *args, **kwargs):
+                self.assertFalse(self.captures)
+                return dict(mode='loopback',output=request['output'],input_channel=request['input_channel'])
+
+            with patch.object(hat.diagnostics,'run',side_effect=electrical) as measure_electrical:
+                self.run_worker(root, lambda: None, lambda probe, *args: self.capture(probe, *args),
+                                options={'layout':'multi', 'fir':True, 'compare_filters':True,'electrical_diagnostics':True},
+                                wait_monitor=move, current_settings=lambda: self.config)
+            self.assertEqual(measure_electrical.call_count,2)
+            report = hat_profile.read(destination/'report.json')
+            self.assertEqual([(entry['output'],entry['input_channel']) for entry in report['electrical_diagnostics']],
+                             [('out7',3),('out8',4)])
+            self.assertEqual([item['position'] for item in report['initial_positions']], ['driver_center','driver_left'])
+            self.assertEqual(set(report['multipoint_modes']), {'iir','fir','hybrid'})
+            self.assertTrue(report['multipoint']['accepted'])
+            self.assertIn(report['filter_comparison']['selected'], ('iir','fir','hybrid'))
+            self.assertEqual(visited, ['driver_left','driver_center','driver_left'])
+            for position in ['driver_center','driver_left']:
+                for label in ('A','A2'):
+                    self.assertTrue((destination/'positions'/position/'combined-all'/f'{label}-1.npz').exists())
+            self.assertTrue(self.client.muted)
+
+    def test_multipoint_mode_ranking_and_legacy_grid(self):
+        frequencies=hat.core.GRID[(hat.core.GRID>=200)&(hat.core.GRID<=2000)]
+        def result(after):
+            group=dict(id='all',frequency_hz=frequencies.tolist(),before=[4.]*len(frequencies),
+                       after=[after]*len(frequencies),target=[0.]*len(frequencies),baseline_drift_db=.1,
+                       anchor_db=2.,attenuation_db=-1.)
+            return dict(accepted=True,points=[dict(position=position,groups=[group]) for position in ('center','left')])
+        selection=hat.rank_multipoint_modes({'iir':result(3.),'fir':result(1.),'hybrid':result(2.)}, self.config)
+        self.assertEqual(selection['selected'],'fir')
+        targets=hat.search_target_curves(self.config,result(1.)['points'])
+        self.assertEqual(len(targets),7)
+        self.assertEqual(targets[0]['score'],min(row['score'] for row in targets))
+        means=hat.multipoint_mean_groups(result(1.)['points'])
+        self.assertEqual(means[0]['anchor_db'],3.)
+        self.assertEqual(means[0]['after'],[1.]*len(frequencies))
+        values,valid=hat.core.expand_measurement_grid(hat.core.LEGACY_GRID,
+            np.zeros(len(hat.core.LEGACY_GRID)),np.ones(len(hat.core.LEGACY_GRID),dtype=bool))
+        self.assertGreater(hat.core.GRID[-1],19000)
+        self.assertFalse(valid[hat.core.GRID>16000].any())
+        self.assertEqual(values.shape,hat.core.GRID.shape)
+        budget=hat.multipoint_comparison_settings()
+        self.assertEqual(hat.measurement_budget(self.config,dict(layout='multi',compare_filters=True,multipoint_budget=budget))['max_job_seconds'],budget['max_job_seconds'])
+        with self.assertRaises(ValueError):
+            hat.measurement_budget(self.config,dict(layout='single',compare_filters=True,multipoint_budget=budget))
+
     def test_multipoint_rejects_a_candidate_that_regresses_at_one_point(self):
         row = self.config['outputs'][0]
         frequency = 800.

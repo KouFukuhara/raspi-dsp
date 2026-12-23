@@ -5,8 +5,20 @@ from scipy.signal import fftconvolve, freqz, butter, sosfiltfilt
 from scipy.fft import rfft, rfftfreq, next_fast_len
 from scipy.ndimage import gaussian_filter1d
 from .signal_base import FS, sweep, sinc_sample
-GRID = 20 * 2 ** (np.arange(0, 1161) / 120)
-GRID = GRID[GRID <= 16000]
+GRID = 20 * 2 ** (np.arange(0, 1201) / 120)
+GRID = GRID[GRID <= 20000]
+LEGACY_GRID = GRID[GRID <= 16000]
+
+
+def expand_measurement_grid(frequencies, magnitude, valid):
+    """Read historical 16 kHz data without inventing valid high-frequency bins."""
+    frequencies, magnitude, valid = map(np.asarray, (frequencies, magnitude, valid))
+    if not (np.array_equal(frequencies, GRID) or np.array_equal(frequencies, LEGACY_GRID)):
+        raise ValueError("周波数軸不一致")
+    if magnitude.shape != frequencies.shape or valid.shape != frequencies.shape or valid.dtype != np.bool_ or not np.isfinite(magnitude).all():
+        raise ValueError("測定数値不正")
+    padding = len(GRID)-len(frequencies)
+    return np.pad(magnitude, (0,padding)), np.pad(valid, (0,padding))
 
 def db(x):
     return 20*np.log10(np.maximum(np.abs(x), 1e-15))
@@ -171,7 +183,12 @@ def analyze(x,y,marker,p1,p2,lo,hi,duration,cal,q,*, timing=None):
     n=next_fast_len(2*len(xx)); f=rfftfreq(n,1/FS); X=rfft(xx,n); Y=rfft(yy,n)
     power=abs(X)**2; H=Y*X.conj()/(power+power.max()*1e-9)
     cf,cg=cal
-    valid=(GRID>=lo*1.25)&(GRID<=hi*.8)&(GRID>=cf[0])&(GRID<=cf[-1])
+    valid=(GRID>=lo*1.25)&(GRID<=hi*.8)
+    if q.get('full_band_measurement'):
+        # Use the measured sweep excitation to establish edge reliability.
+        # SNR and smoothing masks below still apply to every usable bin.
+        valid=(GRID>=lo)&(GRID<=hi)&(np.interp(GRID,f,power)>=power.max()*1e-5)
+    valid &= (GRID>=cf[0])&(GRID<=cf[-1])
     # Estimate per-band sweep SNR by comparing full-record energy against scaled pre-silence.
     # One sixth octave bands, using a tapered noise FFT and energy normalization.
     w=np.hanning(len(noise)); N=rfft(noise*w,n); noise_power=abs(N)**2*len(yy)/max(np.sum(w*w),1)

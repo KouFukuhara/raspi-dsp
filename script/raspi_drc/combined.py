@@ -34,12 +34,17 @@ def matched_playback(config, capture, playback, filters, firs=None, delays=None,
     """Use common conservative headroom across every active output and both paths."""
     a, am = protected_preview(config, capture, playback, delays=baseline_delays, profile_date=profile_date)
     b, bm = protected_preview(candidate_config or config, capture, playback, filters=filters, firs=firs, delays=delays, profile_date=profile_date)
-    gain = min(row['headroom_gain_db'] for manifest in (am, bm)
+    return match_playback_paths([(a, am), (b, bm)])
+
+
+def match_playback_paths(paths):
+    """Apply one gain to the baseline and every competing native configuration."""
+    gain = min(row['headroom_gain_db'] for _, manifest in paths
                for row in manifest['outputs'] if not row['muted'])
-    for left, right in zip(am['outputs'], bm['outputs']):
-        if left['muted']:
-            continue
-        for native, details in ((a, left), (b, right)):
+    for native, manifest in paths:
+        for details in manifest['outputs']:
+            if details['muted']:
+                continue
             step = next(step for step in native['pipeline'] if step['type'] == 'Filter'
                         and step['channels'] == [details['physical_channel']-1])
             filt = native['filters'][step['names'][0]]
@@ -47,9 +52,8 @@ def matched_playback(config, capture, playback, filters, firs=None, delays=None,
             details['predicted_peak_bound_dbfs'] += gain-details['headroom_gain_db']
             details['headroom_gain_db'] = gain
             filt['parameters']['gain'] = gain
-    for native, manifest in ((a, am), (b, bm)):
         manifest['configuration_hash'] = fingerprint(native)
-    return (a, am), (b, bm)
+    return tuple(paths)
 
 
 def unity_playback(candidate, manifest):

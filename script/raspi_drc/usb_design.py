@@ -100,7 +100,7 @@ def read_measurement(destination):
             and conditions['position'] == report['position'] and conditions['channels'] == [1, 2]
             and run['settings_hash'] == fingerprint(conditions), '完了済みの左右リスニング位置測定が必要')
     require([row['channel'] for row in report['channels']] == [1, 2]
-            and np.array_equal(report['frequency_hz'], core.GRID), '測定出力または周波数軸不正')
+            and (np.array_equal(report['frequency_hz'], core.GRID) or np.array_equal(report['frequency_hz'], core.LEGACY_GRID)), '測定出力または周波数軸不正')
     measurements, masks = [], []
     for row in report['channels']:
         values, valid = [], []
@@ -108,13 +108,12 @@ def read_measurement(destination):
         for repeat, quality in enumerate(row['quality'], 1):
             require(quality['snr_db'] >= conditions['quality']['snr_db'], '測定SNR不足')
             with np.load(destination/f"ch{row['channel']}"/f'sweep-{repeat}.npz', allow_pickle=False) as data:
-                require(np.array_equal(data['frequency'], core.GRID), '周波数軸不一致')
-                magnitude, mask = data['magnitude'], data['valid']
-                require(magnitude.shape == mask.shape == core.GRID.shape and np.isfinite(magnitude).all()
-                        and mask.dtype == np.bool_, '測定数値不正')
+                magnitude, mask = core.expand_measurement_grid(data['frequency'], data['magnitude'], data['valid'])
                 values.append(magnitude); valid.append(mask)
         values = np.array(values)
-        mask = np.logical_and.reduce(valid) & np.isfinite(np.array(row['magnitude_db'], dtype=float))
+        report_valid = np.isfinite(np.array(row['magnitude_db'], dtype=float))
+        report_valid = np.pad(report_valid, (0,len(core.GRID)-len(report_valid)))
+        mask = np.logical_and.reduce(valid) & report_valid
         mask &= np.ptp(values, axis=0) <= conditions['quality']['repeat_p95_db']
         require(mask.any() and core.rms(np.ptp(values, axis=0)[mask]) <= conditions['quality']['repeat_rms_db'], '反復品質不足')
         measurements.append(values); masks.append(mask)

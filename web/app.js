@@ -1041,16 +1041,18 @@ $('hat-layout').onchange=()=>{
 $('hat-start').onclick=async()=>{
     $('hat-start').disabled=true;
     try{
-        const filterMode=$('hat-layout').value==='multi'?'hybrid':'compare';
-        if(!confirm('測定を開始します。停車・配線・マイク・音量上限・測定位置を確認し、現場で監視してください。'+($('hat-snr-mode').value==='engine_running'?' 安全な換気環境で回転数・送風を一定にしてください。':'')))return;
+        const filterMode='compare';
+        const budget=$('hat-layout').value==='multi'?hatOptions?.multipoint_budget:null;
+        if(!confirm('測定を開始します。停車・配線・マイク・音量上限・測定位置を確認し、現場で監視してください。 専用ループバック OUT7/IN3・OUT8/IN4 のライン接続も確認してください。'+($('hat-snr-mode').value==='engine_running'?' 安全な換気環境で回転数・送風を一定にしてください。':'')+(budget?' 多点方式比較：最大 '+budget.max_job_seconds/60+' 分、累積音出し '+budget.max_total_signal_seconds/60+' 分。':'')))return;
         if(!hatTargetPreview)throw Error('合成目標曲線を確認してください');
         const options={targets:hatSelectedTargets(),target_revision:hatOptions?.revision,snr_mode:$('hat-snr-mode').value,layout:$('hat-layout').value,
             engine_confirmed:true,fir:filterMode!=='iir',fir_only:filterMode==='fir',timing:$('hat-timing').checked,
-            compare_filters:filterMode==='compare',crossover:$('hat-cross-mode').value!=='off',diagnostic_optimization:$('hat-diagnostic-optimization').checked};
+            electrical_diagnostics:true,compare_filters:filterMode==='compare',crossover:$('hat-cross-mode').value!=='off',diagnostic_optimization:$('hat-diagnostic-optimization').checked};
+        if(budget)options.multipoint_budget=budget;
         if($('hat-cross-mode').value==='manual') options.crossover_trial={frequency_hz:Number($('hat-cross-frequency').value),family:$('hat-cross-family').value,order:Number($('hat-cross-order').value)};
         if(options.crossover&&$('hat-delay-manual').checked){options.manual_delays=readManualDelays();options.manual_output_adjustments=readManualAdjustments();}
         if($('hat-peq-manual').checked){if(options.fir_only)throw Error('手動PEQにはIIR方式を選択してください');options.manual_filters=readManualPEQ();}
-        const result=await api('/api/hat/start',{confirmed:true,combined_confirmed:true,revision:hatRevision,options});
+        const result=await api('/api/hat/start',{confirmed:true,combined_confirmed:true,loopback_confirmed:true,revision:hatRevision,options});
         hatToken=result.token;sessionStorage.setItem('raspi-hat-token',hatToken);
         sendHatHeartbeat();
         hatRunning=true;$('hat-confirm').checked=false;$('hat-combined-confirm').checked=false;$('hat-engine-confirm').checked=false;
@@ -1157,7 +1159,7 @@ $('hat-history').onchange=async()=>{
     try{
         if(id){const data=await api('/api/hat/report?id='+encodeURIComponent(id));if($('hat-history').value===id)hatSelectedReport=data;}
         const displayed=displayedHatReport();
-        $('hat-report-html').disabled=!displayed?.report?.complete||displayed?.report?.diagnostic_only;
+        $('hat-report-html').disabled=(!displayed?.report?.complete&&!displayed?.report?.multipoint?.complete)||displayed?.report?.diagnostic_only;
         renderHatResults(displayedHatReport()?.report);
     }catch(e){$('hat-history-status').textContent=e.message;}
 };
@@ -1211,8 +1213,9 @@ function renderHatResults(report){
     const points=report?.multipoint?.points||[];
     const individual=report?.outputs||[];
     const groups=points.length?points.flatMap(point=>point.groups.map(group=>({...group,name:hatPositionName(point.position)+' · '+group.name}))):report?.combined?.groups||[];
-    const rows=[...individual,...groups];
-    const key=JSON.stringify([rows,report?.multipoint,report?.combined?.accepted,report?.selected_filters,report?.selected_firs,report?.selected_delays,report?.timing,report?.crossover,report?.phase,report?.filter_comparison,report?.pure_fir_comparison,report?.options?.target_name]);
+    const initial=(report?.initial_positions||[]).flatMap(point=>point.outputs.map(row=>({...row,name:hatPositionName(point.position)+' · '+row.name+' 初期A'})));
+    const rows=[...individual,...groups,...initial];
+    const key=JSON.stringify([rows,report?.multipoint,report?.combined?.accepted,report?.selected_filters,report?.selected_firs,report?.selected_delays,report?.timing,report?.crossover,report?.phase,report?.filter_comparison,report?.multipoint_modes,report?.multipoint_feedback,report?.target_search,report?.pure_fir_comparison,report?.options?.target_name]);
     if(key===hatResultKey)return;
     hatResultKey=key;
     const results=$('hat-results');results.replaceChildren();
@@ -1250,6 +1253,7 @@ function renderHatResults(report){
                     if(valid.length)card.append(node('p','IR '+stage+' · 20 dB減衰 '+(valid.reduce((sum,r)=>sum+r.decay_20db_ms,0)/valid.length).toFixed(1)+' ms · '+valid[0].band_hz.map(Math.round).join('〜')+' Hz'));
                 }
             }
+            if(row.mixed_fir_prediction)card.append(node('p','混合位相FIR設計予測 '+row.mixed_fir_prediction.before_db.toFixed(2)+' → '+row.mixed_fir_prediction.after_db.toFixed(2)+' dB · 基準遅延 '+row.mixed_fir_prediction.group_delay_samples+' samples'));
             if(row.linear_fir_prediction)card.append(node('p','線形位相FIR設計予測 '+row.linear_fir_prediction.before_db.toFixed(2)+' → '+row.linear_fir_prediction.after_db.toFixed(2)+' dB · 遅延 '+row.linear_fir_prediction.group_delay_samples+' samples'));
             if(row.pure_fir_prediction)card.append(node('p','FIR単独設計予測 '+row.pure_fir_prediction.before_db.toFixed(2)+' → '+row.pure_fir_prediction.after_db.toFixed(2)+' dB'));
             if(row.fir_trial){
@@ -1259,10 +1263,18 @@ function renderHatResults(report){
         }
         results.append(card);
     }
-    const original=report?.crossover?.initial_outputs||report?.initial_outputs||[];
-    const comparisons=[...(report?.advanced_combined?.groups||[]).map(r=>({...r,name:r.name+' ハイブリッド候補'})),...(report?.iir_combined?.groups||[]).map(r=>({...r,name:r.name+' IIR候補'})),...(report?.pure_fir_combined?.groups||[]).map(r=>({...r,name:r.name+' FIR候補'}))];
+    const original=initial.length?initial:report?.crossover?.initial_outputs||report?.initial_outputs||[];
+    const feedbackModes=(report?.multipoint_feedback||[]).flatMap(event=>(event.result?.points||[]).flatMap(point=>point.groups.map(g=>({...g,name:hatPositionName(point.position)+' '+g.name+' フィードバック '+event.iteration}))));
+    const multiModes=Object.entries(report?.multipoint_modes||{}).flatMap(([mode,result])=>(result.points||[]).flatMap(point=>point.groups.map(g=>({...g,name:hatPositionName(point.position)+' '+g.name+' '+mode.toUpperCase()}))));
+    const comparisons=[...feedbackModes,...multiModes,...(report?.advanced_combined?.groups||[]).map(r=>({...r,name:r.name+' ハイブリッド候補'})),...(report?.iir_combined?.groups||[]).map(r=>({...r,name:r.name+' IIR候補'})),...(report?.pure_fir_combined?.groups||[]).map(r=>({...r,name:r.name+' FIR候補'}))];
     const graphRows=[...groups,...individual,...comparisons,...original.map(r=>({...r,name:r.name+' 初期A'})),...individual.filter(r=>r.fir_trial?.frequency_hz?.length).map(r=>({...r.fir_trial,name:r.name+' FIR'}))].filter(r=>r.frequency_hz?.length);
-    if(graphRows.length)results.prepend(hatResponseChart(graphRows,bounds));
+    if(graphRows.length){
+        for(const row of graphRows)for(const curve of [row.before,row.after,row.target])for(const value of curve||[]){
+            bounds[0]=Math.min(bounds[0],Math.floor(value/5)*5-5);
+            bounds[1]=Math.max(bounds[1],Math.ceil(value/5)*5+5);
+        }
+        results.prepend(hatResponseChart(graphRows,bounds));
+    }
     if(points.length){
         for(const point of [...points].reverse()){
             const balance=point.stereo_balance;
@@ -1275,6 +1287,10 @@ function renderHatResults(report){
         results.prepend(node('p',report.combined.reason+(balance?' · 左右差 '+balance.before_db.toFixed(2)+' → '+balance.after_db.toFixed(2)+' dB (共通有効帯域)':'')));
     }
     if(report?.pure_fir_comparison)results.prepend(node('p','FIR単独比較 · '+report.pure_fir_comparison.reason+' · 選択 '+report.pure_fir_comparison.selected));
+    if(report?.electrical_diagnostics)for(const item of report.electrical_diagnostics)results.prepend(node('p','電気測定 '+item.name+' · IN '+item.input_channel+' · THD '+(item.thd||[]).filter(t=>t.valid).length+'周波数合格'));
+    if(report?.spl_reference_status)results.prepend(node('p','絶対音圧 · '+report.spl_reference_status));
+    if(report?.multipoint_feedback)for(const event of report.multipoint_feedback)results.prepend(node('p','多点フィードバック '+event.iteration+' · '+(event.accepted?'採用 · ':'')+event.reason));
+    if(report?.multipoint_modes)for(const [kind,result] of Object.entries(report.multipoint_modes)){results.prepend(node('p',kind.toUpperCase()+' · '+(result.accepted?'全位置合格':result.reason||'未測定')));}
     if(report?.filter_comparison)results.prepend(node('p','方式比較 · '+report.filter_comparison.reason+' · 選択 '+report.filter_comparison.selected));
     if(report?.phase)results.prepend(node('p','位相差調整 · '+report.phase.reason+(report.phase.accepted?' · 採用':' · 見送り')));
     if(report?.crossover){
@@ -1290,6 +1306,17 @@ function renderHatResults(report){
         results.prepend(summary);
     }
     if(report?.selected_filters)results.prepend(node('p','最終候補 · PEQ '+Object.values(report.selected_filters).reduce((n,f)=>n+f.length,0)+'本 · FIR '+Object.keys(report.selected_firs||{}).length+'出力 · 時間差補正 '+Object.values(report.selected_delays||{}).filter(v=>v>0).length+'出力'));
+    if(report?.target_search?.length){
+        const recommendation=report.target_search[0],block=node('article');
+        block.append(node('h3','ターゲット曲線の探索'),node('p','候補 低域 '+recommendation.low_db+' dB / 高域 '+recommendation.high_db+' dB · 実測残差 '+recommendation.error_db.toFixed(2)+' dB'));
+        const edit=node('button','提案を手動ターゲットへ反映');edit.onclick=async()=>{
+            if(!targetEditor)await reloadTargetEditor();
+            if(!targetEditor)return;
+            targetDraft=JSON.parse(JSON.stringify(recommendation.target_points));
+            changeTargetDraft();renderTargetDraft();$('target-editor').open=true;$('target-editor').scrollIntoView({block:'start'});
+        };block.append(edit);results.prepend(block);
+    }
+    if(report?.phase?.mimo_prediction)results.prepend(node('p','複素MIMO予測 · 相対誤差 '+report.phase.mimo_prediction.relative_error_before.toFixed(3)+' → '+report.phase.mimo_prediction.relative_error_after.toFixed(3)));
     if(report?.options?.target_name)results.prepend(node('p','音質ターゲット · '+report.options.target_name));
 }
 async function sendHatHeartbeat(){
@@ -1379,7 +1406,7 @@ async function hatPoll(){
         if(!combinedEnabled)$('hat-timing').checked=false;
         $('hat-combined-confirm-row').hidden=true;
         $('hat-combined-confirm').disabled=hatRunning||busy;
-        $('hat-measure-conditions').textContent=measurementReady?rows.map(r=>r.name+' '+r.measurement_hz.join('–')+' Hz / '+r.measurement_max_dbfs+' dBFS').join(' · ')+'（補正評価は最大16 kHz）':'有効な出力の測定条件を設定してください。';
+        $('hat-measure-conditions').textContent=measurementReady?rows.map(r=>r.name+' '+r.measurement_hz.join('–')+' Hz / '+r.measurement_max_dbfs+' dBFS').join(' · ')+'（補正は実測の有効帯域内）':'有効な出力の測定条件を設定してください。';
         updateDiagnosticControls(rows,multipoint);
         $('hat-start').disabled=busy||hatRunning||hatPending||!hatOptions||!hatTargetPreview||!measurementReady||(multipoint&&rows.length>1&&!combinedEnabled)||liveState?.muted!==true;
         $('hat-stop').disabled=!hatRunning;
@@ -1406,7 +1433,7 @@ async function hatPoll(){
         $('hat-measure-status').textContent=failure||
             [progress?.stage,progress?.position?hatPositionName(progress.position):'',progress?.output,progress?.repeat?'反復 '+progress.repeat:'',levelText].filter(Boolean).join(' · ')||'待機中';
         const grid=$('hat-progress-grid');grid.replaceChildren();
-        const baseline=state.report?.crossover?.initial_outputs||state.report?.initial_outputs||state.report?.outputs||[];
+        const baseline=state.report?.initial_positions?.find(point=>point.position===progress?.position)?.outputs||state.report?.crossover?.initial_outputs||state.report?.initial_outputs||state.report?.outputs||[];
         for(const row of rows){
             const done=baseline.find(r=>r.id===row.id), candidate=state.report?.outputs?.find(r=>r.id===row.id);
             const card=node('article');
@@ -1418,10 +1445,11 @@ async function hatPoll(){
         for(const position of positions){
             const point=state.report?.multipoint?.points?.find(p=>p.position===position);
             const done=point||state.report?.multipoint?.measured_positions?.includes(position)||state.report?.complete;
+            const initialDone=state.report?.initial_positions?.some(p=>p.position===position);
             const card=node('article');card.append(node('strong',hatPositionName(position)),
-                node('p',point?(point.accepted?'合成検証合格':'合成検証見送り'):done?'測定済み':progress?.position===position&&state.running?'測定中':'待機'));grid.append(card);
+                node('p',initialDone?'A: 個別測定済み':'A: 待機'),node('p',point?(point.accepted?'B: 合成検証合格':'B: 合成検証見送り'):done?'B: 測定済み':progress?.position===position&&state.running?'測定中':'B: 待機'));grid.append(card);
         }
-        $('hat-report-html').disabled=!displayed?.report?.complete||displayed?.report?.diagnostic_only;
+        $('hat-report-html').disabled=(!displayed?.report?.complete&&!displayed?.report?.multipoint?.complete)||displayed?.report?.diagnostic_only;
         renderHatResults(displayedHatReport()?.report);
     }catch(e){$('hat-measure-status').textContent=e.message;}
     setTimeout(hatPoll,1000);
@@ -1605,6 +1633,8 @@ function appendDiagnosticSummary(card,row){
         card.append(node('p','歪み・音量依存 '+label+' · '+measurement.reason));
         const values=(measurement.thd||[]).filter(r=>r.valid).map(r=>r.thd_percent);
         if(values.length)card.append(node('p','THD 最大 '+Math.max(...values).toFixed(2)+'% · 音量別 '+(measurement.levels||[]).filter(r=>r.valid).length+'段'));
+        const spl=(measurement.thd||[]).filter(r=>Number.isFinite(r.spl_db));
+        if(spl.length)card.append(node('p','絶対音圧 '+spl.map(r=>r.frequency_hz+' Hz '+r.spl_db.toFixed(1)+' dB SPL').join(' · ')));
     }
 }
 function renderDiagnosticResults(report){
@@ -1662,15 +1692,14 @@ function renderDiagnosticResults(report){
     }
 }
 
-$('hat-report-html').onclick=()=>{
-    const report=displayedHatReport()?.report;
-    if(!report?.complete)return;
-    const doc=document.implementation.createHTMLDocument('車載フィルターレポート');
-    const style=doc.createElement('style');style.textContent='body{font:16px system-ui;margin:2rem;max-width:1000px}img{width:100%;height:auto}pre{white-space:pre-wrap}';doc.head.append(style);
-    const heading=doc.createElement('h1');heading.textContent='車載フィルターレポート';doc.body.append(heading);
-    const root=$('hat-results'), chart=root.querySelector('canvas');
-    if(chart){const image=doc.createElement('img');image.src=chart.toDataURL();doc.body.append(image);}
-    const summary=doc.createElement('pre');summary.textContent=root.innerText;doc.body.append(summary);
-    const link=node('a');const url=URL.createObjectURL(new Blob(['<!doctype html>'+doc.documentElement.outerHTML],{type:'text/html;charset=utf-8'}));
-    link.href=url;link.download='raspi-drc-report-'+new Date().toISOString().slice(0,10)+'.html';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+$('hat-report-html').onclick=async()=>{
+    const data=displayedHatReport();
+    if(!data?.report?.complete&&!data?.report?.multipoint?.complete)return;
+    try{
+        const response=await fetch('/api/hat/report-html?id='+encodeURIComponent(data.id));
+        if(!response.ok)throw Error('レポート生成に失敗しました');
+        const link=node('a'),url=URL.createObjectURL(await response.blob());
+        link.href=url;link.download='raspi-drc-report-'+(data.manifest?.created_date||new Date().toISOString().slice(0,10))+'.html';
+        link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+    }catch(error){$('hat-history-status').textContent=error.message;}
 };
