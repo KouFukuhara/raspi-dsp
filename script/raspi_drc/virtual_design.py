@@ -283,13 +283,45 @@ def residual_feedback(source, config, original_model_hash, observations, candida
             continue
         # B and A2 are measured at the center. Do not extrapolate the residual
         # to other positions or replace the independent validation repeat.
-        bound=config['quality']['repeat_rms_db']
-        update=.5*np.clip(residual,-bound,bound)
-        model.magnitude[0,index,:-1][:,band]+=update[None,:]
-        changes.append(dict(output=output,prediction_error_db=float(core.rms(residual)),updated_bins=int(band.sum())))
+        from .feedback import bounded_residual_update
+        use=np.asarray(row['before'])-np.asarray(row['target'])>=-12.
+        valid=band.copy()
+        valid[band]=use
+        update=bounded_residual_update(residual[use])
+        model.magnitude[0,index,:-1][:,valid]+=update[None,:]
+        changes.append(dict(output=output,prediction_error_db=float(core.rms(residual)),updated_bins=int(valid.sum()),
+                            max_model_update_db=float(np.max(abs(update),initial=0.))))
     if not changes:
         return dict(selected=None,reason='品質確認済みの残差データなし',changes=[])
     result=design(config,model,constraints=constraints)
+    selected=result.get('selected')
+    if selected:
+        mode=result['modes'][selected]
+        from .feedback import total_filter_change
+        delta=total_filter_change(config,candidate['filters'],mode['filters'],candidate['firs'],mode['firs'])
+        result['filter_change_max_db']=delta
+        if max(delta.values(),default=0.)>1.+1e-8:
+            result.update(selected=None,reason='残差候補の全段応答変更幅が1 dBを超過')
+        else:
+            from .input_design import filter_response
+            gains=[]
+            for index,output in enumerate(model.outputs):
+                info=mode['outputs'].get(output)
+                if not info:
+                    continue
+                band=np.isin(core.GRID,info['frequency_hz'])
+                if not band.any():
+                    continue
+                training=model.magnitude[:,index,:-1].mean(axis=1)
+                error,_=core.errors(training,band,config)
+                old=core.db(filter_response(candidate['filters'].get(output,[]),candidate['firs'].get(output),config['sample_rate']))
+                new=core.db(filter_response(mode['filters'].get(output,[]),mode['firs'].get(output),config['sample_rate']))
+                gains.extend((np.sqrt(np.mean((error[:,band]+old[band])**2,axis=1))-
+                              np.sqrt(np.mean((error[:,band]+new[band])**2,axis=1))).tolist())
+            incremental=float(np.mean(gains)) if gains else 0.
+            result['predicted_incremental_improvement_db']=incremental
+            if not gains or min(gains)<-1e-9 or incremental<max(.35,config['quality']['improvement_db']):
+                result.update(selected=None,reason='残差更新後の予測改善量不足・収束')
     result.update(changes=changes,source_run=Path(source).name,created_date=date.today().isoformat())
     save_model(model,destination)
     atomic_json(Path(destination)/'report.json',result)

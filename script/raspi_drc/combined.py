@@ -8,7 +8,7 @@ from .camilla import configure_measurement_capture, impulse_l1_bound, protected_
 from .measurement import ranges
 from .model import fingerprint
 from .numerics import core
-from .feedback import evaluate, common_reliable_band
+from .feedback import evaluate, common_reliable_band, acceptance
 from .filters import signal_sos, validate_filters
 from .usb_level_check import require
 
@@ -38,13 +38,16 @@ def matched_playback(config, capture, playback, filters, firs=None, delays=None,
     return match_playback_paths([(a, am), (b, bm)])
 
 
-def match_playback_paths(paths):
+def match_playback_paths(paths, *, fixed_gain=None):
     """Apply one gain to the baseline and every competing native configuration."""
     paths = deepcopy(tuple(paths))
     for native, manifest in paths:
         require(manifest.get('configuration_hash') == fingerprint(native), '再生経路構成ハッシュ不一致')
     gain = min(row['headroom_gain_db'] for _, manifest in paths
                for row in manifest['outputs'] if not row['muted'])
+    if fixed_gain is not None:
+        require(np.isfinite(fixed_gain) and fixed_gain<=gain+1e-8,'固定基準Aの出力余裕が不足')
+        gain=float(fixed_gain)
     for native, manifest in paths:
         for details in manifest['outputs']:
             if details['muted']:
@@ -280,45 +283,36 @@ def baseline_band(config, rows, baseline):
     for row in rows:
         lo, hi = row['measurement_hz']
         eligible |= (core.GRID >= lo) & (core.GRID <= hi)
-    return trim_band(eligible & baseline[1] & (baseline[2] <= config['quality']['repeat_p95_db']))
+    return trim_band(eligible & baseline[1] & (baseline[2] <= min(config['quality']['repeat_p95_db'],config['quality']['repeat_rms_db'])))
 
 
 def compare(config, rows, captured, filters, has_advanced=False, common_band=None):
-    """Hold A's frequency mask and anchor fixed throughout the A/B/A2 comparison."""
+    """Freeze A's reference; partial-band display is exploratory only."""
     baseline, trial, restored = captured
-    band = baseline_band(config, rows, baseline) if common_band is None else common_band
-    partial = config['quality'].get('partial_band_retries') is not None
-    if partial:
-        initial_band = band.copy()
-        if initial_band.any():
-            _, anchor = core.errors(np.atleast_2d(baseline[0]), initial_band, config)
-        band = common_reliable_band(band, captured, config)
-        if not band.any():
-            return dict(accepted=False, reason='合成比較の連続有効帯域不足', valid_ranges_hz=[], frequency_hz=[],
-                        before=[], after=[], restored=[], target=[], anchor_db=None, before_db=None, after_db=None,
-                        improvement_db=None, baseline_drift_db=None)
+    band = baseline_band(config, rows, baseline) if common_band is None else np.asarray(common_band,bool)
     require(band.any() and core.rms(baseline[2][band]) <= config['quality']['repeat_rms_db'],
             '合成基準測定の連続有効帯域・反復品質不足')
-    centers_valid = True
-    for filt in filters:
-        index = int(np.argmin(abs(core.GRID-filt['frequency_hz'])))
-        centers_valid &= bool(band[index])
-    if not partial:
-        require(centers_valid, '合成測定でPEQ中心周波数の品質を確認できません')
-    for measurement in (trial, restored):
-        require(np.all(measurement[1][band]) and np.max(measurement[2][band]) <= config['quality']['repeat_p95_db']
-                and core.rms(measurement[2][band]) <= config['quality']['repeat_rms_db'],
-                '合成比較で基準の有効帯域・反復品質を維持できません')
-    if not partial:
-        _, anchor = core.errors(np.atleast_2d(baseline[0]), band, config)
-    result = evaluate(baseline[0], trial[0], restored[0], band, config, anchor, filters or has_advanced)
+    _,anchor=core.errors(np.atleast_2d(baseline[0]),band,config)
+    available=common_reliable_band(band,captured,config)
+    missing=band & ~available
+    centers_valid=all(band[int(np.argmin(abs(core.GRID-f['frequency_hz'])))] for f in filters)
+    # For formal acceptance the full original A mask is required. Invalid B/A2
+    # bins can still be displayed as a separately labelled exploratory comparison.
+    quality_ok=not missing.any() and all(core.rms(m[2][band])<=config['quality']['repeat_rms_db'] for m in captured)
+    result=evaluate(baseline[0],trial[0],restored[0],band,config,anchor,filters or has_advanced,
+                   quality_masks=[np.ones(len(band),bool) if quality_ok else ~band])
     if not centers_valid:
-        result.update(accepted=False, reason='合成測定でPEQ中心周波数の品質を確認できません')
-    result['centers_verified'] = centers_valid
-    result.update(valid_ranges_hz=ranges(band), frequency_hz=core.GRID[band].tolist(),
-                  before=(baseline[0][band]-anchor[0]).tolist(), after=(trial[0][band]-anchor[0]).tolist(),
-                  restored=(restored[0][band]-anchor[0]).tolist(), anchor_db=float(anchor[0]),
-                  target=core.target(config)[band].tolist())
+        result.update(accepted=False,status='remeasure',reason='合成測定でPEQ中心周波数の品質を確認できません')
+    result.update(centers_verified=centers_valid,missing_bins=int(missing.sum()),missing_ranges_hz=ranges(missing),
+                  required_ranges_hz=ranges(band),required_frequency_hz=core.GRID[band].tolist(),
+                  valid_ranges_hz=ranges(available),frequency_hz=core.GRID[available].tolist(),
+                  before=(baseline[0][available]-anchor[0]).tolist(),after=(trial[0][available]-anchor[0]).tolist(),
+                  restored=(restored[0][available]-anchor[0]).tolist(),anchor_db=float(anchor[0]),
+                  target=core.target(config)[available].tolist())
+    if not quality_ok and available.any():
+        result['exploratory']=evaluate(baseline[0],trial[0],restored[0],available,config,anchor,filters or has_advanced)
+        result['exploratory']['accepted']=False
+        result['exploratory']['status']='exploratory'
     return result
 
 
@@ -344,23 +338,70 @@ def stereo_balance(results, config):
                            level_restored_db=float(np.mean(restored[level_band])),
                            level_bins=int(level_band.sum()),
                            shape_before_db=core.rms(before-before.mean()),
-                           shape_after_db=core.rms(after-after.mean()))
+                           shape_after_db=core.rms(after-after.mean()),
+                           level_uncertainty_db=abs(float(np.mean((before-restored)[level_band]))),
+                           shape_uncertainty_db=core.rms((before-restored)-(before-restored).mean()))
     return dict(before_db=core.rms(before), after_db=core.rms(after), improvement_db=improvement,
-                **level_metrics, baseline_drift_db=drift, accepted=(drift <= config['quality']['baseline_rms_db']
-                    and improvement >= -max(drift, config['quality']['improvement_db'])),
+                **level_metrics, baseline_drift_db=drift, accepted=(drift <= min(1.,config['quality']['baseline_rms_db'])+1e-9
+                    and improvement >= -drift-1e-9
+                    and (not level_metrics or (abs(level_metrics['level_after_db'])<=abs(level_metrics['level_before_db'])+level_metrics['level_uncertainty_db']+1e-9
+                         and level_metrics['shape_after_db']<=level_metrics['shape_before_db']+level_metrics['shape_uncertainty_db']+1e-9))),
                 frequency_hz=grid.tolist())
 
 
-def accept_groups(results, config):
-    """Reject drift or any regression; require significant improvement overall."""
-    if not results or any(row['baseline_drift_db'] is None or row['improvement_db'] is None
-                          or not row.get('centers_verified', True) for row in results):
-        return False
-    stable = all(row['baseline_drift_db'] <= config['quality']['baseline_rms_db']
-                 and row['improvement_db'] >= -row['baseline_drift_db'] for row in results)
-    overall = next((row for row in results if row['id'] == 'all'), None)
-    balance = stereo_balance(results, config)
-    return bool(stable and overall and overall['accepted'] and (balance is None or balance['accepted']))
+def group_decision(results, config, *, required_groups=None):
+    """L/R are the primary paths; every required group must remain non-degraded."""
+    names={row['id'] for row in results}
+    if required_groups is None and config.get('hat_workflow',{}).get('combined_measurement_groups'):
+        from .measurement import output_plan
+        required_groups=[name for name,_ in groups(output_plan(config),config['hat_workflow']['combined_measurement_groups'])]
+    required=set(required_groups or names)
+    missing=(not results or names!=required or 'all' not in required or
+             any(row.get('baseline_drift_db') is None or row.get('improvement_db') is None or
+                 row.get('missing_bins',0) or not row.get('centers_verified',True) for row in results))
+    stereo={'left','right'}<=required
+    balance=stereo_balance(results,config) if stereo and not missing else None
+    if missing or (stereo and balance is None):
+        return acceptance(None,None,[],config,missing=True)
+    primary=[row for row in results if row['id'] in ('left','right')] if stereo else results
+    improvements=[row['improvement_db'] for row in results]
+    drift=max(row['baseline_drift_db'] for row in results)
+    constraints={'lr_balance':bool(balance and balance['accepted'])} if stereo else {}
+    loads=[row['dsp_load_peak_percent'] for row in results if row.get('dsp_load_peak_percent') is not None]
+    if loads:
+        constraints['load']=bool(all(np.isfinite(load) and 0<=load<=config.get('hat_workflow',{}).get('max_dsp_load_percent',90.)
+                                     for load in loads))
+    # Check crossover neighbourhoods from the fixed output settings. A group
+    # must retain the complete A comparison band in each applicable overlap.
+    configured={row['id']:row for row in config.get('outputs',[]) if row.get('enabled') and not row.get('muted')}
+    cross=[]
+    for row in results:
+        ids=row.get('outputs',list(configured))
+        sections=[section for output in ids if output in configured for section in configured[output].get('crossover',[])]
+        low={section['frequency_hz'] for section in sections if section['type']=='lowpass'}
+        high={section['frequency_hz'] for section in sections if section['type']=='highpass'}
+        f=np.asarray(row.get('frequency_hz',[]))
+        for fc in sorted(low&high):
+            required_band=(core.GRID>=fc/2**.25)&(core.GRID<=fc*2**.25)
+            complete=np.all(np.isin(core.GRID[required_band],f))
+            mask=(f>=fc/2**.25)&(f<=fc*2**.25)
+            item=dict(group=row['id'],frequency_hz=fc,complete=bool(complete))
+            if mask.any():
+                before=np.asarray(row['before'])[mask]-np.asarray(row['target'])[mask]
+                after=np.asarray(row['after'])[mask]-np.asarray(row['target'])[mask]
+                item['improvement_db']=core.rms(before)-core.rms(after)
+            cross.append(item)
+    if cross:
+        constraints['crossover']=all(x['complete'] and x.get('improvement_db',-np.inf)>=-1e-9 for x in cross)
+    result=acceptance(float(np.mean([row['improvement_db'] for row in primary])),drift,improvements,
+                      config,constraints=constraints)
+    result.update(primary_improvement_db=float(np.mean([row['improvement_db'] for row in primary])),
+                  paths={row['id']:row['improvement_db'] for row in results},crossover=cross,baseline_drift_db=drift)
+    return result
+
+
+def accept_groups(results, config, *, required_groups=None):
+    return group_decision(results,config,required_groups=required_groups)['accepted']
 
 
 def design_balanced_peq(config, rows, individual, previous_filters, results):
@@ -480,25 +521,20 @@ def compare_design_results(hybrid, iir, config):
     if set(a)!=set(b):
         return dict(selected='iir',reason='比較経路不一致・IIRを優先')
     improvements={'hybrid':0., 'iir':0.}
+    primary=['left','right'] if a.keys()>={'left','right'} else list(a)
     for name in a:
-        grid,ai,bi=np.intersect1d(a[name]['frequency_hz'],b[name]['frequency_hz'],return_indices=True)
-        if not trim_band(np.isin(core.GRID,grid)).any():
-            return dict(selected='iir',reason='共通有効帯域不足・IIRを優先')
-        for kind,group,idx in [('hybrid',a[name],ai),('iir',b[name],bi)]:
-            target=np.asarray(group['target'])[idx]
-            improvements[kind] += core.rms(np.asarray(group['before'])[idx]-target)-core.rms(np.asarray(group['after'])[idx]-target)
-    if a.keys() >= {'left','right'}:
-        grid=core.GRID
-        for group in (a['left'],a['right'],b['left'],b['right']):
-            grid=np.intersect1d(grid,group['frequency_hz'])
-        if not trim_band(np.isin(core.GRID,grid)).any():
-            return dict(selected='iir',reason='左右共通有効帯域不足・IIRを優先')
-        for kind,groups in [('hybrid',a),('iir',b)]:
-            left,right=groups['left'],groups['right']
-            li=np.searchsorted(left['frequency_hz'],grid); ri=np.searchsorted(right['frequency_hz'],grid)
-            offset=left['anchor_db']-left['attenuation_db']-right['anchor_db']+right['attenuation_db']
-            stereo=[core.rms(np.asarray(left[key])[li]-np.asarray(right[key])[ri]+offset) for key in ('before','after')]
-            improvements[kind]+=stereo[0]-stereo[1]
+        first,second=b[name],a[name]
+        if first['frequency_hz']!=second['frequency_hz'] or first['target']!=second['target'] or not first['frequency_hz']:
+            return dict(selected='iir',reason='固定評価帯域不一致・既存合格IIRを維持')
+        target=np.asarray(first['target'])
+        before=np.asarray(first['before'])
+        offset=second['anchor_db']-second.get('attenuation_db',0.)-first['anchor_db']+first.get('attenuation_db',0.)
+        if core.rms(np.asarray(second['before'])+offset-before)>min(1.,config['quality']['baseline_rms_db'])+1e-9:
+            return dict(selected='iir',reason='固定基準Aの再現性不足・既存合格IIRを維持')
+        if name in primary:
+            improvements['iir']+=(core.rms(before-target)-core.rms(np.asarray(first['after'])-target))/len(primary)
+            improvements['hybrid']+=(core.rms(before-target)-core.rms(np.asarray(second['after'])+offset-target))/len(primary)
+
     threshold=max(config['quality']['improvement_db'], max(g['baseline_drift_db'] for group in (a,b) for g in group.values()))
     selected='hybrid' if improvements['hybrid']-improvements['iir']>=threshold else 'iir'
     return dict(selected=selected,reason='共通有効帯域の実測誤差・左右差で比較',

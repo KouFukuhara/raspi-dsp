@@ -160,7 +160,7 @@ class CrossoverTest(unittest.TestCase):
         _,pair=combined.matched_playback(self.config,self.hw['playback_device'],self.hw['playback_device'],{},candidate_config=design)
         native,manifest=combined.unity_playback(*pair); manifest['settings_hash']=fingerprint(self.config)
         report=dict(complete=True,simulated=False,settings_hash=fingerprint(self.config),configuration_hash=fingerprint(native),
-                    outputs=[dict(id=r['id']) for r in self.rows],combined=dict(complete=True),
+                    outputs=[dict(id=r['id']) for r in self.rows],combined=dict(complete=True,accepted=True),
                     selected_crossovers=crossover.selected_sections(design),selected_filters={r['id']:[] for r in self.rows})
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder); run_id='a'*32; destination=root/'hat_measurement'/run_id;destination.mkdir(parents=True)

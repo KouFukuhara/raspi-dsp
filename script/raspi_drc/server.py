@@ -357,8 +357,25 @@ def recover_hat(server, job, destination):
         report_path = destination/'report.json'
         if job is not None and job.returncode == 0 and report_path.exists():
             report=json.loads(report_path.read_text())
+            # A completed report may describe a rejected candidate or a
+            # measurement-only job. Keep a pending trial only after verified
+            # candidate publication and its successful muted transition.
             if report.get('complete') is True and not report.get('diagnostic_only') and not report.get('measurement_only'):
-                return
+                state_path=destination/'trial_state.json'
+                manifest_path=destination/'manifest.json'
+                candidate_path=destination/'candidate.json'
+                if state_path.is_file() and manifest_path.is_file() and candidate_path.is_file():
+                    state=json.loads(state_path.read_text())
+                    manifest=json.loads(manifest_path.read_text())
+                    transaction=report.get('feedback_transaction',{})
+                    if (state.get('state')=='candidate_muted' and state.get('configuration_hash')==report.get('configuration_hash')
+                            and manifest.get('configuration_hash')==fingerprint(json.loads(candidate_path.read_text()))
+                            and (not transaction or transaction.get('accepted') is True and transaction.get('candidate_id')==manifest['configuration_hash'])):
+                        return
+        # Some intentional restores finish in the worker. If it has removed the
+        # marker already, there is no pending trial for the recovery worker.
+        if hat_profile.pending() is None:
+            return
         for attempt in range(12):
             try:
                 hat_profile.restore(destination, startup=job is None)
@@ -1062,6 +1079,8 @@ class Handler(BaseHTTPRequestHandler):
                             raise ValueError('基準測定専用モードの条件不正')
                         options['measurement_only']=True
                     if raw_options.get('virtual_design'):
+                        if not raw_options.get('measurement_only') and raw_options.get('diagnostic_optimization') is not True:
+                            raise ValueError('自動補正の実測採否にはTHD・音量別周波数特性の検証が必要です')
                         if diagnostic_request is not None or not options['compare_filters'] or requested_manual_filters is not None or manual_delays is not None or manual_adjustments is not None or crossover_trial is not None:
                             raise ValueError('仮想自動補正は個別手動指定と併用できません')
                         options['virtual_design']=True

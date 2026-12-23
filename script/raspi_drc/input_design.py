@@ -185,7 +185,7 @@ def objective_policy(config, phase_ready=False, arrivals_ready=False, crossover_
                 mode='complex' if phase_ready else 'amplitude_only')
 
 
-def design_input_eq(config, groups, positions, *, branches=None, diagnostic_masks=None):
+def design_input_eq(config, groups, positions, *, branches=None, diagnostic_masks=None, previous_input_eq=None, fixed_anchor_db=None, fixed_ranges=None):
     """Fit stereo input EQ on measured L/R. Selection uses training repeats only."""
     from .alignment import octave_bins,bin_average
     from .camilla import protected_preview
@@ -208,6 +208,12 @@ def design_input_eq(config, groups, positions, *, branches=None, diagnostic_mask
             inside=(core.GRID>=row['correction_hz'][0])&(core.GRID<=row['correction_hz'][1])
             band &= ~inside | np.asarray(diagnostic_masks.get(row['id'],np.zeros(len(core.GRID),bool)))
     band &= np.logical_and.reduce([groups[p,'all']['measured_band'] for p in positions])
+    if fixed_ranges is not None:
+        fixed=np.zeros(len(core.GRID),bool)
+        for lo,hi in fixed_ranges:fixed |= (core.GRID>=lo)&(core.GRID<=hi)
+        if not np.all(band[fixed]):
+            return dict(eligible=False,application_allowed=False,reason='残差更新の固定有効帯域不足',measurement_plan=plan)
+        band=fixed
     bins=octave_bins(core.GRID,band)
     anchor_band=band&(core.GRID>=500)&(core.GRID<=2000)
     anchor_bins=octave_bins(core.GRID,anchor_band)
@@ -215,7 +221,10 @@ def design_input_eq(config, groups, positions, *, branches=None, diagnostic_mask
         return dict(eligible=False,application_allowed=False,
                     reason='左右共通有効帯域または500–2000 Hzの基準不足・全地点の再測定が必要',
                     measurement_plan=plan,available_anchor_bins=len(anchor_bins))
-    anchor=np.mean(np.median(bin_average(lr[:,:,:-1].mean(axis=2)-target,anchor_bins),axis=-1),axis=1)
+    anchor=np.array(fixed_anchor_db,float) if fixed_anchor_db is not None else np.mean(
+        np.median(bin_average(lr[:,:,:-1].mean(axis=2)-target,anchor_bins),axis=-1),axis=1)
+    if anchor.shape!=(len(positions),) or not np.isfinite(anchor).all():
+        raise ValueError('入力EQ残差更新の固定基準不正')
     errors=lr-anchor[:,None,None,None]-target
     phase_ready=all(np.all(np.asarray(item.get('phase_verified',np.zeros(len(core.GRID),bool)))[band])
                     and item.get('normalized_prediction') is not None for item in required)
@@ -283,8 +292,12 @@ def design_input_eq(config, groups, positions, *, branches=None, diagnostic_mask
                     path_rms_db=np.sqrt(np.mean(corrected**2,axis=-1)).tolist(),
                     level_db=level.tolist(),shape_rms_db=np.sqrt(np.mean(shape**2,axis=-1)).tolist())
     training_repeat=0;validate_repeat=lr.shape[2]-1
-    baseline=evaluate(np.ones((2,len(f)),complex),training_repeat)
-    reference=evaluate(np.ones((2,len(f)),complex),validate_repeat)
+    previous=previous_input_eq or {}
+    previous_response=np.array([filter_response(previous.get(side,{}).get('peq',[]),
+        previous.get(side,{}).get('fir'),config['sample_rate']) for side in SIDES])
+    baseline=evaluate(previous_response,training_repeat)
+    reference=evaluate(previous_response,validate_repeat)
+    dense=np.linspace(0,config['sample_rate']/2,16385)
     side_candidates=[]
     branches=branches or {}
     for j,side in enumerate(SIDES):
@@ -300,6 +313,12 @@ def design_input_eq(config, groups, positions, *, branches=None, diagnostic_mask
                       after=residual[band].tolist(),target=np.zeros(band.sum()).tolist(),best_filters=initial)
             fir,report=advanced.select_fir_length(config,row,data,(err+eq)[:,band])
             variants.append((kind,dict(peq=initial,fir=fir),report))
+        if previous_input_eq is not None:
+            from .feedback import peq_variants
+            old=previous.get(side,{})
+            variants.append(('previous',old,None))
+            for peq_variant in peq_variants(old.get('peq',[]),peq,config):
+                variants.append(('residual',dict(peq=peq_variant,fir=old.get('fir')),None))
         choices=[]
         for kind,eq,report in variants:
             try:
@@ -308,7 +327,15 @@ def design_input_eq(config, groups, positions, *, branches=None, diagnostic_mask
                 continue
             normalized=normalized.get(side,{})
             response=filter_response(normalized.get('peq',[]),normalized.get('fir'),config['sample_rate'])
-            choices.append(dict(kind=kind,eq=normalized,response=response,fir_comparison=report))
+            change=0.
+            if previous_input_eq is not None:
+                old=previous.get(side,{})
+                old_response=filter_response(old.get('peq',[]),old.get('fir'),config['sample_rate'],dense)
+                new_response=filter_response(normalized.get('peq',[]),normalized.get('fir'),config['sample_rate'],dense)
+                change=float(np.max(abs(core.db(new_response)-core.db(old_response))))
+                if change>1.+1e-8:
+                    continue
+            choices.append(dict(kind=kind,eq=normalized,response=response,fir_comparison=report,change=change))
         side_candidates.append(choices)
     candidates=[]
     best=None
@@ -324,8 +351,8 @@ def design_input_eq(config, groups, positions, *, branches=None, diagnostic_mask
             allowed=(np.all(np.asarray(assessment['path_rms_db'])<=np.asarray(baseline['path_rms_db'])+.5)
                      and np.all(abs(np.asarray(assessment['level_db']))<=abs(np.asarray(baseline['level_db']))+.5))
             record=dict(methods=[left['kind'],right['kind']],input_eq=eq,training=assessment,
-                        eligible=bool(eq and allowed and improvement>=config['quality']['improvement_db']),
-                        length_comparison=[left['fir_comparison'],right['fir_comparison']],complexity=complexity)
+                        eligible=bool(eq and eq!=previous and allowed and improvement>=max(.35,config['quality']['improvement_db'])),
+                        length_comparison=[left['fir_comparison'],right['fir_comparison']],complexity=complexity,filter_change_max_db=[left['change'],right['change']])
             if record['eligible']:
                 hw=config['hat_workflow'];capture=hw['playback_device'] if config['source']=='rca' else config['airplay_capture_device']
                 try:
@@ -350,4 +377,43 @@ def design_input_eq(config, groups, positions, *, branches=None, diagnostic_mask
                 reason='独立反復の改善を確認・全9経路B/A2の実測待ち' if pass_validation else '独立反復不合格・別収録で再評価',
                 selected=selected,candidates=candidates,policy=policy,measurement_plan=plan,
                 fixed_branch_hash=branch_fingerprint(config,branches.get('filters'),branches.get('firs'),branches.get('delays')),
-                valid_ranges_hz=ranges(band),selection_repeat='training',normal_configuration_hash=required[0]['normal_hash'])
+                valid_ranges_hz=ranges(band),selection_repeat='training',normal_configuration_hash=required[0]['normal_hash'],fixed_anchor_db=anchor.tolist())
+
+def residual_input_eq(config, groups, positions, comparison, initial_design, *, diagnostic_masks=None):
+    """Update training A from measured B minus the current L/R filter prediction.
+
+    Keep independent A validation, target anchor, fixed branches and original
+    evaluation ranges. Group phase is unavailable for these updated estimates.
+    """
+    from .feedback import bounded_residual_update
+    current=initial_design['selected']['input_eq']
+    if not comparison.get('complete') or not comparison.get('accepted'):
+        return dict(eligible=False,reason='残差更新の実測候補品質不足')
+    updated=deepcopy(groups)
+    changes=[]
+    measured={(point['position'],g['id']):g for point in comparison['points'] for g in point['groups']}
+    for pos in positions:
+        for side in SIDES:
+            item=updated.get((pos,side))
+            group=measured.get((pos,side))
+            if item is None or group is None or group.get('missing_bins') or group.get('baseline_drift_db') is None:
+                return dict(eligible=False,reason='残差更新の必須経路欠落')
+            f=np.asarray(group['frequency_hz']);mask=np.isin(core.GRID,f)
+            if not np.array_equal(core.GRID[mask],f):
+                return dict(eligible=False,reason='残差更新の周波数格子不一致')
+            eq=current.get(side,{})
+            predicted=core.db(filter_response(eq.get('peq',[]),eq.get('fir'),config['sample_rate']))
+            residual=np.asarray(group['after'])-np.asarray(group['before'])-predicted[mask]
+            # Actual deep cancellation or unreliable bands must not be inverted.
+            qualified=(np.asarray(group['before'])-np.asarray(group['target'])>=-12.)&item['measured_band'][mask]
+            usable=mask.copy();usable[mask]=qualified
+            update=bounded_residual_update(residual[qualified])
+            item['response_db'][:-1,usable]+=update[None,:]
+            changes.append(dict(position=pos,group=side,prediction_error_db=core.rms(residual),
+                                max_model_update_db=float(np.max(abs(update),initial=0.)),updated_bins=int(usable.sum())))
+    for item in updated.values():
+        item['phase_verified']=np.zeros(len(core.GRID),bool)
+    result=design_input_eq(config,updated,positions,diagnostic_masks=diagnostic_masks,previous_input_eq=current,
+                           fixed_anchor_db=initial_design['fixed_anchor_db'],fixed_ranges=initial_design['valid_ranges_hz'])
+    result.update(changes=changes,model_update_rate=.5,model_update_limit_db=1.)
+    return result

@@ -21,8 +21,40 @@ def common_reliable_band(band, measurements, config):
     return band
 
 
-def evaluate(baseline, trial, restored, band, config, anchor, filters):
+def acceptance(improvement, drift, point_improvements, config, *, candidate=True, missing=False, constraints=None):
+    """One acceptance policy for individual, stereo and multipoint measurements."""
+    constraints=dict(constraints or {})
+    limit=min(1.,config['quality']['baseline_rms_db'])
+    threshold=max(.35,config['quality']['improvement_db'],drift or 0.)
+    eps=1e-9
+    if any(constraints.get(key) is False for key in ('clipping','protection','load')):
+        status,reason='safety_stop','クリップ・保護・負荷制約違反'
+    elif missing or improvement is None or drift is None or not point_improvements:
+        status,reason='remeasure','必須経路・基準有効帯域・復元A2の測定不足'
+    elif drift>limit+eps:
+        status,reason='invalid_reference','基準測定の再現性不足'
+    elif not candidate:
+        status,reason='no_candidate','補正候補なし'
+    elif any(value is not True for value in constraints.values()):
+        status,reason='constraint_failed','必須制約の検証不足または不合格'
+    elif improvement+eps<threshold or min(point_improvements)<-eps:
+        status,reason='insufficient_improvement','実測改善不足'
+    else:
+        status,reason='accepted','実測改善基準達成'
+    return dict(accepted=status=='accepted',status=status,reason=reason,
+                acceptance_threshold_db=float(threshold),baseline_drift_limit_db=float(limit),
+                constraints=constraints)
+
+
+def evaluate(baseline, trial, restored, band, config, anchor, filters, *, quality_masks=None, constraints=None):
     """Compare measurements over the original valid band and fixed reference."""
+    band=np.asarray(band,bool)
+    missing=trial is None or restored is None
+    if quality_masks is not None:
+        missing |= not all(np.all(np.asarray(mask,bool)[...,band]) for mask in quality_masks)
+    if missing:
+        return dict(acceptance(None,None,[],config,missing=True,constraints=constraints),before_db=None,
+                    after_db=None,improvement_db=None,baseline_drift_db=None,point_improvements_db=[])
     baseline, trial, restored = [np.atleast_2d(np.asarray(values,dtype=float)) for values in (baseline,trial,restored)]
     if (baseline.shape != trial.shape or baseline.shape != restored.shape or baseline.shape[1] != len(core.GRID)
             or not np.any(band) or not all(np.isfinite(values[:,band]).all() for values in (baseline,trial,restored))):
@@ -36,43 +68,144 @@ def evaluate(baseline, trial, restored, band, config, anchor, filters):
     variation = core.rms((baseline-restored)[:,band])
     before_db, after_db = core.rms(before), core.rms(after)
     improvement = before_db-after_db
-    point_improvements = np.sqrt(np.mean(before**2,axis=1))-np.sqrt(np.mean(after**2,axis=1))
-    threshold = max(config['quality']['improvement_db'], variation)
-    if not filters:
-        reason = '補正候補なし'
-    elif variation > config['quality']['baseline_rms_db']:
-        reason = '基準測定の再現性不足'
-    elif improvement < threshold or min(point_improvements) < 0:
-        reason = '実測改善不足'
-    else:
-        reason = '実測改善基準達成'
-    return dict(accepted=reason=='実測改善基準達成', before_db=before_db, after_db=after_db,
-                improvement_db=improvement, baseline_drift_db=variation, acceptance_threshold_db=threshold,
-                point_improvements_db=point_improvements.tolist(), reason=reason)
+    point_improvements = (np.sqrt(np.mean(before**2,axis=1))-np.sqrt(np.mean(after**2,axis=1))).tolist()
+    return dict(acceptance(improvement,variation,point_improvements,config,candidate=bool(filters),constraints=constraints),
+                before_db=before_db,after_db=after_db,improvement_db=improvement,baseline_drift_db=variation,
+                point_improvements_db=point_improvements)
 
 
-def residual_candidate(measured, band, config, anchor, current_filters):
-    """Redesign the total PEQ using the measured residual and fixed reference.
+def compare_rounds(first, trial, config):
+    """Compare a later measured candidate with the best on its original A reference.
 
-    The known current response is removed in the numerical model before fitting;
-    candidate filters replace the current correction instead of stacking on it.
+    Repeated A levels are translated using the recorded electrical attenuation.
+    All positions, paths, frequency bins and target values must match.
     """
-    measured = np.atleast_2d(np.asarray(measured,dtype=float))
-    anchor = np.asarray(anchor,dtype=float)
-    if measured.shape[1] != len(core.GRID) or anchor.shape != (len(measured),) or not np.any(band):
+    def indexed(result):
+        return {(point['position'],group['id']):group for point in result.get('points',[])
+                for group in point['groups']}
+    old,new=indexed(first),indexed(trial)
+    if not trial.get('accepted') or not old or set(old)!=set(new):
+        return dict(accepted=False,reason='最良候補と比較する必須経路の品質不足')
+    points={};records=[];primary=[]
+    for key,a in old.items():
+        b=new[key]
+        if (a['frequency_hz']!=b['frequency_hz'] or a['target']!=b['target']
+                or not a['frequency_hz']
+                or (a.get('baseline_id') is not None and a['baseline_id']!=b.get('baseline_id'))
+                or (a.get('input_dbfs') is not None and abs(a['input_dbfs']-b.get('input_dbfs',float('inf')))>.05)):
+            return dict(accepted=False,reason='最良候補の固定評価帯域・ターゲット不一致')
+        offset=(b['anchor_db']-b.get('attenuation_db',0.))-(a['anchor_db']-a.get('attenuation_db',0.))
+        target=np.asarray(a['target'])
+        original=np.asarray(a['before'])
+        old_after=np.asarray(a['after']) if first.get('accepted') else original
+        before=np.asarray(b['before'])+offset
+        after=np.asarray(b['after'])+offset
+        restored=np.asarray(b['restored'])+offset
+        drift=max(core.rms(original-before),core.rms(original-restored),b['baseline_drift_db'])
+        if drift>min(1.,config['quality']['baseline_rms_db'])+1e-9:
+            return dict(accepted=False,reason='最良候補の固定基準Aの再現性不足',baseline_drift_db=drift)
+        improvement=core.rms(old_after-target)-core.rms(after-target)
+        original_improvement=core.rms(original-target)-core.rms(after-target)
+        records.append(dict(position=key[0],group=key[1],incremental_improvement_db=improvement,
+                            original_improvement_db=original_improvement,baseline_drift_db=drift))
+        points.setdefault(key[0],[]).append(improvement)
+        if key[1] in ('left','right') or not any(k[1] in ('left','right') for k in old):
+            primary.append(improvement)
+    drift=max(r['baseline_drift_db'] for r in records)
+    improvements=[min(v) for v in points.values()]
+    result=acceptance(float(np.mean(primary)),drift,improvements,config)
+    result.update(records=records,incremental_improvement_db=float(np.mean(primary)))
+    return result
+
+
+def bounded_residual_update(residual, *, rate=.5, max_change_db=1.):
+    """Apply a damped model correction without unbounded extrapolation."""
+    value=np.asarray(residual,float)
+    if not np.isfinite(value).all() or not 0<rate<=1 or not 0<max_change_db<=1:
+        raise ValueError('実測残差更新条件不正')
+    return np.clip(rate*value,-max_change_db,max_change_db)
+
+
+def total_filter_change(config, before, after, before_firs=None, after_firs=None):
+    """Maximum realized response change on the dense full-Nyquist grid."""
+    from .input_design import filter_response
+    rate=config['sample_rate'];grid=np.linspace(0,rate/2,16385)
+    before_firs,after_firs=before_firs or {},after_firs or {}
+    result={}
+    for output in set(before)|set(after)|set(before_firs)|set(after_firs):
+        a=filter_response(before.get(output,[]),before_firs.get(output),rate,grid)
+        b=filter_response(after.get(output,[]),after_firs.get(output),rate,grid)
+        result[output]=float(np.max(abs(core.db(b)-core.db(a))))
+    return result
+
+
+def peq_variants(current, proposed, config):
+    """Complete replacements, including small gain steps when a new fit is too large."""
+    from copy import deepcopy
+    yield proposed
+    for i,peak in enumerate(current):
+        for change in (-.5,.5):
+            gain=peak['gain_db']+change
+            if -config['peq']['max_filter_cut_db']<=gain<=0:
+                candidate=deepcopy(current)
+                if gain==0:
+                    del candidate[i]
+                else:
+                    candidate[i]['gain_db']=gain
+                yield candidate
+    if len(current)<config['peq']['max_filters']:
+        for peak in proposed:
+            candidate=dict(peak,gain_db=-.5)
+            if not any(f['frequency_hz']==candidate['frequency_hz'] and f['q']==candidate['q'] for f in current):
+                yield [*current,candidate]
+
+
+def residual_candidate(measured, band, config, anchor, current_filters, *, baseline=None):
+    """Fit a total PEQ to a damped estimate of A; replace the old correction."""
+    from .filters import equalizer_response
+    measured=np.atleast_2d(np.asarray(measured,dtype=float))
+    anchor=np.asarray(anchor,dtype=float)
+    if measured.shape[1]!=len(core.GRID) or anchor.shape!=(len(measured),) or not np.any(band):
         raise ValueError('残差設計の測定条件不正')
-    current_response = np.zeros(len(core.GRID))
-    for filt in current_filters:
-        current_response += core.peak_response(filt['frequency_hz'],filt['q'],filt['gain_db'])
-    residual = measured-anchor[:,None]-core.target(config)
-    uncorrected = residual-current_response
-    filters, response = core.fit_peq(uncorrected,band,config)
-    predicted = residual+response-current_response
-    before, after = core.rms(residual[:,band]),core.rms(predicted[:,band])
-    improvements = np.sqrt(np.mean(residual[:,band]**2,axis=1))-np.sqrt(np.mean(predicted[:,band]**2,axis=1))
-    eligible = bool(filters != current_filters and before-after >= config['quality']['improvement_db'] and min(improvements)>=0)
-    return dict(filters=filters, before_db=before, predicted_db=after, predicted_improvement_db=before-after,
-                eligible=eligible, reason='次候補の試験測定が必要' if eligible else '残差改善不足・収束')
+    rate=config['sample_rate']
+    _,current_response=equalizer_response(current_filters,rate,core.GRID)
+    residual=measured-anchor[:,None]-core.target(config)
+    uncorrected=residual-current_response
+    prediction_error=None;update_db=0.
+    if current_filters and baseline is not None:
+        a=np.atleast_2d(np.asarray(baseline,float))-anchor[:,None]-core.target(config)
+        if a.shape!=residual.shape:
+            raise ValueError('残差の固定基準Aが不一致')
+        prediction_error=residual-a-current_response
+        qualified=band & np.all(a>=-12.,axis=0)
+        uncorrected=a.copy()
+        update=bounded_residual_update(prediction_error[:,qualified])
+        uncorrected[:,qualified]+=update
+        update_db=float(np.max(abs(update),initial=0.))
+    proposed,_=core.fit_peq(uncorrected,band,config)
+    before=core.rms(residual[:,band])
+    best=None
+    grid=np.linspace(0,rate/2,8193)
+    _,old_full=equalizer_response(current_filters,rate,grid)
+    for candidate in peq_variants(current_filters,proposed,config) if current_filters else (proposed,):
+        if candidate==current_filters:
+            continue
+        _,full=equalizer_response(candidate,rate,grid)
+        step=float(np.max(abs(full-old_full)))
+        if (np.min(full)<-config['peq']['max_total_cut_db']-1e-8 or
+                current_filters and step>1.+1e-8):
+            continue
+        _,response=equalizer_response(candidate,rate,core.GRID)
+        predicted=residual+response-current_response
+        after=core.rms(predicted[:,band])
+        improvements=np.sqrt(np.mean(residual[:,band]**2,axis=1))-np.sqrt(np.mean(predicted[:,band]**2,axis=1))
+        if min(improvements)>=-1e-9 and before-after>=max(.35,config['quality']['improvement_db']) and (best is None or after<best[0]):
+            best=(after,candidate,step)
+    after,filters,step=best if best else (before,current_filters,0.)
+    return dict(filters=filters,before_db=before,predicted_db=after,predicted_improvement_db=before-after,
+                prediction_error_db=float(core.rms(prediction_error[:,band])) if prediction_error is not None else None,
+                model_update_max_db=update_db,filter_change_max_db=step,eligible=best is not None,
+                reason='次候補の試験測定が必要' if best else '残差改善不足・収束')
 
 
 def optimize(config, row, measure, iterations, record=lambda result: None, *, measure_with_band=None, manual_filters=None, constraint_mask=None, candidate_check=None):
@@ -98,13 +231,16 @@ def optimize(config, row, measure, iterations, record=lambda result: None, *, me
     measure_comparison = measure if measure_with_band is None else lambda label, filters: measure_with_band(label, filters, band)
     best, best_filters = baseline, []
     history = []
-    for index in range(1, (min(iterations,1) if manual_filters is not None else iterations)+1):
+    best_restored=baseline
+    termination='収束・改善不足'
+    for index in range(1, (min(iterations,1) if manual_filters is not None else min(iterations,2))+1):
         if manual_filters is not None:
             manual = validate_filters(config,row['id'],manual_filters)
             design = dict(eligible=bool(manual),filters=manual,predicted_improvement_db=None)
         else:
-            design = residual_candidate(best[0], band, config, anchor, best_filters)
+            design = residual_candidate(best[0], band, config, anchor, best_filters,baseline=baseline[0])
         if not design['eligible']:
+            termination=design.get('reason','改善不足')
             break
         filters = validate_filters(config, row['id'], design['filters'])
         if manual_filters is not None and any(not band[np.argmin(abs(core.GRID-f['frequency_hz']))] for f in filters):
@@ -117,43 +253,46 @@ def optimize(config, row, measure, iterations, record=lambda result: None, *, me
             event=dict(iteration=index,accepted=False,filters=filters,reason='歪み・音量別応答の候補検証不合格')
             history.append(event);record(event)
             break
-        comparison_band = common_reliable_band(band, [baseline, best, trial, restored], config) if partial else band
-        if partial and (not comparison_band.any() or any(not comparison_band[np.argmin(abs(core.GRID-f['frequency_hz']))] for f in filters)):
-            event = dict(iteration=index, accepted=False, filters=filters, reason='候補の補正中心帯域を実測確認できません',
-                         valid_ranges_hz=ranges(comparison_band))
-            history.append(event)
-            record(event)
-            if not comparison_band.any() or np.array_equal(comparison_band, band) or best_filters:
-                break
-            band = comparison_band
-            continue
-        for measurement in (trial, restored):
-            if partial:
-                continue
-            if (not np.all(measurement[1][band])
-                    or np.max(measurement[2][band]) > config['quality']['repeat_p95_db']
-                    or core.rms(measurement[2][band]) > config['quality']['repeat_rms_db']):
-                raise ValueError('比較測定で基準の有効帯域・反復品質を維持できません')
+        comparison_band = common_reliable_band(band, [baseline,best,trial,restored], config) if partial else band
+        quality_ok=(np.array_equal(comparison_band,band) and all(
+            np.all(measurement[1][band]) and np.max(measurement[2][band])<=config['quality']['repeat_p95_db']
+            and core.rms(measurement[2][band])<=config['quality']['repeat_rms_db'] for measurement in (trial,restored)))
+        if not quality_ok:
+            event=dict(iteration=index,accepted=False,status='remeasure',filters=filters,
+                       reason='比較測定で固定基準の有効帯域・反復品質を維持できません',
+                       valid_ranges_hz=ranges(band),missing_ranges_hz=ranges(band & ~comparison_band))
+            history.append(event);record(event)
+            break
         comparison = evaluate(baseline[0], trial[0], restored[0], comparison_band, config, anchor, filters)
         relative = evaluate(best[0], trial[0], best[0], comparison_band, config, anchor, filters)
-        accepted = comparison['accepted'] and relative['accepted']
+        accepted = comparison['accepted'] and relative['accepted'] and relative['improvement_db']+1e-9>=comparison['acceptance_threshold_db']
+        from .filters import equalizer_response
+        _,response=equalizer_response(filters,config['sample_rate'],core.GRID)
+        measured_prediction_error=core.rms((trial[0]-baseline[0]-response)[band])
         event = dict(comparison, iteration=index, accepted=accepted, filters=filters,
                      predicted_improvement_db=design['predicted_improvement_db'],
+                     prediction_error_db=measured_prediction_error,model_update_max_db=design.get('model_update_max_db'),
+                     filter_change_max_db=design.get('filter_change_max_db'),
                      incremental_improvement_db=relative['improvement_db'], valid_ranges_hz=ranges(comparison_band))
         if comparison['accepted'] and not accepted:
             event['reason'] = '最良候補からの実測改善不足'
         history.append(event)
         record(event)
         if not accepted:
+            termination=event['reason']
             break
-        band = comparison_band
-        best, best_filters = trial, filters
+        best, best_filters,best_restored = trial,filters,restored
+    else:
+        termination='試行回数上限（初回を含む）'
     target = core.target(config)[band]
     before = baseline[0][band]-anchor[0]
     after = best[0][band]-anchor[0]
     return dict(accepted=bool(best_filters), best_filters=best_filters, iterations=history,
                 reason=history[-1]['reason'] if history else '残差改善不足・収束',
+                termination=termination,max_trials=min(iterations,2),initial_trial_included=True,
+                best_iteration=next((e['iteration'] for e in reversed(history) if e['accepted']),None),
                 valid_ranges_hz=ranges(band), frequency_hz=core.GRID[band].tolist(),
-                before=before.tolist(), after=after.tolist(), target=target.tolist(), anchor_db=float(anchor[0]),
+                before=before.tolist(), after=after.tolist(), restored=(best_restored[0][band]-anchor[0]).tolist(),
+                target=target.tolist(), anchor_db=float(anchor[0]),
                 before_db=core.rms(before-target), after_db=core.rms(after-target),
                 improvement_db=core.rms(before-target)-core.rms(after-target))

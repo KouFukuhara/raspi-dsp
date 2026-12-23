@@ -38,6 +38,9 @@ class FakeCamilla:
             'GetPlaybackSignalPeak': [-1000.] * 8,
         }[name]
 
+    def processing_load(self):
+        return 10.
+
     def validate_config(self, config):
         return config
 
@@ -1079,5 +1082,7 @@ class HatWorkflowTest(unittest.TestCase):
             self.assertFalse(report['combined']['accepted'])
             self.assertTrue(any(row['accepted'] for row in report['outputs']))
             self.assertTrue(all(not filters for filters in report['selected_filters'].values()))
-            self.assertFalse(any('_peq_' in name for name in self.client.config['filters']))
+            self.assertEqual(self.client.config,self.original)
+            self.assertFalse((destination/'candidate.json').exists())
+            self.assertEqual(hat_profile.read(destination/'resolution.json')['state'],'restored')
             self.assertTrue(self.client.muted)

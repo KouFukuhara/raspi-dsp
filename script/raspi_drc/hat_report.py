@@ -67,11 +67,15 @@ def render(report, run_id, created_date=''):
         table.append('<tr>'+''.join('<td>'+escape(str(v))+'</td>' for v in
             ('入力 '+side.upper(),peq,len(eq.get('fir') or []),'—','—'))+'</tr>')
     curves = []
+    predicted_mode=(prediction or {}).get('modes',{}).get((prediction or {}).get('selected'),{})
+    for output,row in predicted_mode.get('outputs',{}).items():
+        if row.get('frequency_hz'):
+            curves.append((output+' 独立反復予測',row))
     for name,row in rows:
         if not row.get('frequency_hz'):
             continue
         curves.append((name,row))
-    values = [v for _, row in curves for key in ('before','after','target') for v in row.get(key,[]) if isfinite(v)]
+    values = [v for _, row in curves for key in ('before','after','predicted_after','restored','target') for v in row.get(key,[]) if isfinite(v)]
     minimum, maximum = min(values+[0])-5, max(values+[0])+5
     def x(f):
         return 65+895*log10(f/20)/log10(1000)
@@ -86,7 +90,7 @@ def render(report, run_id, created_date=''):
         svg.append(f'<path d="M65 {py:.1f} H960" stroke="#ddd"/><text x="60" y="{py:.1f}" text-anchor="end" font-size="11">{v}</text>')
     legend=[]
     for index,(name,row) in enumerate(curves):
-        for key,label,color in (('before','補正前','#2376ba'),('after','補正後','#c73e3e'),('target','ターゲット','#555')):
+        for key,label,color in (('before','実測 A','#2376ba'),('after','実測 B','#c73e3e'),('predicted_after','予測 B','#c8792d'),('restored','復元 A2','#389798'),('target','ターゲット','#555')):
             points=[]
             previous=None
             for f,v in zip(row['frequency_hz'],row.get(key,[])):
@@ -114,12 +118,17 @@ def render(report, run_id, created_date=''):
     for name,row in rows:
         before,after=row.get('before_db'),row.get('after_db')
         errors=f'{before:.2f} → {after:.2f} dB' if isinstance(before,(int,float)) and isinstance(after,(int,float)) else '—'
-        summaries.append('<tr>'+''.join('<td>'+escape(str(v))+'</td>' for v in (name,errors,row.get('reason','—')) )+'</tr>')
+        reason=row.get('reason','—')
+        if row.get('missing_bins'):
+            reason+=f" · 基準A欠測 {row['missing_bins']}点（探索表示）"
+        if isinstance(row.get('baseline_drift_db'),(int,float)):
+            reason+=f" · A/A2変動 {row['baseline_drift_db']:.2f} dB"
+        summaries.append('<tr>'+''.join('<td>'+escape(str(v))+'</td>' for v in (name,errors,reason))+'</tr>')
     return ('<!doctype html><html lang="ja"><meta charset="utf-8"><title>車載フィルターレポート</title>'
             '<style>body{font:16px system-ui;max-width:1100px;margin:24px auto;padding:12px}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:7px;text-align:left}svg{width:100%;height:auto}ul{columns:2}</style>'
             '<h1>車載フィルターレポート</h1><p>'+escape(created_date+' / '+run_id)+'</p><p>選択方式 '+escape(selected)+'</p>'
             +prediction_html+'<h2>フィルター設定</h2><p>'+escape(target_note)+'</p><p>'+escape(phase_note)+'</p><table>'+''.join(table)+'</table>'
             '<h2>補正前後の実測比較（Hz / dB）</h2><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 380">'+''.join(svg)+'</svg>'
-            '<p>青：基準A、赤：候補実測B、灰：ターゲット。線の欠落は有効帯域外。</p><details><summary>系列一覧</summary><ul>'+''.join(legend)+'</ul></details>'
+            '<p>青：基準A、赤：候補実測B、青緑：復元A2、灰：ターゲット。線の欠落は有効帯域外。</p><details><summary>系列一覧</summary><ul>'+''.join(legend)+'</ul></details>'
             '<h2>音響・電気測定</h2><p>'+escape(report.get('spl_reference_status',''))+'</p><ul>'+''.join('<li>'+escape(line)+'</li>' for line in diagnostics)+'</ul>'
             '<h2>測定・採否結果</h2><table><tr><th>位置・出力・候補</th><th>誤差</th><th>理由</th></tr>'+''.join(summaries)+'</table></html>')

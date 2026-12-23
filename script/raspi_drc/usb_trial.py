@@ -24,6 +24,9 @@ from .usb_measurement import settings, Monitor
 
 class CamillaControl(Camilla):
     """Restricted write commands for an explicitly authorized trial controller."""
+    def processing_load(self):
+        return float(self.command('GetProcessingLoad'))
+
     def set_mute(self, muted):
         require(type(muted) is bool, 'ミュート指定不正')
         self._request('SetMute', {'SetMute': muted})
@@ -124,7 +127,7 @@ class TrialTransition:
     Caller must hold the hardware lock and monitor. The durable original is
     written before any change; failure restores it while remaining muted.
     """
-    def __init__(self, client, directory, expected_original, monitor=lambda: None):
+    def __init__(self, client, directory, expected_original, monitor=lambda: None, *, persist_original=True):
         self.client = client
         self.directory = Path(directory)
         self.monitor = monitor
@@ -133,8 +136,9 @@ class TrialTransition:
         require(client.command('GetState') == 'Running' and client.command('GetVolume') == 0, 'DSP状態が試験条件と異なります')
         self.was_muted = client.command('GetMute')
         self.clips = client.command('GetClippedSamples')
-        atomic_json(self.directory/'original.json', self.original)
-        self.record('ready')
+        if persist_original:
+            atomic_json(self.directory/'original.json', self.original)
+            self.record('ready')
 
     def record(self, state, **extra):
         atomic_json(self.directory/'trial_state.json', dict(state=state, **extra))
@@ -157,6 +161,8 @@ class TrialTransition:
     def switch(self, target, phase, check_monitor=True, check_clips=True):
         self.quiet_mute(check_monitor)
         normalized = self.client.validate_config(target)
+        if check_monitor:
+            self.record('switching_muted',requested_state=phase,configuration_hash=fingerprint(normalized))
         # Send the same input that was validated. Re-parsing the normalized
         # JSON can change the last bit of a floating-point FIR coefficient.
         self.client.set_config(target)

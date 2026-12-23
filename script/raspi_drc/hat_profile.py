@@ -1,5 +1,6 @@
 """Adopt or discard a measured HAT candidate while the DAC stays muted."""
 import fcntl
+import hashlib
 import json
 import re
 import tempfile
@@ -97,6 +98,13 @@ def history():
                                 created_at=path.stat().st_mtime, rejected=True))
         except (OSError, ValueError, KeyError, TypeError):
             continue
+    for path in (RUNS_DIR/'hat_measurement').glob('*/feedback-rejected.json'):
+        try:
+            summary=read(path)
+            entries.append(dict(id=directory(path.parent.name).name,created_date=summary['created_date'],
+                                outputs=summary['outputs'],created_at=path.stat().st_mtime,rejected=True))
+        except (OSError,ValueError,KeyError,TypeError):
+            continue
     for path in (RUNS_DIR/'hat_measurement').glob('*/virtual-run-summary.json'):
         try:
             destination=directory(path.parent.name)
@@ -135,8 +143,14 @@ def measured_candidate(destination, config):
                 and [point['position'] for point in points] == config['measurement']['positions']
                 and len(points) > 1 and all(point['accepted'] is True for point in points),
                 '全測定位置の合格が必要です')
+    transaction=report.get('feedback_transaction')
+    if transaction is not None:
+        require(transaction.get('state')=='candidate_muted' and transaction.get('accepted') is True
+                and transaction.get('candidate_id')==manifest['configuration_hash']==transaction.get('best_measured_candidate_id'),
+                '実測採用判定または候補IDが不正です')
     if len(report['outputs']) > 1 and config['hat_workflow'].get('combined_measurement_groups'):
-        require(report.get('combined', {}).get('complete') is True, '合成応答測定が未完了です')
+        require(report.get('combined', {}).get('complete') is True and report['combined'].get('accepted') is True,
+                '合成応答測定が未完了または不合格です')
         require(report.get('selected_filters') == {row['id']: row['peq'] for row in manifest['outputs'] if not row['muted']},
                 '合成応答の採否と保存するPEQが一致しません')
     require({row['id']:row['crossover'] for row in manifest['outputs'] if row.get('crossover')} ==
@@ -379,11 +393,11 @@ def verified_provisional(destination, config):
 
 def adopt(destination, config, client_factory=CamillaControl, *, register_provisional=False):
     """Publish a verified candidate atomically only after explicit approval."""
-    require(pending() == destination, '採用待ちの候補ではありません')
-    report, candidate = (verified_provisional(destination, config) if register_provisional
-                         else measured_candidate(destination, config))
-    check_configuration(candidate)
     with hardware_lock():
+        require(pending() == destination, '採用待ちの候補ではありません')
+        report, candidate = (verified_provisional(destination, config) if register_provisional
+                             else measured_candidate(destination, config))
+        check_configuration(candidate)
         client = client_factory()
         try:
             current = json.loads(client.command('GetConfigJson'))
@@ -397,6 +411,12 @@ def adopt(destination, config, client_factory=CamillaControl, *, register_provis
             require(client.command('GetClippedSamples') == report['clipped_samples'], 'クリップ発生のため採用できません')
             boot = startup_path()
             require(boot.is_file(), 'HAT起動構成が見つかりません')
+            transaction=report.get('feedback_transaction',{})
+            if transaction.get('conditions_hash') is not None:
+                require(fingerprint(read(destination/'conditions.json'))==transaction['conditions_hash'],
+                        '測定開始時の承認条件が変更されています')
+                require(hashlib.sha256(boot.read_bytes()).hexdigest()==transaction.get('startup_file_sha256'),
+                        '測定開始時の起動構成が変更されています')
             backup = destination/'previous_startup.json'
             if not backup.exists():
                 atomic_json(backup, read(boot))
@@ -412,6 +432,8 @@ def adopt(destination, config, client_factory=CamillaControl, *, register_provis
             # determines if the commit reached disk.
             atomic_json(destination/'adoption.json', record)
             atomic_json(boot, startup)
+            atomic_json(destination/'resolution.json',dict(state='adopted',startup_hash=record['startup_hash'],
+                        configuration_hash=record['configuration_hash'],provisional=bool(register_provisional)))
             (RUNS_DIR/'hat_measurement'/'active.json').unlink(missing_ok=True)
             return dict(record, id=destination.name)
         finally:
@@ -419,31 +441,34 @@ def adopt(destination, config, client_factory=CamillaControl, *, register_provis
 
 
 def restore(destination, *, startup=False, client_factory=CamillaControl):
-    """Restore a pending trial or, after a service restart, the durable boot configuration."""
-    require(pending() == destination, '復元待ちの候補ではありません')
+    """Mute first, then restore the original or the durable committed boot."""
     with hardware_lock():
-        original_path = destination/'original.json'
-        saved = saved_candidate()
-        startup = startup or (saved is not None and saved['id'] == destination.name)
-        if original_path.exists():
-            target = read(startup_path()) if startup else read(original_path)
+        require(pending() == destination, '復元待ちの候補ではありません')
+        client=client_factory()
+        try:
+            client.set_mute(True)
+            require(client.command('GetMute') is True,'復元開始時にミュートできません')
+            original_path=destination/'original.json'
+            saved=saved_candidate()
+            startup=startup or not original_path.is_file() or (saved is not None and saved['id']==destination.name)
+            target=read(startup_path()) if startup else read(original_path)
             if not startup:
-                report = read(destination/'report.json')
-                require(report.get('original_configuration_hash') == fingerprint(target), '復元元構成の完全性不良')
-            client = client_factory()
-            try:
-                client.set_mute(True)
-                client.set_volume(0)
-                current = json.loads(client.command('GetConfigJson'))
-                recovery = destination/'recovery'
-                recovery.mkdir(exist_ok=True)
-                transition = TrialTransition(client, recovery, current)
-                transition.switch(target, 'restored', check_monitor=False, check_clips=False)
-                client.set_volume(-60 if startup else read(destination/'original_volume.json'))
-            finally:
-                client.close()
-        atomic_json(destination/'resolution.json', dict(state='restored'))
-        (RUNS_DIR/'hat_measurement'/'active.json').unlink(missing_ok=True)
+                report=read(destination/'report.json')
+                require(report.get('original_configuration_hash')==fingerprint(target),'復元元構成の完全性不良')
+            client.set_volume(0)
+            current=json.loads(client.command('GetConfigJson'))
+            recovery=destination/'recovery'
+            transition=TrialTransition(client,recovery,current,persist_original=False)
+            transition.switch(target,'restored',check_monitor=False,check_clips=False)
+            client.set_volume(-60 if startup else read(destination/'original_volume.json'))
+            require(client.command('GetMute') is True,'復元後のミュート状態不正')
+            atomic_json(destination/'resolution.json',dict(state='restored',configuration_hash=fingerprint(target),startup=startup))
+            (RUNS_DIR/'hat_measurement'/'active.json').unlink(missing_ok=True)
+        except BaseException:
+            client.set_mute(True)
+            raise
+        finally:
+            client.close()
 
 
 def invalidate_startup(config, client_factory=CamillaControl):
@@ -517,6 +542,10 @@ def switch_input(previous, selected, client_factory=CamillaControl):
             report.update(settings_hash=fingerprint(selected), source_transfer=dict(
                 from_profile=prior.name, from_source=previous['source'], to_source=selected['source'],
                 measurement_profile=report.get('source_transfer', {}).get('measurement_profile', prior.name)))
+            if report.get('feedback_transaction') is not None:
+                report['feedback_transaction'].update(candidate_id=manifest['configuration_hash'],
+                    best_measured_candidate_id=manifest['configuration_hash'],conditions_hash=None,settings_hash=fingerprint(selected),
+                    source_transfer_from=prior.name)
             caps = registered_caps(selected, manifest)
             # Reuse an identical approved playback configuration on repeat switches.
             for record_path in (RUNS_DIR/'hat_measurement').glob('*/adoption.json'):

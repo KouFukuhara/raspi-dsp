@@ -33,7 +33,7 @@ class Camilla:
             raise
 
     def command(self, name):
-        if name not in {'GetState', 'GetVolume', 'GetMute', 'GetClippedSamples', 'GetPlaybackSignalPeak', 'GetCaptureSignalPeak', 'GetConfigJson'}:
+        if name not in {'GetState', 'GetVolume', 'GetMute', 'GetClippedSamples', 'GetPlaybackSignalPeak', 'GetCaptureSignalPeak', 'GetConfigJson', 'GetProcessingLoad'}:
             raise ValueError('Read-only command required')
         return self._request(name, name)
 
