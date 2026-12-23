@@ -56,3 +56,160 @@ header a{color:#abb9c8;font-size:13px;text-decoration:none}header a:hover{color:
 #hat-offline-design summary,#hat-crossover-editor summary,#hat-acoustic-diagnostic summary { cursor: pointer; font-weight: 600; }
 #hat-offline-design[open] summary,#hat-crossover-editor[open] summary,#hat-acoustic-diagnostic[open] summary { margin-bottom: 12px; }
 #hat-offline-results table { width: 100%; margin: 12px 0; }
+
+/* 車載コンソール。模擬画面と共通のスタイルを分離する。 */
+.console {
+    --accent: #70e1c0;
+    --line: #2c3c49;
+    --muted: #a9bccc;
+    background: #0d151e;
+    min-height: 100vh;
+    font-size: 15px;
+    line-height: 1.55;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+    accent-color: var(--accent);
+}
+.console :where(section,details,.view) { scroll-margin-top: 130px; }
+.console main { padding-top: 10px; }
+.console .mast {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    display: block;
+    background: #101b26;
+    border-bottom: 1px solid var(--line);
+    padding: 0 max(20px, (100% - 1040px)/2);
+    box-shadow: 0 5px 20px #070f1855;
+}
+.topbar,.topbar h1,.actions,.mast nav { display: flex; align-items: center; gap: 12px; }
+.topbar { padding: 14px 0 7px; }
+.topbar h1 { font-size: 22px; margin: 0; letter-spacing: -.5px; white-space: nowrap; }
+.topbar h1 svg { width: 31px; stroke: var(--accent); stroke-width: 3; stroke-linecap: round; }
+.topbar .actions { margin-left: auto; gap: 8px; }
+.mast nav { gap: 28px; }
+.mast nav a {
+    font-size: 15px;
+    font-weight: 600;
+    padding: 12px 5px 10px;
+    border-bottom: 3px solid transparent;
+    color: var(--muted);
+    white-space: nowrap;
+}
+.mast nav a[aria-current] { color: var(--accent); border-color: currentColor; }
+.console main a { color: var(--accent); font-weight: 500; text-underline-offset: 4px; }
+.console main a.more { display: inline-block; margin-top: 3px; text-decoration: none; }
+.console :focus-visible { outline: 3px solid #8ccfff; outline-offset: 2px; }
+.console :is(button,input,select) { max-width: 100%; }
+.console :is(button,select) { padding: 9px 15px; min-height: 42px; }
+.console button:not(.secondary,.danger) { color: #072d26; background: var(--accent); border-color: transparent; }
+.console button:disabled { opacity: .48; cursor: not-allowed; }
+.console button:enabled:hover { filter: brightness(1.15); box-shadow: inset 0 0 0 1px #fff6; }
+.console button.danger { background: #502731; border-color: #bd5962; color: #ffced0; }
+.console #hat-mode-mute { background: #ff817d; color: #321619; border-color: transparent; }
+.console :is(h2,h3,p) { margin-top: 0; }
+.console h2 { font-size: 19px; margin-bottom: 13px; }
+.console h3 { font-size: 16px; margin: 18px 0 8px; }
+.console p { color: var(--muted); margin: 9px 0; line-height: 1.7; font-size: 14px; }
+.console p:empty { display: none; }
+.console section:not(.hero),.console .cards article {
+    background: #162330;
+    border-color: var(--line);
+    padding: 22px;
+    min-width: 0;
+    margin: 14px 0;
+}
+.console :is(.controls,.section-heading,.design-fields)>* { min-width: 0; max-width: 100%; }
+.console .section-heading h2 { margin-bottom: 0; }
+.console .section-heading { margin-bottom: 12px; }
+.console .cards { margin: 0; }
+.console .cards article { margin: 0; padding: 14px 20px; }
+.console .cards strong { color: #c5efe9; font-size: 22px; margin: 3px 0 0; }
+.console #source-control {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    align-items: start;
+    gap: 0 22px;
+    background: linear-gradient(105deg, #173536, #162634 68%);
+    border-color: #305153;
+}
+#source-control .section-heading { grid-column: 1/-1; }
+.console #source-control #hat-mode { grid-column: 2; grid-row: 2/4; margin: 0; }
+.console #hat-filter-application-channels { grid-template-columns: repeat(auto-fit,minmax(min(212px,100%),1fr)); }
+.console .hat-filter-channel { background: #101d29; }
+.console .hat-filter-channel small { display: block; margin-top: 6px; color: var(--muted); }
+.console #hat-slots { display: grid; grid-template-columns: repeat(auto-fit,minmax(155px,1fr)); }
+.console #hat-slots button { background: #183c3d; border: 1px solid #438374; color: #b8ffec; }
+.console #hat-slots button[data-empty=true] { background: transparent; border: 1px dashed #627387; color: #c3d1e1; }
+.console details:not(.device-details),.console .notice,#hat-position-wait {
+    margin: 14px 0;
+    padding: 14px 16px;
+    border: 1px solid #354858;
+    border-radius: 9px;
+    background: #101d29;
+}
+.console summary { font-weight: 600; cursor: pointer; }
+.console details[open]>summary { margin-bottom: 14px; }
+.console #hat-alert,#hat-position-wait { color: #ffcd92; border-color: #805a38; }
+.console #hat-position-wait span { flex: 1 1 260px; }
+.console #hat-alert { position: sticky; top: 118px; z-index: 8; }
+.console #hat-progress-grid,.stage-summary { display: grid; gap: 8px; grid-template-columns: repeat(4,minmax(0,1fr)); }
+.console #hat-progress-grid article,.stage-summary>div { background: #101d29; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; }
+.console #hat-progress-grid strong { font-size: 14px; margin: 0; }
+.console #hat-progress-grid p { font-size: 12px; line-height: 1.45; margin: 4px 0 0; }
+#hat-measurement .design-fields { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
+#hat-measurement .design-fields label,#hat-measurement .purpose { display: grid; gap: 5px; }
+#hat-measurement .purpose select { width: fit-content; }
+#hat-measurement #reuse-options { margin: 12px 0; }
+.console #hat-ready { color: #e7d2a0; }
+#hat-results .stage-summary { margin: 12px 0 16px; }
+.stage-summary>div { color: var(--muted); }
+.stage-summary strong { display: block; margin-top: 2px; font-size: 16px; }
+.stage-summary .present strong { color: var(--accent); }
+.console .response-panel { margin: 18px 0; }
+.response-panel select { flex: 1 1 220px; }
+.response-panel canvas { margin: 10px 0; background: #101a24; border-radius: 10px; }
+.curve-legend { margin: 10px 0; }
+.curve-legend label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+.response-panel small { color: var(--muted); }
+.console #hat-results .design-setup { margin-block: 14px; }
+.console #hat-results .controls { margin-block: 12px; }
+.console #current-candidate .controls { margin-top: 12px; }
+.console #hat-profile-state { color: var(--accent); }
+.console #report-view .controls>label:has(#hat-history) { width: 100%; }
+.console #hat-history { margin-left: .5rem; max-width: calc(100% - 6em); }
+@media(max-width: 840px) {
+    .console #source-control { display: block; }
+    .console #source-control #hat-mode { padding-top: 12px; margin-top: 12px; border-top: 1px solid var(--line); }
+    .console #hat-progress-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+@media(max-width: 620px) {
+    .console { font-size: 14px; }
+    .console main { padding: 0 12px 40px; }
+    .console .mast { padding: 0 12px; }
+    .topbar { flex-wrap: wrap; gap: 6px; padding: 10px 0 0; }
+    .topbar h1 { font-size: 17px; gap: 5px; }
+    .topbar h1 svg { width: 22px; }
+    .topbar #hat-mode-status { order: 3; width: 100%; padding: 0; border: none; background: none; }
+    .console :is(button,select) { padding: 8px 10px; }
+    .console .topbar button { font-size: 13px; padding: 8px; }
+    .mast nav { gap: 0; justify-content: space-between; }
+    .mast nav a { padding: 9px 4px; font-size: 14px; }
+    .console section:not(.hero) { padding: 14px; }
+    .console h2 { font-size: 17px; }
+    .console .cards { grid-template-columns: 1.3fr 1fr 1fr; }
+    .console .cards article { padding: 10px; }
+    .console .cards strong { font-size: 16px; }
+    .console .stage-summary { grid-template-columns: repeat(2,minmax(0,1fr)); }
+    .console .hat-route-lanes,.console .hardware-grid { grid-template-columns: minmax(0,1fr); }
+    .console .controls { gap: 8px; }
+    .console #hat-history { display: block; max-width: 100%; width: 100%; margin: 4px 0; }
+    .console #hat-slots { grid-template-columns: repeat(2,minmax(0,1fr)); }
+    .console #hat-filter-application-channels { grid-template-columns: repeat(2,minmax(0,1fr)); }
+    .console .hat-filter-channel { padding: 10px; }
+    .console .signal-path>div { min-width: 0; }
+    .console .meter-row { max-width: 100%; }
+    .console .controls>label { overflow-wrap: anywhere; }
+    .console summary { padding: 4px 0; }
+    .console .notice,.console details:not(.device-details) { padding: 12px; }
+}

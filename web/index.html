@@ -1,45 +1,81 @@
 <!doctype html>
 <html lang="ja">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>raspi-drc · 車載マルチチャンネル DSP</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
-<body>
-<header><strong>raspi-drc</strong><a href="/mock">模擬環境</a></header>
+<title>raspi-dsp · 車載マルチチャンネル DSP</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
+<body class="console">
+<header class="mast"><div class="topbar">
+<h1><svg aria-hidden="true" viewBox="0 0 36 32"><path d="M3 13v6m6-12v18m6-23v28m6-21v14m6-18v22m6-14v6"/></svg>raspi-dsp</h1>
+<span id="hat-mode-status" class="filter-state-badge">確認中</span>
+<div class="actions"><button id="hat-stop" class="danger" disabled>測定停止</button><button id="hat-mode-mute" class="danger">即時ミュート</button></div>
+</div>
+<nav aria-label="操作画面">
+<a href="#playback">再生</a><a href="#measure">測定・設計</a><a href="#results">結果・適用</a><a href="#hardware">機器設定</a>
+</nav></header>
 <main>
-<section class="hero"><p class="eyebrow">Raspberry Pi 5 · RASPIAUDIO 8×8</p><h1>車載音響 DSP</h1><p>接続確認から配線・スピーカー保護設定へ。</p></section>
-<section id="source-control"><div class="section-heading"><h2>入力音源・運用モード</h2></div><div class="controls"><label for="source">再生する音源</label><select id="source" disabled><option value="rca">RCA アナログ入力</option><option value="airplay">AirPlay 受信</option></select><button id="source-save" disabled>入力音源を切替</button></div><p id="source-status" role="status">音源設定を読込中</p><div id="hat-mode"><div class="section-heading"><span id="hat-mode-status" class="filter-state-badge">確認中</span></div><div class="controls"><button id="hat-mode-play" disabled>音楽再生モード</button><button id="hat-mode-measure" disabled>測定モードに切替</button><button id="hat-mode-mute" class="danger">即時ミュート</button></div><p id="hat-mode-guide" role="status">DSP状態を読み込んでいます。</p></div></section>
-<section id="hat-preset-slots"><fieldset><legend>フィルタースロット</legend>
-<p>測定済みの構成を名前付きで登録し、ミュート中に切り替えます。</p>
-<div id="hat-slots" class="controls"></div>
-<div class="controls"><label>保存先 <select id="hat-slot-select"></select></label><label>名前 <input id="hat-slot-name" maxlength="40" placeholder="例：標準・運転席"></label><button id="hat-slot-save" class="secondary" disabled>表示中の候補を保存</button></div>
-<p id="hat-slot-status" role="status"></p></fieldset></section>
-<section id="hat-setup" class="hardware-setup">
-<div class="section-heading"><h2>RASPIAUDIO 接続状況</h2><span id="hat-badge" class="filter-state-badge">確認中</span></div>
-<div class="hardware-grid"><div><small>アナログ入力（ADC）</small><strong id="hat-adc">確認中</strong></div><div><small>アナログ出力（DAC）</small><strong id="hat-dac">確認中</strong></div><div><small>UMIK-1 測定マイク</small><strong id="hat-mic">確認中</strong></div></div>
-<p id="hat-guide" role="status">ALSA機器情報を読み込んでいます。</p>
-<div class="controls"><button id="hat-refresh" class="secondary">再検出</button><a id="devices-link" class="workflow-link" href="#devices-section">接続機器の詳細</a><a class="workflow-link" href="#protection-section">配線・保護設定</a></div>
-</section>
+<div class="notice" id="hat-alert" role="alert" hidden></div>
+<div id="hat-position-wait" class="controls" hidden><span id="hat-position-guide"></span><button id="hat-position-resume" disabled>マイクを移動したので再開</button></div>
+<div class="notice" id="job-notice" hidden><a href="#measure">測定の進捗を確認</a></div>
+<div class="notice" id="pending-notice" hidden><a href="#results">候補の試聴・採用・復元へ</a></div>
+<div id="playback" class="view">
+<section id="source-control"><div class="section-heading"><h2>入力音源・運用モード</h2></div><div class="controls"><select id="source" aria-label="入力音源" disabled><option value="rca">RCA アナログ入力</option><option value="airplay">AirPlay 受信</option></select><button class="secondary" id="source-save" disabled>入力音源を切替</button></div><p id="source-status" role="status">音源設定を読込中</p><div id="hat-mode"><div class="controls"><button id="hat-mode-play" disabled>音楽を再生</button><button class="secondary" id="hat-mode-measure" disabled>測定モードへ</button></div><p id="hat-mode-guide" role="status">DSP状態を読み込んでいます。</p></div></section>
 <div class="cards"><article><small>DSP状態</small><strong id="dsp-state">—</strong></article><article><small>出力</small><strong id="dsp-channels">—</strong></article><article><small>クリップ</small><strong id="dsp-clips">—</strong></article></div>
-
-<section id="hat-filter-application"><div class="section-heading"><h2>フィルター適用状態</h2><span id="hat-filter-application-badge" class="filter-state-badge">確認中</span></div><p id="hat-filter-application-guide" role="status">DSP構成を読み込んでいます。</p><div id="hat-filter-application-channels" class="hat-filter-channels"></div><div class="controls"><button id="hat-provisional-apply" disabled>個別実測済みフィルターを暫定適用</button><button id="hat-provisional-play" disabled>試聴開始（0 dBへ段階復帰）</button><button id="hat-provisional-register" disabled>常用登録（合成応答未確認）</button><button id="hat-provisional-restore" class="secondary" disabled>暫定適用を解除</button></div></section>
-<section id="hat-routing"><div class="section-heading"><h2>入出力ルーティング</h2><span id="hat-routing-status" class="filter-state-badge">確認中</span></div><div id="hat-routing-diagram"></div><p id="hat-routing-spare"></p></section>
+<section id="hat-filter-application"><div class="section-heading"><h2>フィルター適用状態</h2><span id="hat-filter-application-badge" class="filter-state-badge">確認中</span></div><p id="hat-filter-application-guide" role="status">DSP構成を読み込んでいます。</p><div id="hat-filter-application-channels" class="hat-filter-channels"></div><a class="more" href="#results">測定履歴・フィルターの詳細へ →</a></section>
+<section id="hat-preset-slots"><h2>フィルタースロット</h2>
+<p>ミュート中に選択して、確認後に起動設定を切り替えます。<a href="#results">結果から登録</a></p>
+<div id="hat-slots" class="controls"></div><p id="hat-slot-status" role="status"></p></section>
 <section><div class="section-heading"><div><h2>稼働中の音声経路</h2><p id="dsp-title">読込中</p></div><span id="dsp-mute">—</span></div>
 <div class="signal-path"><div><small>入力</small><strong id="dsp-input">—</strong></div><span>→</span><div><small>CamillaDSP</small><strong id="dsp-rate">—</strong></div><span>→</span><div><small>出力</small><strong id="dsp-output">—</strong></div></div>
 <div id="meters" class="meters"></div><p id="dsp-filters"></p></section>
-<details id="devices-section" class="device-details"><summary>接続機器</summary><div class="section-heading"><p id="devices-status" role="status">読込中</p><button id="devices-refresh" class="secondary">再検出</button></div><div class="tablewrap"><table><thead><tr><th>方向</th><th>デバイス / ALSA名</th><th>対応形式</th><th>PCM状態</th></tr></thead><tbody id="devices"></tbody></table></div></details>
-
-<section id="protection-section"><div class="section-heading"><h2>配線・スピーカー保護設定</h2><button id="hat-settings-refresh" class="secondary">設定再読込</button></div>
-<div class="hardware-grid"><div><small>物理入出力（設定）</small><strong id="hat-physical">—</strong></div><div><small>有効予定出力</small><strong id="hat-enabled">—</strong></div><div><small>保護帯域設定済み</small><strong id="hat-protected">—</strong></div></div>
-<p id="hat-input-map">入力割当を確認中</p>
-<p>再生周波数レンジは測定・補正にも使用します。OUT 7・8 は電気測定専用です。</p>
-<div class="tablewrap"><table class="hat-output-table"><thead><tr><th>物理DAC</th><th>出力・機種</th><th>有効</th><th>再生周波数レンジ（Hz）</th></tr></thead><tbody id="hat-outputs"></tbody></table></div>
-<p id="hat-settings-status" role="status">設定を読込中</p>
+</div>
+<div id="measure" class="view" hidden>
+<section id="hat-progress"><div class="section-heading"><h2>測定の進捗</h2><a href="#results">結果を見る →</a></div>
+<p id="hat-measure-status" role="status"></p><div id="hat-progress-grid" class="measurement-position-grid"></div>
 </section>
-<section id="hat-measurement"><h2>車載測定・自動補正</h2>
-<p>基準Aを測定し、Pi上で候補を仮想比較します。最上位候補の実測B/A2を確認して採用します。多点ではマイクを移動するたびにミュートで待機します。</p>
+<section id="hat-measurement"><h2>測定とフィルター設計</h2>
+<label class="purpose">目的 <select id="hat-purpose">
+<option value="auto">自動補正・実測フィードバック</option>
+<option value="baseline">基準 A の測定のみ</option>
+<option value="input">左右入力 EQ の共同設計・3点検証</option>
+</select></label>
+<p id="hat-purpose-guide"></p>
 <div class="design-fields"><label>測定位置 <select id="hat-layout"></select></label><label>測定環境 <select id="hat-snr-mode"><option value="quiet">静音・エンジン停止</option><option value="engine_running">エンジン稼働</option></select></label><label id="hat-base-target">基準音質ターゲット <select id="hat-target"></select></label></div>
+<div id="reuse-options" hidden><label><input id="hat-input-reuse" type="checkbox"> 保存済みの3地点の基準 A を再利用</label>
+<label id="reuse-source" hidden>再利用する測定 <select id="hat-reuse-source"></select></label></div>
+<h3>クロスオーバー</h3>
+<div class="controls"><label>クロスオーバー <select id="hat-cross-mode"><option value="off">現在の固定クロス・保護設定</option><option value="fixed">指定値を基準Aから使用</option><option value="auto">周波数・方式・次数を自動探索</option><option value="manual">指定値を測定・検証</option></select></label>
+<label>周波数 (Hz) <input id="hat-cross-frequency" type="number" min="1" step="1"></label>
+<label>方式 <select id="hat-cross-family"><option value="butterworth">Butterworth</option><option value="linkwitz_riley">Linkwitz–Riley</option></select></label>
+<label>次数 <select id="hat-cross-order"><option value="2">2次 / 12 dB/oct</option><option value="4">4次 / 24 dB/oct</option><option value="6">6次 / 36 dB/oct</option><option value="8">8次 / 48 dB/oct</option></select></label></div>
+<p id="hat-cross-description" role="status"></p>
+<p id="cross-summary"></p>
+<details id="hat-crossover-editor"><summary>遅延・極性・ゲイン・PEQ の手動設定</summary>
+<p>遅延・ゲイン・極性の手動試験にはクロスの自動探索または指定値の測定を選んでください。</p>
+<div class="controls"><button id="hat-design-load" type="button" class="secondary">表示中の測定結果を入力欄へ反映</button></div>
+<label><input id="hat-delay-manual" type="checkbox"> 指定遅延・ゲイン・極性を試験し、位相と合成応答の改善を確認</label>
+<div class="tablewrap"><table><thead><tr><th>出力</th><th>遅延（ms）</th><th>ゲイン（dB）</th><th>極性</th><th>PEQ周波数 / ゲイン / Q（測定候補）</th></tr></thead><tbody id="hat-design-rows"></tbody></table></div>
+<label><input id="hat-peq-manual" type="checkbox"> 表のPEQを再測定する（選択したフィルターを手動編集）</label>
+<p>基準位置でクロスオーバー・時間差・位相を測定し、続いて補正を設計します。多点では各位置で合成応答を確認します。指定値も実測判定を通過した場合だけ候補になります。</p>
+</details>
 <fieldset class="hat-target-combination"><legend>音質の重視項目（複数選択可）</legend><div id="hat-target-modifiers" class="controls"></div><p id="hat-target-preview-status" role="status">目標曲線を読み込み中</p><canvas id="hat-target-preview" width="850" height="220" aria-label="合成音質ターゲット周波数応答"></canvas></fieldset>
 <div class="controls" hidden><label>補正方式 <select id="hat-filter-mode"><option value="iir">IIR（PEQ）</option><option value="fir">FIR（最小位相）</option><option value="hybrid">IIR＋FIR</option><option value="compare">IIRとIIR＋FIRを実測比較</option></select></label><label><input id="hat-timing" type="checkbox"> 時間差補正（音響基準）</label><button id="hat-options-refresh" class="secondary">設計条件更新</button></div>
 <p id="hat-options-status" role="status"></p>
+<details id="target-editor" class="target-editor"><summary>ターゲット曲線を手動調整</summary>
+<div class="controls"><label>編集元 <select id="target-editor-preset"></select></label><button id="target-editor-load" class="secondary" disabled>曲線を読み込む</button><button id="target-editor-reload" class="secondary">保存済み設定を再読込</button></div>
+<p>曲線の点を上下にドラッグしてレベルを調整できます。周波数とゲインは表でも編集できます。</p>
+<canvas id="target-editor-chart" width="900" height="320" aria-label="手動ターゲット曲線"></canvas>
+<div class="tablewrap"><table class="target-point-table"><thead><tr><th>周波数 (Hz)</th><th>相対レベル (dB)</th><th>操作</th></tr></thead><tbody id="target-point-rows"></tbody></table></div>
+<div class="controls target-editor-actions"><button id="target-add-point" class="secondary" disabled>制御点を追加</button><button id="target-save" disabled>手動ターゲットを保存</button><button id="target-save-design" hidden disabled>保存して設計する</button></div><p id="target-editor-status" role="status">設定を読込中</p></details>
+<label class="confirmation" hidden><input id="hat-diagnostic-optimization" type="checkbox"> 自動補正にTHD・音量別周波数特性の制約と候補再測定を追加（固定1点・追加音出し）</label>
+<label id="hat-engine-confirm-row" class="confirmation" hidden><input id="hat-engine-confirm" type="checkbox"> 停車し安全な換気環境で、エンジン回転数・送風・アンプ音量を一定に保ちます。</label>
+<h3>測定帯域と測定時の出力上限</h3>
+<p id="hat-measure-conditions"></p>
+<label class="confirmation" hidden><input id="hat-confirm" type="checkbox"> 配線・アンプ音量・UMIK-1 本体ラベルの番号 7129322（90°校正）・測定位置・測定時の出力上限を確認しました。音源を停止し、現場で監視します。</label>
+<label id="hat-combined-confirm-row" class="confirmation" hidden><input id="hat-combined-confirm" type="checkbox"> 複数出力の同時測定を承認します。各出力の承認済み測定上限から同時出力数に応じて共通上限を設定し、低レベルから音響反応と出力を確認して段階的に試験します。</label>
+<p id="hat-ready" role="status"></p>
+<div class="controls"><button id="hat-start" disabled>自動測定・仮想設計・フィードバック開始</button><a id="prepare-link" href="#playback">再生画面へ</a></div>
+</section>
+<details id="hat-offline-design"><summary>保存済み測定から仮想設計（音出しなし）</summary>
+<div class="controls"><label>基準A <select id="hat-offline-source"></select></label><button id="hat-offline-refresh" class="secondary">履歴更新</button><button id="hat-offline-start" disabled>候補を仮想比較</button></div><p id="hat-offline-status" role="status"></p><div id="hat-offline-results"></div></details>
 <details id="hat-acoustic-diagnostic"><summary>個別の音響・電気診断</summary>
 <div class="controls"><label>種類 <select id="hat-diagnostic-mode">
 <option value="thd">THD・THD+N</option><option value="levels">音量別周波数特性</option><option value="spl">絶対音圧（校正済み）</option><option value="spl_reference">絶対音圧の基準校正</option><option value="loopback">ADC・DAC ラインループバック</option></select></label>
@@ -54,46 +90,45 @@
 <p id="hat-diagnostic-status" role="status"></p>
 <div id="hat-diagnostic-results"></div>
 </details>
-<label class="confirmation" hidden><input id="hat-diagnostic-optimization" type="checkbox"> 自動補正にTHD・音量別周波数特性の制約と候補再測定を追加（固定1点・追加音出し）</label>
-
-<details id="hat-crossover-editor"><summary>手動クロスオーバー・位相差・遅延設定</summary>
-<div class="controls"><label>クロスオーバー <select id="hat-cross-mode"><option value="off">現在の固定クロス・保護設定</option><option value="fixed">指定値を基準Aから使用</option><option value="auto">周波数・方式・次数を自動探索</option><option value="manual">指定値を測定・検証</option></select></label>
-<label>周波数 (Hz) <input id="hat-cross-frequency" type="number" min="1" step="1"></label>
-<label>方式 <select id="hat-cross-family"><option value="butterworth">Butterworth</option><option value="linkwitz_riley">Linkwitz–Riley</option></select></label>
-<label>次数 <select id="hat-cross-order"><option value="2">2次 / 12 dB/oct</option><option value="4">4次 / 24 dB/oct</option><option value="6">6次 / 36 dB/oct</option><option value="8">8次 / 48 dB/oct</option></select></label></div>
-<p id="hat-cross-description" role="status"></p>
-<label><input id="hat-delay-manual" type="checkbox"> 指定遅延・ゲイン・極性を試験し、位相と合成応答の改善を確認</label>
-<div class="tablewrap"><table><thead><tr><th>出力</th><th>遅延（ms）</th><th>ゲイン（dB）</th><th>極性</th><th>PEQ周波数 / ゲイン / Q（測定候補）</th></tr></thead><tbody id="hat-design-rows"></tbody></table></div>
-<label><input id="hat-peq-manual" type="checkbox"> 表のPEQを再測定する（選択したフィルターを手動編集）</label>
-<div class="controls"><button id="hat-design-load" type="button" class="secondary">表示中の測定結果を入力欄へ反映</button></div>
-<p>基準位置でクロスオーバー・時間差・位相を測定し、続いて補正を設計します。多点では各位置で合成応答を確認します。指定値も実測判定を通過した場合だけ候補になります。</p>
-</details>
-
-<label id="hat-engine-confirm-row" class="confirmation" hidden><input id="hat-engine-confirm" type="checkbox"> 停車し安全な換気環境で、エンジン回転数・送風・アンプ音量を一定に保ちます。</label>
-<details id="target-editor" class="target-editor"><summary>ターゲット曲線を手動調整</summary>
-<div class="controls"><label>編集元 <select id="target-editor-preset"></select></label><button id="target-editor-load" class="secondary" disabled>曲線を読み込む</button><button id="target-editor-reload" class="secondary">保存済み設定を再読込</button></div>
-<p>曲線の点を上下にドラッグしてレベルを調整できます。周波数とゲインは表でも編集できます。</p>
-<canvas id="target-editor-chart" width="900" height="320" aria-label="手動ターゲット曲線"></canvas>
-<div class="tablewrap"><table class="target-point-table"><thead><tr><th>周波数 (Hz)</th><th>相対レベル (dB)</th><th>操作</th></tr></thead><tbody id="target-point-rows"></tbody></table></div>
-<div class="controls target-editor-actions"><button id="target-add-point" class="secondary" disabled>制御点を追加</button><button id="target-save" disabled>手動ターゲットを保存</button><button id="target-save-design" hidden disabled>保存して設計する</button></div><p id="target-editor-status" role="status">設定を読込中</p></details>
-<p id="hat-measure-conditions"></p>
-<label class="confirmation" hidden><input id="hat-confirm" type="checkbox"> 配線・アンプ音量・UMIK-1 本体ラベルの番号 7129322（90°校正）・測定位置・測定時の出力上限を確認しました。音源を停止し、現場で監視します。</label>
-<label id="hat-combined-confirm-row" class="confirmation" hidden><input id="hat-combined-confirm" type="checkbox"> 複数出力の同時測定を承認します。各出力の承認済み測定上限から同時出力数に応じて共通上限を設定し、低レベルから音響反応と出力を確認して段階的に試験します。</label>
-<label><input id="hat-baseline-only" type="checkbox"> 基準A・共通時間基準・合成応答のみ測定</label>
-<label><input id="hat-input-only" type="checkbox"> 固定出力・左右入力EQの共同比較（多点）</label><label><input id="hat-input-reuse" type="checkbox"> 下の選択済み基準Aを再利用</label>
-<div class="controls"><button id="hat-start" disabled>自動測定・仮想設計・フィードバック開始</button><button id="hat-stop" class="danger" disabled>停止</button></div>
-<details id="hat-offline-design"><summary>保存済み測定から仮想設計（音出しなし）</summary>
-<div class="controls"><label>基準A <select id="hat-offline-source"></select></label><button id="hat-offline-refresh" class="secondary">履歴更新</button><button id="hat-offline-start" disabled>候補を仮想比較</button></div><p id="hat-offline-status" role="status"></p><div id="hat-offline-results"></div></details>
-<h3>試聴と適用</h3><p>測定完了後の候補はミュート状態です。試聴してから採用するか、元に戻せます。</p><div class="controls"><button id="hat-play" disabled>試聴・再生</button><button id="hat-mute" class="danger">即時ミュート</button><button id="hat-down" disabled>音量 −1 dB</button><button id="hat-up" disabled>音量 ＋1 dB</button></div>
-<div class="controls"><button id="hat-adopt" disabled>この候補を適用・起動時にも使用</button><button id="hat-restore" class="secondary" disabled>候補を破棄・元に戻す</button></div>
-<p id="hat-profile-state" role="status"></p>
-<h3>測定の実施状況</h3><p id="hat-measure-status" role="status"></p><div id="hat-progress-grid" class="measurement-position-grid"></div>
-<div id="hat-position-wait" class="controls" hidden><span id="hat-position-guide"></span><button id="hat-position-resume" disabled>マイクを移動したので再開</button></div>
+</div>
+<div id="results" class="view" hidden>
+<section id="report-view"><div class="section-heading"><h2>測定結果と履歴</h2><a id="candidate-jump" href="#current-candidate" hidden>試聴・採用・復元へ ↓</a></div>
 <div class="controls"><label>測定結果 <select id="hat-history"><option value="">現在の測定</option></select></label><button id="hat-history-refresh" class="secondary">履歴更新</button><button id="hat-report-html" class="secondary" disabled>フィルターレポート</button><button id="hat-export" class="secondary" disabled>結果をダウンロード</button><button id="hat-export-filters" class="secondary" disabled>フィルターをダウンロード</button></div>
-<p id="hat-history-status" role="status"></p><div id="hat-results"></div>
-
-
+<p id="hat-history-status" role="status"></p><p id="report-context"></p>
+<div id="hat-results"></div>
+<details id="save-slot"><summary>表示中の結果をスロットに登録</summary>
+<p>実測合格済みの構成が対象です。登録後は再生画面から切り替えられます。</p>
+<div class="controls"><label>保存先 <select id="hat-slot-select"></select></label><label>名前 <input id="hat-slot-name" maxlength="40" placeholder="例：標準・運転席"></label><button id="hat-slot-save" class="secondary" disabled>表示中の候補を保存</button></div>
+<p id="slot-save-status" role="status"></p></details>
 </section>
+<section id="current-candidate"><h2>現在の構成と試聴</h2>
+<p id="hat-profile-state" role="status"></p>
+<p id="candidate-guide"></p>
+<div class="controls"><button id="hat-play" disabled>試聴・再生</button><button id="hat-mute" class="danger">即時ミュート</button><button id="hat-down" disabled>音量 −1 dB</button><button id="hat-up" disabled>音量 ＋1 dB</button></div>
+<div class="controls"><button id="hat-adopt" disabled>この候補を適用・起動時にも使用</button><button id="hat-restore" class="secondary" disabled>候補を破棄・元に戻す</button></div>
+<details id="provisional-actions" hidden><summary>暫定適用・常用登録（合成応答未確認）</summary>
+<p>個別実測のみの手動操作です。通常の実測合格候補とは別に管理します。</p>
+<div class="controls"><button id="hat-provisional-apply" disabled>個別実測済みフィルターを暫定適用</button><button id="hat-provisional-play" disabled>試聴開始（0 dBへ段階復帰）</button><button id="hat-provisional-register" disabled>常用登録（合成応答未確認）</button><button id="hat-provisional-restore" class="secondary" disabled>暫定適用を解除</button></div></details>
+</section>
+</div>
+<div id="hardware" class="view" hidden>
+<section id="hat-setup" class="hardware-setup">
+<div class="section-heading"><h2>RASPIAUDIO 接続状況</h2><span id="hat-badge" class="filter-state-badge">確認中</span></div>
+<div class="hardware-grid"><div><small>アナログ入力（ADC）</small><strong id="hat-adc">確認中</strong></div><div><small>アナログ出力（DAC）</small><strong id="hat-dac">確認中</strong></div><div><small>UMIK-1 測定マイク</small><strong id="hat-mic">確認中</strong></div></div>
+<p id="hat-guide" role="status">ALSA機器情報を読み込んでいます。</p>
+<div class="controls"><button id="hat-refresh" class="secondary">再検出</button><a id="devices-link" class="workflow-link" href="#devices-section">接続機器の詳細</a><a class="workflow-link" href="#protection-section">配線・保護設定</a></div>
+</section>
+<section id="protection-section"><div class="section-heading"><h2>配線・スピーカー保護設定</h2><button id="hat-settings-refresh" class="secondary">設定再読込</button></div>
+<div class="hardware-grid"><div><small>物理入出力（設定）</small><strong id="hat-physical">—</strong></div><div><small>有効予定出力</small><strong id="hat-enabled">—</strong></div><div><small>保護帯域設定済み</small><strong id="hat-protected">—</strong></div></div>
+<p id="hat-input-map">入力割当を確認中</p>
+<p>再生周波数レンジは測定・補正にも使用します。OUT 7・8 は電気測定専用です。</p>
+<div class="tablewrap"><table class="hat-output-table"><thead><tr><th>物理DAC</th><th>出力・機種</th><th>有効</th><th>再生周波数レンジ（Hz）</th></tr></thead><tbody id="hat-outputs"></tbody></table></div>
+<p id="hat-settings-status" role="status">設定を読込中</p>
+</section>
+<section id="hat-routing"><div class="section-heading"><h2>入出力ルーティング</h2><span id="hat-routing-status" class="filter-state-badge">確認中</span></div><div id="hat-routing-diagram"></div><p id="hat-routing-spare"></p></section>
+<details id="devices-section" class="device-details"><summary>接続機器</summary><div class="section-heading"><p id="devices-status" role="status">読込中</p><button id="devices-refresh" class="secondary">再検出</button></div><div class="tablewrap"><table><thead><tr><th>方向</th><th>デバイス / ALSA名</th><th>対応形式</th><th>PCM状態</th></tr></thead><tbody id="devices"></tbody></table></div></details>
+<p><a href="/mock">模擬環境を開く →</a></p>
+</div>
 <template id="legacy-controls"><div id="usb-workflow">
 <p id="usb-availability" role="status">USBステレオ用DSP経路を確認中です。</p>
 <nav class="workflow-nav" aria-label="補正の流れ"><a href="#measurement-section"><strong>測定</strong><span id="workflow-measure">確認中</span></a><a href="#design-section"><strong>設計</strong><span id="workflow-design">確認中</span></a><a href="#filter-state-section"><strong>適用</strong><span id="workflow-apply">確認中</span></a></nav>
