@@ -1,0 +1,833 @@
+"""Offline HAT worker tests with the production signal analysis and DSP compiler."""
+import json
+from pathlib import Path
+import struct
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from copy import deepcopy
+from unittest.mock import Mock, patch
+
+import numpy as np
+from scipy.signal import lfilter
+
+from script.raspi_drc import hat_workflow as hat
+from script.raspi_drc import hat_profile
+from script.raspi_drc.camilla import muted_preview, check_configuration
+from script.raspi_drc.filters import peak_coefficients
+from script.raspi_drc.model import atomic_json, fingerprint, load
+from script.raspi_drc.paths import CONFIG_DIR
+
+
+class FakeCamilla:
+    def __init__(self, config):
+        self.config = config
+        self.muted = True
+        self.volume = -60
+        self.closed = False
+
+    def command(self, name):
+        return {
+            'GetConfigJson': json.dumps(self.config),
+            'GetState': 'Running',
+            'GetMute': self.muted,
+            'GetVolume': self.volume,
+            'GetClippedSamples': 0,
+            'GetPlaybackSignalPeak': [-1000.] * 8,
+        }[name]
+
+    def validate_config(self, config):
+        return config
+
+    def set_config(self, config):
+        assert self.muted
+        self.config = config
+
+    def set_mute(self, muted):
+        self.muted = muted
+
+    def set_volume(self, volume):
+        self.volume = volume
+
+    def close(self):
+        self.closed = True
+
+
+class HatWorkflowTest(unittest.TestCase):
+    def setUp(self):
+        self.config = load(CONFIG_DIR/'mock_settings.json')
+        self.config['hat_workflow'] = load()['hat_workflow']
+        self.config['measurement'].update(duration_s=2)
+        self.config['measurement']['level_search']['step_db'] = 1
+        for row in self.config['outputs']:
+            if row['physical_channel'] not in (1, 3):
+                row.update(enabled=False, muted=True)
+        self.hw = self.config['hat_workflow']
+        self.original = muted_preview(self.config, self.hw['playback_device'], self.hw['playback_device'])
+        self.client = FakeCamilla(self.original)
+        self.captures = []
+        self.rng = np.random.default_rng(42)
+        self.acoustic_peak_hz = 800
+
+    def test_protected_playback_without_measurement_stays_within_approved_routes(self):
+        row = self.config['outputs'][0]
+        for key in ('measurement_hz', 'correction_hz', 'initial_dbfs', 'measurement_max_dbfs'):
+            row[key] = None
+        self.config['outputs'][2].update(approved=False, muted=True)
+        with self.assertRaisesRegex(ValueError, '測定条件'):
+            hat.prepared_config(self.config)
+        with tempfile.TemporaryDirectory() as folder, patch.object(hat_profile, 'RUNS_DIR', Path(folder)):
+            volume_at_unmute = []
+            set_mute = self.client.set_mute
+
+            def observe_mute(muted):
+                if not muted:
+                    volume_at_unmute.append(self.client.volume)
+                set_mute(muted)
+
+            with patch.object(self.client, 'set_mute', side_effect=observe_mute):
+                hat_profile.protected_playback(self.config, client_factory=lambda: self.client)
+            self.assertFalse(self.client.muted)
+            self.assertEqual(volume_at_unmute, [0])
+            self.assertEqual(self.client.volume, 0)
+            mapping = self.client.config['mixers']['routing']['mapping']
+            self.assertFalse(mapping[0]['mute'])
+            self.assertTrue(all(output['mute'] and not output['sources'] for output in mapping[1:]))
+            record = hat_profile.protected_playback_record()
+            self.assertEqual(record['outputs'][0]['cap_dbfs'], row['cap_dbfs'])
+            self.assertEqual(record['outputs'][0]['headroom_gain_db'], 0.)
+            self.assertFalse(record['outputs'][0]['peq'])
+            names = self.client.config['pipeline'][1]['names']
+            stages = [self.client.config['filters'][name]['type'] for name in names]
+            self.assertEqual(stages[0], 'Limiter')
+            self.assertTrue(stages[1:-1] and all(stage == 'Biquad' for stage in stages[1:-1]))
+            self.assertEqual(stages[-1], 'Limiter')
+            self.assertFalse(any(path.name == 'hat_measurement' for path in Path(folder).iterdir()))
+            hat_profile.protected_playback(self.config, delta=-1, client_factory=lambda: self.client)
+            self.assertEqual(self.client.volume, -1)
+            self.client.config = self.original
+            with self.assertRaisesRegex(ValueError, '構成が変更'):
+                hat_profile.protected_playback(self.config, delta=1, client_factory=lambda: self.client)
+            self.assertTrue(self.client.muted)
+
+    def test_source_switch_keeps_outputs_muted_and_updates_live_input(self):
+        from script.raspi_drc.model import select_source
+        self.config['airplay_capture_device'] = load()['airplay_capture_device']
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch.object(hat_profile, 'CONFIG_DIR', root), patch.object(hat_profile, 'RUNS_DIR', root):
+                atomic_json(hat_profile.startup_path(), self.original)
+                atomic_json(root/'settings.json', self.config)
+                selected = select_source(self.config, 'airplay')
+                hat_profile.switch_input(self.config, selected, lambda: self.client)
+                self.assertTrue(self.client.muted)
+                self.assertEqual(self.client.volume, -60)
+                self.assertEqual(self.client.config['devices']['capture']['device'], selected['airplay_capture_device'])
+                self.assertEqual(self.client.config['devices']['capture']['channels'], 2)
+                self.assertEqual(self.client.config['mixers']['silence']['mapping'][0]['sources'], [
+                    dict(channel=0, gain=0., scale='linear'), dict(channel=1, gain=0., scale='linear')])
+                self.assertEqual(load(root/'settings.json'), selected)
+                self.assertEqual(hat_profile.read(hat_profile.startup_path()), self.client.config)
+                current = deepcopy(self.client.config)
+                next_source = select_source(selected, 'rca')
+                set_config = self.client.set_config
+                def fail_rca(config):
+                    if config['devices']['capture']['device'] == self.hw['playback_device']:
+                        raise ValueError('切替失敗')
+                    set_config(config)
+                with patch.object(self.client, 'set_config', side_effect=fail_rca):
+                    with self.assertRaisesRegex(ValueError, '切替失敗'):
+                        hat_profile.switch_input(selected, next_source, lambda: self.client)
+                self.assertEqual(self.client.config, current)
+                self.assertTrue(self.client.muted)
+                self.assertEqual(load(root/'settings.json'), selected)
+                self.assertEqual(hat_profile.read(hat_profile.startup_path()), current)
+
+    def test_registered_source_switch_and_boot_preserve_correction(self):
+        from script.raspi_drc import combined, power_sequence
+        from script.raspi_drc.model import select_source
+
+        self.config['airplay_capture_device'] = load()['airplay_capture_device']
+        best = {'out1': [dict(type='PK', frequency_hz=1000, q=1, gain_db=-2)]}
+        _, pair = combined.matched_playback(self.config, self.hw['playback_device'], self.hw['playback_device'], best)
+        candidate, manifest = combined.unity_playback(*pair)
+        self.client.config = candidate
+        config_hash = fingerprint(candidate)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch.object(hat_profile, 'CONFIG_DIR', root), patch.object(hat_profile, 'RUNS_DIR', root), \
+                    patch.object(power_sequence, 'load', side_effect=lambda: load(root/'settings.json')):
+                profile = root/'hat_measurement'/('a'*32)
+                profile.mkdir(parents=True)
+                atomic_json(root/'settings.json', self.config)
+                atomic_json(hat_profile.startup_path(), candidate)
+                atomic_json(profile/'candidate.json', candidate)
+                atomic_json(profile/'manifest.json', manifest)
+                atomic_json(profile/'report.json', dict(configuration_hash=config_hash, settings_hash=fingerprint(self.config), complete=True))
+                atomic_json(profile/'adoption.json', dict(startup_hash=config_hash, configuration_hash=config_hash, settings_hash=fingerprint(self.config)))
+
+                marker = root/'boot.json'
+                power_sequence.hat_boot(lambda: self.client, lambda _: None, marker=marker, boot_id='boot1')
+                self.assertFalse(self.client.muted)
+                self.assertEqual(self.client.volume, 0)
+                self.client.set_mute(True)
+                power_sequence.hat_boot(lambda: self.client, lambda _: None, marker=marker, boot_id='boot1')
+                self.assertTrue(self.client.muted)
+
+                previous = self.config
+                start = power_sequence.start
+                with patch.object(power_sequence, 'start', side_effect=lambda client, **kw: start(client, pause=lambda _: None, **kw)):
+                    for source in ('airplay', 'rca'):
+                        selected = select_source(previous, source, preserve_output_settings=True)
+                        hat_profile.switch_input(previous, selected, lambda: self.client)
+                        self.assertEqual(self.client.config['filters'], candidate['filters'])
+                        self.assertEqual(self.client.config['devices']['capture']['channels'], 2 if source == 'airplay' else 8)
+                        self.assertFalse(self.client.muted)
+                        self.assertEqual(self.client.volume, 0)
+                        self.assertEqual(hat_profile.saved_candidate()['configuration_hash'], fingerprint(self.client.config))
+                        previous = selected
+                self.client.set_mute(True)
+                self.client.set_volume(-60)
+                power_sequence.hat_boot(lambda: self.client, lambda _: None, marker=marker, boot_id='boot2')
+                self.assertFalse(self.client.muted)
+                self.assertEqual(self.client.volume, 0)
+                self.client.set_mute(True)
+                self.client.set_volume(-60)
+                atomic_json(root/'settings.json', select_source(previous, 'airplay', preserve_output_settings=True))
+                power_sequence.hat_boot(lambda: self.client, lambda _: None, marker=marker, boot_id='boot3')
+                self.assertEqual(load(root/'settings.json'), previous)
+                self.assertEqual(self.client.volume, 0)
+
+                self.client.set_mute(True)
+                self.client.set_volume(-60)
+                command = self.client.command
+                def unexpected_output(name):
+                    if name == 'GetPlaybackSignalPeak' and not self.client.muted:
+                        return [-1000.] * 4 + [-50.] + [-1000.] * 3
+                    return command(name)
+                with patch.object(self.client, 'command', side_effect=unexpected_output):
+                    with self.assertRaisesRegex(ValueError, '起動時'):
+                        power_sequence.hat_boot(lambda: self.client, lambda _: None, marker=marker, boot_id='boot4')
+                self.assertTrue(self.client.muted)
+                self.assertEqual(self.client.volume, -60)
+
+    def test_live_muted_input_with_null_filter_map(self):
+        from script.raspi_drc.server import live_dsp
+        client = self.client
+        client.config.update(title=None, filters=None)
+        command = client.command
+        def values(name):
+            if name == 'GetCaptureSignalPeak':
+                return [-20., -25.] + [-1000.] * 6
+            return command(name)
+        with patch('script.raspi_drc.server.Camilla', return_value=client), \
+                patch.object(client, 'command', side_effect=values):
+            live = live_dsp()
+        self.assertTrue(live['available'])
+        self.assertEqual(live['filters'], [])
+        self.assertEqual(live['input_peak_dbfs'][:2], [-20., -25.])
+
+    def capture(self, probe, waveform, stem, lo, hi):
+        probe.check_unchanged()
+        mapping = self.client.config['mixers']['routing']['mapping']
+        self.assertEqual([entry['dest'] for entry in mapping if not entry['mute']], probe.channels)
+        for channel in probe.channels:
+            self.assertEqual(mapping[channel]['sources'][0]['channel'], 0)
+        predicted = probe.predicted_peak(waveform)
+        self.assertLessEqual(predicted, probe.cap-3)
+        probe.begin_playback()
+        try:
+            self.captures.extend((channel, stem.name, predicted) for channel in probe.channels)
+            # A reproducible acoustic peak is corrected using the actual PEQ
+            # compiled into the active route. Record at an independent time origin.
+            b, a = peak_coefficients(dict(frequency_hz=self.acoustic_peak_hz, q=1.4, gain_db=9), hat.FS)
+            response = lfilter(b, a, probe.electrical_response(waveform))
+            recorded = np.pad(response, (hat.FS, 3*hat.FS))
+            recorded += self.rng.normal(0, 1e-9, len(recorded))
+            peaks = [-1000.] * 8
+            for channel, waveform_out in zip(probe.channels, probe.channel_responses(waveform)):
+                peaks[channel] = float(hat.core.db(np.max(abs(waveform_out))))
+            return np.column_stack((recorded, recorded)), peaks, predicted, (0, hat.FS//2), hat.FS
+        finally:
+            probe.end_playback()
+
+    def run_worker(self, root, monitor, capture, **kwargs):
+        destination = root/'job'
+        destination.mkdir()
+        with patch.object(hat, 'RUNS_DIR', root), patch.object(hat, 'check_microphone', return_value={}), \
+             patch.object(hat.HatProbe, 'capture_signal', capture):
+            hat.run(self.config, destination, monitor, lambda: self.client, **kwargs)
+        return destination
+
+    def test_resume_individual_preserves_completed_output_and_checks_conditions(self):
+        rows = hat.output_plan(self.config)
+        result = dict(id=rows[0]['id'], best_filters=[], fir_trial={'accepted': False})
+        report = dict(simulated=False, complete=False, positions=['driver_center'], outputs=[result],
+                      settings_hash=fingerprint(self.config), options={}, calibration_sha256='cal',
+                      microphone={'card': 'mock'}, original_configuration_hash='original')
+        first, second = '1'*32, '2'*32
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for run_id in (first, second):
+                path = root/'hat_measurement'/run_id
+                path.mkdir(parents=True)
+                details = dict(report)
+                if run_id == second:
+                    details['resumed_from'] = first
+                atomic_json(path/'report.json', details)
+                atomic_json(path/'conditions.json', {'config': self.config})
+                atomic_json(path/'failure.json', {'reason': '停止要求' if run_id == second else '測定時間上限'})
+                atomic_json(path/'resolution.json', {'state': 'restored'})
+            channel = root/'hat_measurement'/first/f'ch{rows[0]["physical_channel"]}'
+            channel.mkdir()
+            for repeat in range(1, self.config['measurement']['repeats']+1):
+                atomic_json(channel/f'A-{repeat}.json', {'output_peak_dbfs': -45})
+                np.savez(channel/f'A-{repeat}.npz', valid=np.ones(2, dtype=bool))
+            with patch.object(hat, 'RUNS_DIR', root):
+                completed, best, firs, peaks = hat.resume_individual(self.config, rows, report, second)
+                self.assertEqual(completed, [result])
+                self.assertEqual(best, {rows[0]['id']: []})
+                self.assertEqual(firs, {})
+                self.assertEqual(peaks, {rows[0]['id']: -45})
+                with self.assertRaisesRegex(ValueError, '条件が一致'):
+                    hat.resume_individual(self.config, rows, dict(report, calibration_sha256='changed'), second)
+                adjusted = deepcopy(self.config)
+                adjusted['hat_workflow']['monitor_timeout_s'] = 5 if self.hw['monitor_timeout_s'] == 4 else 4
+                adjusted_report = dict(report, settings_hash=fingerprint(adjusted))
+                self.assertEqual(hat.resume_individual(adjusted, rows, adjusted_report, second)[0], [result])
+                adjusted['measurement']['duration_s'] += 1
+                with self.assertRaisesRegex(ValueError, '条件が一致'):
+                    hat.resume_individual(adjusted, rows, dict(report, settings_hash=fingerprint(adjusted)), second)
+
+    def test_provisional_individual_candidate_can_apply_and_restore_but_not_adopt(self):
+        rows = hat.output_plan(self.config)
+        outputs = [dict(id=row['id'], best_filters=[], fir_trial={'accepted': False}) for row in rows]
+        outputs[0]['best_filters'] = [dict(type='PK', frequency_hz=800, gain_db=-2, q=1)]
+        report = dict(simulated=False, complete=False, positions=['driver_center'], outputs=outputs,
+                      settings_hash=fingerprint(self.config), options={}, target_points=self.config['target_points'],
+                      snr_mode=self.config['quality']['snr_mode'], calibration_sha256='cal', microphone={'card':'mock'},
+                      original_configuration_hash=fingerprint(self.original))
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root/'hat_measurement'/('4'*32)
+            source.mkdir(parents=True)
+            atomic_json(source/'report.json', report)
+            atomic_json(source/'failure.json', {'reason':'測定レベル上限に到達してもSNR不足'})
+            atomic_json(source/'resolution.json', {'state':'restored'})
+            for row in rows:
+                channel = source/f'ch{row["physical_channel"]}'
+                channel.mkdir()
+                for repeat in range(1, self.config['measurement']['repeats']+1):
+                    atomic_json(channel/f'A-{repeat}.json', {'output_peak_dbfs':-45})
+                    np.savez(channel/f'A-{repeat}.npz', valid=np.ones(2, dtype=bool))
+            boot = root/'startup.json'
+            atomic_json(boot, self.original)
+            with patch.object(hat, 'RUNS_DIR', root), patch.object(hat_profile, 'RUNS_DIR', root), \
+                 patch.object(hat_profile, 'startup_path', return_value=boot):
+                applied = hat_profile.apply_provisional(source, self.config, lambda:self.client)
+                destination = hat_profile.directory(applied['id'])
+                self.assertEqual(hat_profile.pending(), destination)
+                self.assertTrue(self.client.muted)
+                self.assertEqual(self.client.volume, -60)
+                self.assertEqual(fingerprint(self.client.config), applied['configuration_hash'])
+                self.assertTrue(hat_profile.read(destination/'report.json')['provisional'])
+                with self.assertRaisesRegex(ValueError, '測定未完了'):
+                    hat_profile.adopt(destination, self.config, lambda:self.client)
+                self.assertEqual(hat_profile.read(boot), self.original)
+                hat_profile.restore(destination, client_factory=lambda:self.client)
+                self.assertIsNone(hat_profile.pending())
+                self.assertTrue(self.client.muted)
+                self.assertEqual(self.client.config, self.original)
+                applied = hat_profile.apply_provisional(source, self.config, lambda:self.client)
+                destination = hat_profile.directory(applied['id'])
+                record = hat_profile.adopt(destination, self.config, lambda:self.client, register_provisional=True)
+                self.assertTrue(record['provisional'])
+                self.assertFalse(record['combined_verified'])
+                self.assertEqual(hat_profile.saved_candidate(), record)
+                self.assertEqual(hat_profile.read(boot), self.client.config)
+                self.assertIsNone(hat_profile.pending())
+                self.assertTrue(self.client.muted)
+
+    def test_multipoint_measured_candidate_waits_muted_for_each_position(self):
+        self.config['outputs'][2].update(enabled=False, muted=True)
+        positions = ['driver_center', 'driver_left', 'driver_right']
+        self.config['measurement']['positions'] = positions
+        self.hw['max_iterations'] = 1
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            destination = root/'job'
+            paused = []
+
+            def confirm_position():
+                self.assertTrue(self.client.muted)
+                self.assertEqual(self.client.config, self.original)
+                self.assertEqual(self.client.volume, -60)
+                request = hat_profile.read(destination/'progress.json')
+                paused.append(request['position'])
+                atomic_json(destination/'position-confirmation.json', request)
+
+            self.run_worker(root, lambda: None, lambda probe, *args: self.capture(probe, *args), options={'layout': 'multi'},
+                            wait_monitor=confirm_position, current_settings=lambda: self.config)
+            report = hat_profile.read(destination/'report.json')
+            self.assertTrue(report['complete'])
+            self.assertTrue(report['multipoint']['accepted'])
+            self.assertEqual(paused, positions[1:])
+            points = report['multipoint']['points']
+            self.assertEqual([point['position'] for point in points], positions)
+            self.assertTrue(all(point['accepted'] for point in points))
+            grids = [point['groups'][0]['frequency_hz'] for point in points]
+            self.assertTrue(all(grid == grids[0] for grid in grids))
+            self.assertTrue(self.client.muted)
+            for position in positions:
+                for label in ('A', 'B', 'A2'):
+                    self.assertTrue((destination/'positions'/position/'combined-all'/f'{label}-1.npz').exists())
+
+    def test_multipoint_rejects_a_candidate_that_regresses_at_one_point(self):
+        row = self.config['outputs'][0]
+        frequency = 800.
+        response = hat.core.peak_response(frequency, 5, 6)
+        target = hat.core.target(self.config)
+        valid = (hat.core.GRID >= 300) & (hat.core.GRID <= 2000)
+        spread = np.zeros_like(response)
+        baseline = (target+response, valid, spread)
+        captures = {'center': {'all': ([baseline, (target, valid, spread), baseline], {'id': 'all'})},
+                    'left': {'all': ([baseline, (target+2*response, valid, spread), baseline], {'id': 'all'})}}
+        result = hat.compare_positions(self.config, [row], [('all', {row['id']: 1.})],
+                                       captures, {row['id']: [{'frequency_hz': frequency}]}, {})
+        self.assertTrue(result['points'][0]['accepted'])
+        self.assertFalse(result['points'][1]['accepted'])
+        self.assertFalse(result['accepted'])
+
+    def test_position_wait_allows_stale_heartbeat_but_resume_requires_fresh_heartbeat(self):
+        receiver = Mock()
+        now = time.monotonic()
+        receiver.recv.side_effect = [struct.pack('d', now-5), BlockingIOError(), BlockingIOError(),
+                                     struct.pack('d', now), BlockingIOError(), BlockingIOError()]
+        monitor = hat.Monitor(receiver, 4, 30)
+        monitor(allow_stale=True)
+        with self.assertRaisesRegex(ValueError, '監視接続'):
+            monitor()
+        monitor()
+        monitor.start -= 31
+        with self.assertRaisesRegex(ValueError, '測定時間上限'):
+            monitor(allow_stale=True)
+
+    def test_position_confirmation_revalidates_settings_before_resuming(self):
+        with tempfile.TemporaryDirectory() as folder:
+            destination = Path(folder)
+            self.client.set_volume(0)
+            transition = hat.TrialTransition(self.client, destination, self.original)
+
+            def confirm():
+                request = hat_profile.read(destination/'progress.json')
+                atomic_json(destination/'position-confirmation.json', request)
+
+            def changed_settings():
+                raise ValueError('設定変更')
+
+            with self.assertRaisesRegex(ValueError, '設定変更'):
+                hat.wait_for_position('driver_left', destination, transition, lambda: None, confirm, changed_settings)
+            self.assertTrue(self.client.muted)
+            self.assertEqual(self.client.volume, -60)
+            self.assertEqual(self.client.config, self.original)
+
+    def test_quality_failure_resumes_only_failed_repeat(self):
+        self.config['outputs'][2].update(enabled=False, muted=True)
+        self.hw['max_iterations'] = 1
+        analyze = hat.core.analyze
+        analyses = 0
+        def analyze_with_failure(*args, **kwargs):
+            nonlocal analyses
+            analyses += 1
+            if analyses == 2:
+                raise hat.core.QualityError('SNR不足 12.0 dB', snr_db=12.)
+            magnitude, valid, quality = analyze(*args, **kwargs)
+            if analyses == 4:
+                valid[:] = False
+            return magnitude, valid, quality
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            destination = root/'job'
+            paused = []
+            def confirm():
+                self.assertTrue(self.client.muted)
+                self.assertEqual(self.client.volume, -60)
+                request = hat_profile.read(destination/'progress.json')
+                self.assertEqual(request['stage'], '測定の再試行待ち')
+                paused.append((request['measurement_stage'], request['repeat']))
+                atomic_json(destination/'position-confirmation.json', request)
+
+            with patch.object(hat.core, 'analyze', side_effect=analyze_with_failure):
+                self.run_worker(root, lambda: None, lambda probe, *args: self.capture(probe, *args),
+                                wait_monitor=confirm, current_settings=lambda: self.config)
+            self.assertTrue(hat_profile.read(destination/'report.json')['complete'])
+            self.assertEqual(paused, [('A', 2), ('B1', 1)])
+            measurements = [label for _, label, _ in self.captures]
+            self.assertEqual(measurements.count('A-1'), 1)
+            self.assertEqual(measurements.count('A-2'), 1)
+            self.assertEqual(measurements.count('A-2-retry-1'), 1)
+            self.assertEqual(measurements.count('B1-1'), 1)
+            self.assertEqual(measurements.count('B1-1-retry-1'), 1)
+            self.assertFalse(hat_profile.read(destination/'ch1'/'A-2.json')['passed'])
+            self.assertTrue((destination/'ch1'/'A-2-retry-1.npz').exists())
+
+    def test_persistent_band_failure_retains_valid_recording_after_one_retry(self):
+        from script.raspi_drc.measurement import measure_repeats
+        quality = dict(self.config['quality'], partial_band_retries=1)
+        grid = hat.core.GRID
+        required = (grid >= 100) & (grid <= 4000)
+        valid = required & (grid >= 500)
+        retries = []
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.object(hat.core, 'analyze', return_value=(np.zeros(len(grid)), valid, {})):
+                _, mask, _, records = measure_repeats(folder, 'B', None, None, 0, 0, [20, 16000],
+                    2, None, quality, 2, lambda repeat, stem: (np.zeros(1), {}),
+                    retry=lambda repeat, error: retries.append(repeat) or True, required_band=required)
+            self.assertEqual(retries, [1, 2])
+            np.testing.assert_array_equal(mask, valid)
+            self.assertTrue(all(record['partial_band_after_retry'] for record in records))
+            self.assertTrue((Path(folder)/'B-1-retry-1.npz').exists())
+
+    def test_combined_snr_exhaustion_continues_remaining_paths(self):
+        self.config['quality']['partial_band_retries'] = 1
+        self.config['outputs'][2]['route'] = [0, 1]
+        rows = hat.output_plan(self.config)
+        best = {row['id']: [] for row in rows}
+        pair = hat.combined.matched_playback(self.config, self.hw['playback_device'], self.hw['playback_device'], best)
+        transitions = Mock()
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.object(hat, 'check_configuration'), patch.object(hat, 'check_microphone'), \
+                    patch.object(hat, 'HatProbe') as probe, \
+                    patch.object(hat, 'search_level', side_effect=ValueError('測定レベル上限に到達してもSNR不足')):
+                probe.return_value.max_input.return_value = 0.
+                result = hat.measure_combined(self.config, rows, pair, best, {row['id']: -45 for row in rows},
+                    Path(folder), self.client, transitions, lambda: None, None, lambda _: None,
+                    lambda *args, **kwargs: None, lambda _: None)
+        self.assertEqual([row['id'] for row in result], ['all', 'left', 'right'])
+        self.assertTrue(all(row['deferred'] for row in result))
+        self.assertEqual(transitions.quiet_mute.call_count, 3)
+        self.assertFalse(hat.combined.accept_groups(result, self.config))
+
+    def test_measured_candidate_and_isolated_outputs(self):
+        self.config['outputs'][2]['route'] = [0, 1]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            destination = self.run_worker(root, lambda: None, lambda probe, *args: self.capture(probe, *args))
+            report = json.loads((destination/'report.json').read_text())
+            self.assertTrue(report['complete'])
+            self.assertTrue(report['combined']['complete'])
+            self.assertEqual([row['id'] for row in report['combined']['groups']], ['all','left','right'])
+            self.assertTrue(report['combined']['accepted'], report['combined']['reason'])
+            self.assertEqual([row['id'] for row in report['outputs']], ['out1', 'out3'])
+            group = report['combined']['groups'][0]
+            folder = destination/'combined-all'
+            level = hat_profile.read(folder/'level.json')
+            weights = level['weights']
+            details = {key:value for key,value in level.items() if key not in ('input_dbfs','weights')}
+            routes = [hat_profile.read(folder/f'{label}-configuration.json') for label in ('A','B')]
+            best = {row['id']: row['best_filters'] for row in report['outputs']}
+            self.assertEqual(hat.resume_combined_group(self.config, folder, routes, details, weights,
+                                                        hat.output_plan(self.config), best, group), group)
+            with self.assertRaisesRegex(ValueError, '採否結果'):
+                hat.resume_combined_group(self.config, folder, routes, details, weights,
+                                          hat.output_plan(self.config), best, dict(group, accepted=False))
+            for result in report['outputs']:
+                self.assertTrue(result['accepted'], result['reason'])
+                self.assertGreater(result['improvement_db'], 0)
+                self.assertTrue(result['iterations'])
+            for channel in (0, 2):
+                self.assertTrue(any(ch == channel and label.startswith('B1') for ch, label, _ in self.captures))
+                self.assertTrue(any(ch == channel and label.startswith('A2-1') for ch, label, _ in self.captures))
+            self.assertEqual(self.client.config, json.loads((destination/'candidate.json').read_text()))
+            self.assertTrue(self.client.muted)
+            self.assertEqual(self.client.volume, -60)
+            self.assertTrue(self.client.closed)
+            # The same measured candidate goes through persistence and recovery.
+            trial = root/'hat_measurement'/('a'*32)
+            trial.parent.mkdir()
+            destination.rename(trial)
+            candidate = self.client.config
+            marker = trial.parent/'active.json'
+            boot = root/'raspiaudio_muted.yml'
+            atomic_json(boot, self.original)
+            atomic_json(marker, {'id':trial.name})
+            factory = lambda: self.client
+            with patch.object(hat_profile, 'RUNS_DIR', root), patch.object(hat_profile, 'CONFIG_DIR', root):
+                self.assertIsNone(hat_profile.saved_candidate())
+                self.client.set_mute(False)
+                with self.assertRaisesRegex(ValueError, 'ミュート'):
+                    hat_profile.adopt(trial, self.config, factory)
+                self.client.set_mute(True)
+                with self.assertRaisesRegex(ValueError, '設定変更'):
+                    changed = dict(self.config, source='airplay')
+                    hat_profile.adopt(trial, changed, factory)
+                self.assertEqual(hat_profile.read(boot), self.original)
+                self.assertEqual(hat_profile.pending(), trial)
+
+                def interrupted_write(path, data):
+                    if path == boot:
+                        raise OSError('simulated power loss before commit')
+                    atomic_json(path, data)
+                with patch.object(hat_profile, 'atomic_json', interrupted_write):
+                    with self.assertRaises(OSError):
+                        hat_profile.adopt(trial, self.config, factory)
+                self.assertEqual(hat_profile.read(boot), self.original)
+                self.assertIsNone(hat_profile.saved_candidate())
+                hat_profile.restore(trial, client_factory=factory)
+                self.assertEqual(self.client.config, self.original)
+                self.assertTrue(self.client.muted)
+                self.assertIsNone(hat_profile.pending())
+
+                # Repeat the approved candidate installation and commit.
+                self.client.set_config(candidate)
+                atomic_json(marker, {'id':trial.name})
+                saved = hat_profile.adopt(trial, self.config, factory)
+                self.assertEqual(saved['id'], trial.name)
+                self.assertEqual(hat_profile.read(boot), candidate)
+                self.assertEqual(hat_profile.read(trial/'previous_startup.json'), self.original)
+                self.assertEqual(hat_profile.saved_candidate(), saved)
+                self.assertIsNone(hat_profile.pending())
+                self.assertEqual(hat_profile.history()[0]['id'], trial.name)
+                self.assertEqual(hat_profile.history()[0]['outputs'], 2)
+                with self.assertRaises(ValueError):
+                    hat_profile.directory('../'+trial.name)
+                # Simulate a power cut after commit, before marker cleanup.
+                atomic_json(marker, {'id':trial.name})
+                hat_profile.restore(trial, startup=True, client_factory=factory)
+                self.assertEqual(self.client.config, candidate)
+                self.assertEqual(self.client.volume, -60)
+                self.assertTrue(self.client.muted)
+                self.assertEqual(hat_profile.saved_candidate(), saved)
+                # A protection/settings change must remove the old boot filters.
+                hat_profile.invalidate_startup(self.config, factory)
+                self.assertIsNone(hat_profile.saved_candidate())
+                self.assertFalse(hat_profile.read(boot).get('filters'))
+                self.assertTrue(self.client.muted)
+
+    def test_narrow_subwoofer_band(self):
+        self.config['outputs'][0].update(enabled=False, muted=True)
+        self.config['outputs'][2].update(protection_hz=[25, 180], measurement_hz=[30, 160],
+                                         correction_hz=[40, 120])
+        self.acoustic_peak_hz = 80
+        with tempfile.TemporaryDirectory() as folder:
+            destination = self.run_worker(Path(folder), lambda: None, lambda probe, *args: self.capture(probe, *args))
+            report = json.loads((destination/'report.json').read_text())
+            self.assertTrue(report['complete'])
+            result = report['outputs'][0]
+            self.assertEqual(result['id'], 'out3')
+            self.assertTrue(result['valid_ranges_hz'])
+            self.assertTrue(all(40 <= lo < hi <= 120 for lo, hi in result['valid_ranges_hz']))
+            self.assertTrue(self.client.muted)
+
+    def test_monitor_loss_after_candidate_switch_restores_original(self):
+        def monitor():
+            if any(label.startswith('B1') for _, label, _ in self.captures):
+                raise ValueError('監視接続途絶')
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with self.assertRaisesRegex(ValueError, '監視接続途絶'):
+                self.run_worker(root, monitor, lambda probe, *args: self.capture(probe, *args))
+            self.assertEqual(self.client.config, self.original)
+            self.assertTrue(self.client.muted)
+            self.assertEqual(self.client.volume, -60)
+            self.assertTrue(self.client.closed)
+            self.assertFalse(json.loads((root/'job'/'report.json').read_text())['complete'])
+            self.assertIn('監視接続途絶', (root/'job'/'failure.json').read_text())
+
+    def test_unconfirmed_response_does_not_increase_level(self):
+        def capture(probe, waveform, stem, lo, hi):
+            self.captures.append(stem.name)
+            noise = self.rng.normal(0, 1e-8, (4*hat.FS, 2))
+            peaks = [-1000.] * 8
+            peaks[probe.channel] = probe.predicted_peak(waveform)
+            return noise, peaks, peaks[probe.channel], (0, hat.FS//2), hat.FS
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(ValueError, '音響反応'):
+                self.run_worker(Path(folder), lambda: None, capture)
+            self.assertEqual(self.captures, ['level-01'])
+            self.assertEqual(self.client.config, self.original)
+            self.assertTrue(self.client.muted)
+
+    def test_pending_audition_watchdog_mutes_on_disconnect(self):
+        from script.raspi_drc import server
+        self.client.set_mute(False)
+        state = SimpleNamespace(lock=threading.Lock(), hat_audition_token='test', hat_audition_deadline=0)
+        report = dict(configuration_hash=fingerprint(self.original), clipped_samples=0)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch.object(hat_profile, 'RUNS_DIR', root), \
+                 patch.object(server, 'CamillaControl', return_value=self.client), \
+                 patch.object(server.time, 'sleep'):
+                server.watch_hat_audition(state, 'test', root, report, [-100]*8)
+            self.assertTrue(self.client.muted)
+            self.assertIsNone(state.hat_audition_token)
+            self.assertIn('監視接続', (root/'progress.json').read_text())
+
+    def test_combined_routes_match_gain_and_limit_4_6_8_outputs(self):
+        from script.raspi_drc import combined
+        for count in (4, 6, 8):
+            config = deepcopy(self.config)
+            for index, row in enumerate(config['outputs']):
+                if index < count:
+                    physical = row['physical_channel']
+                    row.update(deepcopy(config['outputs'][0]), id=f'out{physical}', physical_channel=physical,
+                               enabled=True, muted=False, route=[1,0] if physical%2 else [0,1])
+                    if physical > 4:
+                        row.update(protection_hz=[1000,20000],measurement_hz=[2000,16000],correction_hz=[2500,12000])
+                else:
+                    row.update(enabled=False, muted=True)
+            rows = hat.output_plan(config)
+            best = {row['id']: [dict(type='PK',frequency_hz=800 if row['physical_channel']<=4 else 4000,q=1,gain_db=-3)] for row in rows}
+            pair = combined.matched_playback(config, self.hw['playback_device'], self.hw['playback_device'], best)
+            self.assertNotIn('target_level', pair[0][0]['devices'])
+            from script.raspi_drc.camilla import protected_preview
+            isolated, _ = protected_preview(config, self.hw['measurement_capture_device'],
+                                            self.hw['playback_device'], measurement_output=rows[0]['id'])
+            self.assertEqual(isolated['devices']['target_level'], self.hw['measurement_target_level'])
+            check_configuration(isolated)
+            self.assertEqual([row.get('headroom_gain_db') for row in pair[0][1]['outputs']],
+                             [row.get('headroom_gain_db') for row in pair[1][1]['outputs']])
+            self.assertEqual(len({row['headroom_gain_db'] for row in pair[1][1]['outputs'] if not row['muted']}), 1)
+            name, weights = combined.groups(rows, ['all','left','right'])[0]
+            self.assertEqual(name, 'all')
+            routes, details = combined.measurement_pair(config, pair, weights, rows, {row['id']:-45 for row in rows})
+            self.assertAlmostEqual(details['cap_dbfs'], -45-20*np.log10(count))
+            self.assertEqual(len(details['guarded_outputs']), count)
+            for route in routes:
+                self.assertEqual(route['devices']['target_level'], self.hw['measurement_target_level'])
+                check_configuration(route)
+                mapping = route['mixers']['routing']['mapping']
+                self.assertEqual([m['dest'] for m in mapping if not m['mute']], list(range(count)))
+                client = FakeCamilla(route)
+                client.set_volume(0)
+                probe = hat.HatProbe(dict(output_limit_dbfs=details['cap_dbfs']), rows, Path('.'), client, lambda:None)
+                waveform = np.random.default_rng(42).uniform(-1,1,hat.FS)
+                self.assertLessEqual(probe.predicted_peak(waveform), details['cap_dbfs']-3+1e-8)
+            self.assertEqual([f['parameters']['gain'] for f in routes[0]['filters'].values() if f['type']=='Gain'],
+                             [f['parameters']['gain'] for f in routes[1]['filters'].values() if f['type']=='Gain'])
+
+    def test_combined_sweep_peak_uses_available_level_without_raising_cap(self):
+        from script.raspi_drc import combined
+        config = self.config
+        rows = hat.output_plan(config)
+        best = {row['id']: [] for row in rows}
+        selected = combined.groups(rows, ['all'])[0][1]
+        pair = combined.matched_playback(config, self.hw['playback_device'], self.hw['playback_device'], best)
+        peaks = {row['id']: -45 for row in rows}
+        _, conservative = combined.measurement_pair(config, pair, selected, rows, peaks)
+        routes, details = combined.measurement_pair(config, pair, selected, rows, peaks, use_sweep_peak=True)
+        self.assertEqual(details['cap_dbfs'], conservative['cap_dbfs'])
+        self.assertGreater(details['attenuation_db'], conservative['attenuation_db'])
+        settings = dict(output_limit_dbfs=details['cap_dbfs'], measurement_hz=details['measurement_hz'],
+                        signal_seconds=self.hw['signal_seconds'], duration_s=config['measurement']['duration_s'])
+        for route in routes:
+            check_configuration(route)
+            client = FakeCamilla(route)
+            client.set_volume(0)
+            probe = hat.HatProbe(settings, rows, Path('.'), client, lambda: None)
+            self.assertAlmostEqual(probe.max_input(), 0.)
+            tone = np.pad(probe.level_tone(0), (hat.FS//4, hat.FS//4))
+            sweep = hat.core.make_signal(*details['measurement_hz'], settings['duration_s'], 0)[0]
+            maximum = max(probe.predicted_peak(tone), probe.predicted_peak(sweep))
+            self.assertLessEqual(maximum, details['cap_dbfs']-3)
+            self.assertGreater(maximum, details['cap_dbfs']-3.1)
+
+    def test_combined_approved_ceiling_preserves_initial_and_per_channel_limits(self):
+        from script.raspi_drc import combined
+        config = deepcopy(self.config)
+        for row in config['outputs'][:4]:
+            row.update(deepcopy(config['outputs'][0]), id=f'out{row["physical_channel"]}',
+                       physical_channel=row['physical_channel'], enabled=True, muted=False,
+                       route=[1,0] if row['physical_channel']%2 else [0,1])
+        rows = hat.output_plan(config)
+        pair = combined.matched_playback(config, self.hw['playback_device'], self.hw['playback_device'],
+                                         {row['id']: [] for row in rows})
+        peaks = {row['id']: -45 for row in rows}
+        for name, weights in combined.groups(rows, ['all','left','right']):
+            selected = [row for row in rows if row['id'] in weights]
+            routes, details = combined.measurement_pair(config, pair, weights, rows, peaks,
+                                                       use_sweep_peak=True, use_approved_cap=True)
+            reduction = 20*np.log10(len(selected))
+            self.assertAlmostEqual(details['cap_dbfs'], min(row['measurement_max_dbfs'] for row in selected)-reduction)
+            self.assertAlmostEqual(details['initial_dbfs'], min(row['initial_dbfs'] for row in selected)-reduction)
+            self.assertEqual(details['level_ceiling_method'], 'approved')
+            settings = dict(output_limit_dbfs=details['cap_dbfs'], measurement_hz=details['measurement_hz'],
+                            signal_seconds=self.hw['signal_seconds'], duration_s=config['measurement']['duration_s'])
+            for route in routes:
+                check_configuration(route)
+                client = FakeCamilla(route)
+                client.set_volume(0)
+                probe = hat.HatProbe(settings, selected, Path('.'), client, lambda: None)
+                maximum = probe.max_input()
+                initial = min(maximum, maximum+details['initial_dbfs']-details['cap_dbfs'])
+                for level, cap in ((initial, details['initial_dbfs']), (maximum, details['cap_dbfs'])):
+                    tone = np.pad(probe.level_tone(level), (hat.FS//4, hat.FS//4))
+                    sweep = hat.core.make_signal(*details['measurement_hz'], settings['duration_s'], level)[0]
+                    self.assertLessEqual(max(probe.predicted_peak(tone), probe.predicted_peak(sweep)), cap+1e-8)
+            with self.assertRaises(ValueError):
+                combined.measurement_pair(config, pair, weights, rows, dict(peaks, **{selected[0]['id']: 0.}),
+                                          use_sweep_peak=True, use_approved_cap=True)
+
+    def test_unity_playback_keeps_verified_filter_bound(self):
+        from script.raspi_drc import combined
+        config = deepcopy(self.config)
+        config['outputs'][0]['route'] = [0.5, 0.]
+        rows = hat.output_plan(config)
+        pair = combined.matched_playback(config, self.hw['playback_device'], self.hw['playback_device'],
+                                         {row['id']: [] for row in rows})
+        original, old = pair[1]
+        native, manifest = combined.unity_playback(original, old)
+        check_configuration(native)
+        self.assertEqual(manifest['configuration_hash'], fingerprint(native))
+        self.assertFalse(any(filt['type']=='Gain' for filt in native['filters'].values()))
+        for old_row, row in zip(old['outputs'], manifest['outputs']):
+            if row['muted']:
+                continue
+            self.assertEqual(row['headroom_gain_db'], 0.)
+            self.assertLessEqual(row['predicted_peak_bound_dbfs'], old_row['predicted_peak_bound_dbfs']+1e-8)
+
+    def test_balanced_peq_uses_measured_common_band_and_cut_only(self):
+        from script.raspi_drc import combined
+        self.config['outputs'][2]['route'] = [0, 1]
+        rows = hat.output_plan(self.config)
+        grid = hat.core.GRID
+        band = (grid >= 300) & (grid <= 4500)
+        target = hat.core.target(self.config)[band]
+        excess = -hat.core.peak_response(1280, 2.8, -7)[band]
+        groups = []
+        for name, response in (('all', target+excess*.5), ('left', target+excess), ('right', target)):
+            groups.append(dict(id=name, frequency_hz=grid[band].tolist(), before=response.tolist(),
+                               after=response.tolist(), target=target.tolist(), anchor_db=0.,
+                               attenuation_db=0., baseline_drift_db=.1))
+        previous = {row['id']: [] for row in rows}
+        individual = [dict(id=row['id'], frequency_hz=grid[band].tolist()) for row in rows]
+        best, prediction = combined.design_balanced_peq(self.config, rows, individual, previous, groups)
+        self.assertTrue(best[rows[0]['id']])
+        self.assertFalse(best[rows[1]['id']])
+        self.assertLess(prediction['predicted_stereo_db'], prediction['baseline_stereo_db'])
+        self.assertLess(prediction['predicted_error_db']['all'], prediction['baseline_error_db']['all'])
+        self.assertTrue(all(f['gain_db'] <= 0 and 300 <= f['frequency_hz'] <= 4500
+                            for filters in best.values() for f in filters))
+
+    def test_combined_regression_leaves_baseline(self):
+        # A candidate that helps isolated speakers can worsen their acoustic sum.
+        # Make only the simultaneous B sweep worse and verify the actual selected
+        # configuration and export data both revert to protected baseline A.
+        def capture(probe, waveform, stem, lo, hi):
+            recorded, peaks, predicted, noise, trigger = self.capture(probe, waveform, stem, lo, hi)
+            if len(probe.channels)>1 and stem.name.startswith('B-'):
+                b,a = peak_coefficients(dict(frequency_hz=800,q=1.4,gain_db=12), hat.FS)
+                recorded = lfilter(b,a,recorded,axis=0)
+            return recorded, peaks, predicted, noise, trigger
+        with tempfile.TemporaryDirectory() as folder:
+            destination = self.run_worker(Path(folder), lambda: None, capture)
+            report = json.loads((destination/'report.json').read_text())
+            self.assertTrue(report['complete'])
+            self.assertFalse(report['combined']['accepted'])
+            self.assertTrue(any(row['accepted'] for row in report['outputs']))
+            self.assertTrue(all(not filters for filters in report['selected_filters'].values()))
+            self.assertFalse(any('_peq_' in name for name in self.client.config['filters']))
+            self.assertTrue(self.client.muted)

@@ -1,0 +1,36 @@
+{
+  "enabled_default": true,
+  "high_outputs": [
+    "out1",
+    "out2"
+  ],
+  "low_outputs": [
+    "out3",
+    "out4"
+  ],
+  "trials": [
+    {
+      "frequency_hz": 80,
+      "family": "butterworth",
+      "order": 2
+    },
+    {
+      "frequency_hz": 80,
+      "family": "linkwitz_riley",
+      "order": 4
+    },
+    {
+      "frequency_hz": 63,
+      "family": "linkwitz_riley",
+      "order": 4
+    },
+    {
+      "frequency_hz": 100,
+      "family": "linkwitz_riley",
+      "order": 4
+    }
+  ],
+  "evaluation_octaves": 0.25,
+  "phase_step_ms": 0.5,
+  "trial_duration_s": 3
+}

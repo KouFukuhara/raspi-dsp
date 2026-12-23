@@ -1,0 +1,401 @@
+{
+  "title": null,
+  "description": "raspi-drc source transfer ae6060ee0f29d0adb48f2677e6dfa17b1a7f595080abe3a512f069c3c735024d",
+  "devices": {
+    "samplerate": 48000,
+    "chunksize": 1024,
+    "queuelimit": null,
+    "silence_threshold": null,
+    "silence_timeout": null,
+    "capture": {
+      "type": "Alsa",
+      "channels": 2,
+      "device": "hw:CARD=Loopback,DEV=1,SUBDEV=0",
+      "format": "S32_LE",
+      "stop_on_inactive": null,
+      "link_volume_control": null,
+      "link_mute_control": null,
+      "labels": null
+    },
+    "playback": {
+      "type": "Alsa",
+      "channels": 8,
+      "device": "hw:CARD=sndrpihifiberry,DEV=0",
+      "format": "S32_LE"
+    },
+    "enable_rate_adjust": true,
+    "target_level": null,
+    "adjust_period": null,
+    "resampler": null,
+    "capture_samplerate": null,
+    "stop_on_rate_change": null,
+    "rate_measure_interval": null,
+    "volume_ramp_time": null,
+    "volume_limit": 0.0,
+    "multithreaded": null,
+    "worker_threads": null
+  },
+  "mixers": {
+    "routing": {
+      "description": null,
+      "channels": {
+        "in": 2,
+        "out": 8
+      },
+      "mapping": [
+        {
+          "dest": 0,
+          "sources": [
+            {
+              "channel": 0,
+              "gain": 1.0,
+              "inverted": false,
+              "mute": null,
+              "scale": "linear"
+            }
+          ],
+          "mute": false
+        },
+        {
+          "dest": 1,
+          "sources": [
+            {
+              "channel": 1,
+              "gain": 1.0,
+              "inverted": false,
+              "mute": null,
+              "scale": "linear"
+            }
+          ],
+          "mute": false
+        },
+        {
+          "dest": 2,
+          "sources": [
+            {
+              "channel": 0,
+              "gain": 1.0,
+              "inverted": false,
+              "mute": null,
+              "scale": "linear"
+            }
+          ],
+          "mute": false
+        },
+        {
+          "dest": 3,
+          "sources": [
+            {
+              "channel": 1,
+              "gain": 1.0,
+              "inverted": false,
+              "mute": null,
+              "scale": "linear"
+            }
+          ],
+          "mute": false
+        },
+        {
+          "dest": 4,
+          "sources": [],
+          "mute": true
+        },
+        {
+          "dest": 5,
+          "sources": [],
+          "mute": true
+        },
+        {
+          "dest": 6,
+          "sources": [],
+          "mute": true
+        },
+        {
+          "dest": 7,
+          "sources": [],
+          "mute": true
+        }
+      ],
+      "labels": null
+    }
+  },
+  "filters": {
+    "ch4_input_limit_2026-12-22": {
+      "type": "Limiter",
+      "description": null,
+      "parameters": {
+        "soft_clip": false,
+        "clip_limit": -19.56038085704912
+      }
+    },
+    "ch3_protect_1_2026-12-22": {
+      "type": "Biquad",
+      "description": null,
+      "parameters": {
+        "type": "Free",
+        "a1": -1.9944464105419268,
+        "a2": 0.9944617890759538,
+        "b0": 0.9972270499044704,
+        "b1": -1.9944540998089408,
+        "b2": 0.9972270499044704
+      }
+    },
+    "ch3_limit_2026-12-22": {
+      "type": "Limiter",
+      "description": null,
+      "parameters": {
+        "soft_clip": false,
+        "clip_limit": -5.0
+      }
+    },
+    "ch1_peq_2_2026-12-22": {
+      "type": "Biquad",
+      "description": null,
+      "parameters": {
+        "type": "Free",
+        "a1": -1.9045817738217583,
+        "a2": 0.9316322806737294,
+        "b0": 0.9900164596793604,
+        "b1": -1.9045817738217583,
+        "b2": 0.941615820994369
+      }
+    },
+    "ch2_protect_1_2026-12-22": {
+      "type": "Biquad",
+      "description": null,
+      "parameters": {
+        "type": "Free",
+        "a1": -1.993891054871828,
+        "a2": 0.9939096577416784,
+        "b0": 0.9969501781533768,
+        "b1": -1.9939003563067537,
+        "b2": 0.9969501781533768
+      }
+    },
+    "ch1_protect_2_2026-12-22": {
+      "type": "Biquad",
+      "description": null,
+      "parameters": {
+        "type": "Free",
+        "a1": 1.279632424997809,
+        "a2": 0.4775922500725172,
+        "b0": 0.6893061687675817,
+        "b1": 1.378612337535163,
+        "b2": 0.6893061687675817
+      }
+    },
+    "ch1_limit_2026-12-22": {
+      "type": "Limiter",
+      "description": null,
+      "parameters": {
+        "soft_clip": false,
+        "clip_limit": -5.0
+      }
+    },
+    "ch2_protect_2_2026-12-22": {
+      "type": "Biquad",
+      "description": null,
+      "parameters": {
+        "type": "Free",
+        "a1": 1.279632424997809,
+        "a2": 0.4775922500725172,
+        "b0": 0.6893061687675817,
+        "b1": 1.378612337535163,
+        "b2": 0.6893061687675817
+      }
+    },
+    "ch3_peq_2_2026-12-22": {
+      "type": "Biquad",
+      "description": null,
+      "parameters": {
+        "type": "Free",
+        "a1": -1.9942415057039573,
+        "a2": 0.994415116843184,
+        "b0": 0.999184455665165,
+        "b1": -1.9942415057039573,
+        "b2": 0.9952306611780192
+      }
+    },
+    "ch4_limit_2026-12-22": {
+      "type": "Limiter",
+      "description": null,
+      "parameters": {
+        "soft_clip": false,
+        "clip_limit": -5.0
+      }
+    },
+    "ch1_input_limit_2026-12-22": {
+      "type": "Limiter",
+      "description": null,
+      "parameters": {
+        "soft_clip": false,
+        "clip_limit": -19.56038085704912
+      }
+    },
+    "ch3_input_limit_2026-12-22": {
+      "type": "Limiter",
+      "description": null,
+      "parameters": {
+        "soft_clip": false,
+        "clip_limit": -19.56038085704912
+      }
+    },
+    "ch1_protect_1_2026-12-22": {
+      "type": "Biquad",
+      "description": null,
+      "parameters": {
+        "type": "Free",
+        "a1": -1.993891054871828,
+        "a2": 0.9939096577416784,
+        "b0": 0.9969501781533768,
+        "b1": -1.9939003563067537,
+        "b2": 0.9969501781533768
+      }
+    },
+    "ch3_protect_2_2026-12-22": {
+      "type": "Biquad",
+      "description": null,
+      "parameters": {
+        "type": "Free",
+        "a1": -1.9703828983741989,
+        "a2": 0.970815130700386,
+        "b0": 0.00010805808154678766,
+        "b1": 0.00021611616309357532,
+        "b2": 0.00010805808154678766
+      }
+    },
+    "ch2_limit_2026-12-22": {
+      "type": "Limiter",
+      "description": null,
+      "parameters": {
+        "soft_clip": false,
+        "clip_limit": -5.0
+      }
+    },
+    "ch4_protect_1_2026-12-22": {
+      "type": "Biquad",
+      "description": null,
+      "parameters": {
+        "type": "Free",
+        "a1": -1.9944464105419268,
+        "a2": 0.9944617890759538,
+        "b0": 0.9972270499044704,
+        "b1": -1.9944540998089408,
+        "b2": 0.9972270499044704
+      }
+    },
+    "ch1_peq_1_2026-12-22": {
+      "type": "Biquad",
+      "description": null,
+      "parameters": {
+        "type": "Free",
+        "a1": -1.8788906796949327,
+        "a2": 0.9055762995532,
+        "b0": 0.9862115801152314,
+        "b1": -1.8788906796949327,
+        "b2": 0.9193647194379688
+      }
+    },
+    "ch4_protect_2_2026-12-22": {
+      "type": "Biquad",
+      "description": null,
+      "parameters": {
+        "type": "Free",
+        "a1": -1.9703828983741989,
+        "a2": 0.970815130700386,
+        "b0": 0.00010805808154678766,
+        "b1": 0.00021611616309357532,
+        "b2": 0.00010805808154678766
+      }
+    },
+    "ch2_input_limit_2026-12-22": {
+      "type": "Limiter",
+      "description": null,
+      "parameters": {
+        "soft_clip": false,
+        "clip_limit": -19.56038085704912
+      }
+    },
+    "ch3_peq_1_2026-12-22": {
+      "type": "Biquad",
+      "description": null,
+      "parameters": {
+        "type": "Free",
+        "a1": -1.9942415057039573,
+        "a2": 0.994415116843184,
+        "b0": 0.999184455665165,
+        "b1": -1.9942415057039573,
+        "b2": 0.9952306611780192
+      }
+    }
+  },
+  "processors": null,
+  "pipeline": [
+    {
+      "type": "Mixer",
+      "name": "routing",
+      "description": null,
+      "bypassed": null
+    },
+    {
+      "type": "Filter",
+      "channels": [
+        0
+      ],
+      "names": [
+        "ch1_input_limit_2026-12-22",
+        "ch1_protect_1_2026-12-22",
+        "ch1_protect_2_2026-12-22",
+        "ch1_peq_1_2026-12-22",
+        "ch1_peq_2_2026-12-22",
+        "ch1_limit_2026-12-22"
+      ],
+      "description": null,
+      "bypassed": null
+    },
+    {
+      "type": "Filter",
+      "channels": [
+        1
+      ],
+      "names": [
+        "ch2_input_limit_2026-12-22",
+        "ch2_protect_1_2026-12-22",
+        "ch2_protect_2_2026-12-22",
+        "ch2_limit_2026-12-22"
+      ],
+      "description": null,
+      "bypassed": null
+    },
+    {
+      "type": "Filter",
+      "channels": [
+        2
+      ],
+      "names": [
+        "ch3_input_limit_2026-12-22",
+        "ch3_protect_1_2026-12-22",
+        "ch3_protect_2_2026-12-22",
+        "ch3_peq_1_2026-12-22",
+        "ch3_peq_2_2026-12-22",
+        "ch3_limit_2026-12-22"
+      ],
+      "description": null,
+      "bypassed": null
+    },
+    {
+      "type": "Filter",
+      "channels": [
+        3
+      ],
+      "names": [
+        "ch4_input_limit_2026-12-22",
+        "ch4_protect_1_2026-12-22",
+        "ch4_protect_2_2026-12-22",
+        "ch4_limit_2026-12-22"
+      ],
+      "description": null,
+      "bypassed": null
+    }
+  ]
+}

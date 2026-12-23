@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "simulated": true,
+  "outputs": {
+    "out1": [
+      {
+        "type": "PK",
+        "frequency_hz": 917.9,
+        "gain_db": -3,
+        "q": 0.7
+      }
+    ],
+    "out4": [
+      {
+        "type": "PK",
+        "frequency_hz": 806.3,
+        "gain_db": -3.0,
+        "q": 1
+      },
+      {
+        "type": "PK",
+        "frequency_hz": 806.3,
+        "gain_db": -3.0,
+        "q": 2.8
+      }
+    ]
+  }
+}

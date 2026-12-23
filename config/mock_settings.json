@@ -1,0 +1,294 @@
+{
+  "schema_version": 1,
+  "sample_rate": 48000,
+  "physical_inputs": 8,
+  "physical_outputs": 8,
+  "source": "rca",
+  "input_channels": [
+    1,
+    2
+  ],
+  "outputs": [
+    {
+      "id": "out1",
+      "physical_channel": 1,
+      "name": "出力 1",
+      "model": "TBM-77Ji",
+      "enabled": true,
+      "muted": false,
+      "route": [
+        1,
+        0
+      ],
+      "network": "unknown",
+      "protection_hz": [
+        60,
+        12000
+      ],
+      "measurement_hz": [
+        100,
+        8000
+      ],
+      "correction_hz": [
+        200,
+        5000
+      ],
+      "order": 4,
+      "cap_dbfs": -24,
+      "initial_dbfs": -40,
+      "measurement_max_dbfs": -30,
+      "approved": true
+    },
+    {
+      "id": "out2",
+      "physical_channel": 2,
+      "name": "出力 2",
+      "model": "TBM-77Ji",
+      "enabled": true,
+      "muted": false,
+      "route": [
+        0,
+        1
+      ],
+      "network": "unknown",
+      "protection_hz": [
+        60,
+        12000
+      ],
+      "measurement_hz": [
+        100,
+        8000
+      ],
+      "correction_hz": [
+        200,
+        5000
+      ],
+      "order": 4,
+      "cap_dbfs": -24,
+      "initial_dbfs": -40,
+      "measurement_max_dbfs": -30,
+      "approved": true
+    },
+    {
+      "id": "out3",
+      "physical_channel": 3,
+      "name": "出力 3",
+      "model": "SWE-1080",
+      "enabled": true,
+      "muted": false,
+      "route": [
+        1,
+        0
+      ],
+      "network": "unknown",
+      "protection_hz": [
+        60,
+        12000
+      ],
+      "measurement_hz": [
+        100,
+        8000
+      ],
+      "correction_hz": [
+        200,
+        5000
+      ],
+      "order": 4,
+      "cap_dbfs": -24,
+      "initial_dbfs": -40,
+      "measurement_max_dbfs": -30,
+      "approved": true
+    },
+    {
+      "id": "out4",
+      "physical_channel": 4,
+      "name": "出力 4",
+      "model": "SWE-1080",
+      "enabled": true,
+      "muted": false,
+      "route": [
+        0,
+        1
+      ],
+      "network": "unknown",
+      "protection_hz": [
+        60,
+        12000
+      ],
+      "measurement_hz": [
+        100,
+        8000
+      ],
+      "correction_hz": [
+        200,
+        5000
+      ],
+      "order": 4,
+      "cap_dbfs": -24,
+      "initial_dbfs": -40,
+      "measurement_max_dbfs": -30,
+      "approved": true
+    },
+    {
+      "id": "out5",
+      "physical_channel": 5,
+      "name": "出力 5",
+      "model": "",
+      "enabled": false,
+      "muted": true,
+      "route": null,
+      "network": "unknown",
+      "protection_hz": null,
+      "measurement_hz": null,
+      "correction_hz": null,
+      "order": null,
+      "cap_dbfs": null,
+      "initial_dbfs": null,
+      "measurement_max_dbfs": null,
+      "approved": false
+    },
+    {
+      "id": "out6",
+      "physical_channel": 6,
+      "name": "出力 6",
+      "model": "",
+      "enabled": false,
+      "muted": true,
+      "route": null,
+      "network": "unknown",
+      "protection_hz": null,
+      "measurement_hz": null,
+      "correction_hz": null,
+      "order": null,
+      "cap_dbfs": null,
+      "initial_dbfs": null,
+      "measurement_max_dbfs": null,
+      "approved": false
+    },
+    {
+      "id": "out7",
+      "physical_channel": 7,
+      "name": "出力 7",
+      "model": "",
+      "enabled": false,
+      "muted": true,
+      "route": null,
+      "network": "unknown",
+      "protection_hz": null,
+      "measurement_hz": null,
+      "correction_hz": null,
+      "order": null,
+      "cap_dbfs": null,
+      "initial_dbfs": null,
+      "measurement_max_dbfs": null,
+      "approved": false
+    },
+    {
+      "id": "out8",
+      "physical_channel": 8,
+      "name": "出力 8",
+      "model": "",
+      "enabled": false,
+      "muted": true,
+      "route": null,
+      "network": "unknown",
+      "protection_hz": null,
+      "measurement_hz": null,
+      "correction_hz": null,
+      "order": null,
+      "cap_dbfs": null,
+      "initial_dbfs": null,
+      "measurement_max_dbfs": null,
+      "approved": false
+    }
+  ],
+  "measurement": {
+    "positions": [
+      "driver_center"
+    ],
+    "repeats": 2,
+    "duration_s": 4,
+    "level_search": {
+      "step_db": 6,
+      "max_attempts": 11,
+      "max_signal_seconds": 5,
+      "max_elapsed_seconds": 60,
+      "mic_peak_max_dbfs": -6,
+      "response_tolerance_db": 2,
+      "noise_tolerance_db": 3
+    }
+  },
+  "quality": {
+    "snr_mode": "engine_running",
+    "snr_db": 25,
+    "repeat_rms_db": 1.5,
+    "repeat_p95_db": 3,
+    "band_snr_db": 15,
+    "drift_ppm": 100,
+    "baseline_rms_db": 1.0,
+    "improvement_db": 0.35
+  },
+  "target_points": [
+    [
+      20,
+      6
+    ],
+    [
+      40,
+      6
+    ],
+    [
+      60,
+      5.5
+    ],
+    [
+      100,
+      4
+    ],
+    [
+      150,
+      1.5
+    ],
+    [
+      250,
+      0
+    ],
+    [
+      500,
+      0
+    ],
+    [
+      1000,
+      0
+    ],
+    [
+      2000,
+      0
+    ],
+    [
+      4000,
+      -0.5
+    ],
+    [
+      8000,
+      -1.5
+    ],
+    [
+      16000,
+      -3
+    ]
+  ],
+  "peq": {
+    "max_filters": 3,
+    "max_total_cut_db": 6,
+    "max_filter_cut_db": 3,
+    "q_values": [
+      0.7,
+      1,
+      1.4,
+      2,
+      2.8
+    ],
+    "min_improvement_db": 0.2
+  }
+}

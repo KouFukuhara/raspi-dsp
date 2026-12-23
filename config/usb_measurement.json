@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "measurement_hz": [
+    200,
+    12000
+  ],
+  "duration_s": 8,
+  "repeats": 2,
+  "calibration_file": "7129322_90deg.txt",
+  "position_options": [
+    "listening_center",
+    "listening_left",
+    "listening_right",
+    "near_left",
+    "near_right"
+  ],
+  "default_position": "listening_center",
+  "monitor_timeout_s": 4,
+  "filter_trial_seconds": 30,
+  "filter_trial_output_limit_dbfs": 0,
+  "max_job_seconds": 540,
+  "max_total_signal_seconds": 73,
+  "signal_protection_hz": [
+    100,
+    20000
+  ],
+  "signal_protection_order": 4,
+  "output_limit_options_dbfs": [
+    -30,
+    -25,
+    -20,
+    -15,
+    -10,
+    -5,
+    0
+  ],
+  "output_limit_dbfs": 0
+}

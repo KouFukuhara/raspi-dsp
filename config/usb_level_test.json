@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "amplifier": "Sony UDA-1 (coaxial input)",
+  "speaker": "Yamaha NS-10MM",
+  "microphone": "UMIK-1 7129322 (90 deg)",
+  "capture_device": "hw:CARD=U18dB,DEV=0",
+  "playback_device": "hw:CARD=Loopback,DEV=0,SUBDEV=0",
+  "dsp_capture_device": "hw:Loopback,1,0",
+  "dsp_output_device": "plughw:CARD=FXD03J,DEV=0",
+  "dsp_title": "OpenDRC - Stereo Baseline",
+  "dsp_fir_enabled": false,
+  "measurement_hz": [
+    500,
+    2000
+  ],
+  "initial_input_dbfs": -30,
+  "output_limit_dbfs": 0,
+  "target_snr_db": 25,
+  "signal_seconds": 1,
+  "level_search": {
+    "step_db": 5,
+    "max_attempts": 37,
+    "max_signal_seconds": 37,
+    "max_elapsed_seconds": 240,
+    "mic_peak_max_dbfs": -20,
+    "response_tolerance_db": 2,
+    "noise_tolerance_db": 3
+  }
+}

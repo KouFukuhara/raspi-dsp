@@ -1,0 +1,418 @@
+"""Compile level-matched, protected measurements of coherent output groups."""
+from copy import deepcopy
+
+import numpy as np
+from scipy.signal import butter, sosfilt, sosfreqz, fftconvolve
+
+from .camilla import configure_measurement_capture, impulse_l1_bound, protected_preview
+from .measurement import ranges
+from .model import fingerprint
+from .numerics import core
+from .feedback import evaluate, common_reliable_band
+from .filters import signal_sos, validate_filters
+from .usb_level_check import require
+
+
+def groups(rows, selected):
+    """Preserve the signed normal routing weights for L, R and correlated L+R."""
+    result = []
+    seen = set()
+    for name in ('all', 'left', 'right'):
+        if name not in selected:
+            continue
+        weights = {row['id']: (sum(row['route']) if name == 'all' else row['route'][0 if name == 'left' else 1])
+                   for row in rows}
+        weights = {output: value for output, value in weights.items() if value}
+        key = tuple(weights.items())
+        if weights and key not in seen:
+            result.append((name, weights))
+            seen.add(key)
+    return result
+
+
+def matched_playback(config, capture, playback, filters, firs=None, delays=None, *, profile_date=None, candidate_config=None, baseline_delays=None):
+    """Use common conservative headroom across every active output and both paths."""
+    a, am = protected_preview(config, capture, playback, delays=baseline_delays, profile_date=profile_date)
+    b, bm = protected_preview(candidate_config or config, capture, playback, filters=filters, firs=firs, delays=delays, profile_date=profile_date)
+    gain = min(row['headroom_gain_db'] for manifest in (am, bm)
+               for row in manifest['outputs'] if not row['muted'])
+    for left, right in zip(am['outputs'], bm['outputs']):
+        if left['muted']:
+            continue
+        for native, details in ((a, left), (b, right)):
+            step = next(step for step in native['pipeline'] if step['type'] == 'Filter'
+                        and step['channels'] == [details['physical_channel']-1])
+            filt = native['filters'][step['names'][0]]
+            require(filt['type'] == 'Gain', '出力ゲイン構成不正')
+            details['predicted_peak_bound_dbfs'] += gain-details['headroom_gain_db']
+            details['headroom_gain_db'] = gain
+            filt['parameters']['gain'] = gain
+    for native, manifest in ((a, am), (b, bm)):
+        manifest['configuration_hash'] = fingerprint(native)
+    return (a, am), (b, bm)
+
+
+def unity_playback(candidate, manifest):
+    """Replace fixed measurement attenuation with an equivalent peak bound for music."""
+    candidate, manifest = deepcopy(candidate), deepcopy(manifest)
+    active = [row for row in manifest['outputs'] if not row['muted']]
+    threshold = min(row['headroom_gain_db'] + 20*np.log10(sum(abs(weight) for weight in row['route']))
+                    for row in active)
+    threshold = float(min(0., threshold))
+    for row in active:
+        step = next(step for step in candidate['pipeline'] if step['type'] == 'Filter'
+                    and step['channels'] == [row['physical_channel']-1])
+        old = step['names'][0]
+        gain = candidate['filters'][old]
+        require(gain['type'] == 'Gain' and gain['parameters']['gain'] == row['headroom_gain_db'],
+                '常用再生ゲイン構成不正')
+        new = old.replace('_headroom_', '_input_limit_')
+        require(new != old and new not in candidate['filters'], '常用再生ピーク制限名不正')
+        candidate['filters'].pop(old)
+        candidate['filters'][new] = dict(type='Limiter', parameters=dict(clip_limit=threshold, soft_clip=False))
+        step['names'][0] = new
+        peak_bound = float(20*np.log10(row['impulse_l1_bound'] * min(10**(threshold/20), sum(abs(weight) for weight in row['route']))))
+        require(peak_bound <= row['predicted_peak_bound_dbfs']+1e-8 and peak_bound <= row['cap_dbfs'],
+                '常用再生の最大ピーク余裕不足')
+        row.update(measurement_headroom_gain_db=row['headroom_gain_db'], headroom_gain_db=0.,
+                   input_limit_dbfs=threshold, predicted_peak_bound_dbfs=peak_bound)
+    manifest.update(playback_gain_mode='unity_with_input_limit', configuration_hash=fingerprint(candidate))
+    return candidate, manifest
+
+
+def measurement_pair(config, playback_pair, weights, rows, confirmed_peaks, *, use_sweep_peak=False,
+                     use_approved_cap=False):
+    """Measure the matched normal paths through a dedicated protected mono input.
+
+    The group cap accounts for the number of simultaneous outputs. Individual
+    responses must be verified first; the explicitly approved group level search
+    can then use the per-output measurement ceilings. A common attenuation
+    preserves relative speaker gains and is identical for A and B.
+    """
+    hw = config['hat_workflow']
+    active = [row for row in rows if row['id'] in weights]
+    reduction = 20*np.log10(len(active))
+    for row in active:
+        peak = confirmed_peaks[row['id']]
+        require(np.isfinite(peak) and peak <= row['measurement_max_dbfs'], '個別確認済み出力ピーク不正')
+    if use_approved_cap:
+        require(use_sweep_peak, '合成レベル試験には既知の測定波形が必要です')
+        cap = float(min(row['measurement_max_dbfs'] for row in active)-reduction)
+    else:
+        cap = float(min(min(row['measurement_max_dbfs'], confirmed_peaks[row['id']]) for row in active)-reduction)
+    initial = float(min(cap, min(row['initial_dbfs'] for row in active)-reduction))
+    require(-90 <= initial <= cap <= 0, '合成測定の安全レベルが対応範囲外です')
+    guarded = []
+    for row in active:
+        if row['measurement_hz'] != row['protection_hz']:
+            guarded.append(row['id'])
+    measurement_hz = [min(row['measurement_hz'][0] for row in active),
+                      max(row['measurement_hz'][1] for row in active)]
+    waveforms = []
+    if use_sweep_peak:
+        lo, hi = measurement_hz
+        tone = core.sweep(lo, hi, hw['signal_seconds'], 0, .15)
+        waveforms = [np.pad(tone, (core.FS//4, core.FS//4)),
+                     core.make_signal(lo, hi, config['measurement']['duration_s'], 0)[0]]
+    routes = []
+    bounds = []
+    for normal, _ in playback_pair:
+        route = deepcopy(normal)
+        devices = route['devices']
+        devices['capture'].update(device=hw['measurement_capture_device'], channels=2)
+        configure_measurement_capture(devices, config)
+        route['description'] = 'raspi-drc protected combined measurement '+fingerprint(config)
+        mixer = route['mixers']['routing']
+        mixer['channels']['in'] = 2
+        for mapping in mixer['mapping']:
+            mapping.update(mute=True, sources=[])
+        steps = [route['pipeline'][0]]
+        for row in active:
+            index = row['physical_channel']-1
+            coefficient = weights[row['id']]
+            mixer['mapping'][index] = dict(dest=index, mute=False, sources=[
+                dict(channel=0, gain=abs(coefficient), inverted=coefficient<0, scale='linear')])
+            step = next(step for step in route['pipeline'] if step['type'] == 'Filter' and step['channels'] == [index])
+            gain = route['filters'][step['names'][0]]['parameters']['gain']
+            limiter = route['filters'][step['names'][-1]]
+            require(limiter['type'] == 'Limiter', '最終リミッター構成不正')
+            limiter['parameters']['clip_limit'] = cap
+            lo, hi = row['measurement_hz']
+            protection_lo, protection_hi = row['protection_hz']
+            extra = []
+            if lo > protection_lo:
+                extra.extend(butter(row['order'], lo, fs=config['sample_rate'], btype='highpass', output='sos'))
+            if hi < protection_hi:
+                extra.extend(butter(row['order'], hi, fs=config['sample_rate'], btype='lowpass', output='sos'))
+            for n, section in enumerate(extra):
+                b0,b1,b2,a0,a1,a2 = map(float, section)
+                name = step['names'][0]+f'_measurement_guard_{n+1}'
+                route['filters'][name] = dict(type='Biquad',parameters=dict(type='Free', b0=b0/a0,b1=b1/a0,b2=b2/a0,a1=a1/a0,a2=a2/a0))
+                step['names'].insert(-1, name)
+            sos = []
+            fir = None
+            for name in step['names']:
+                filt = route['filters'][name]
+                if filt['type'] == 'Biquad':
+                    p = filt['parameters']
+                    sos.append([p['b0'],p['b1'],p['b2'],1.,p['a1'],p['a2']])
+                elif filt['type'] == 'Conv':
+                    fir = filt['parameters']['values']
+            if waveforms:
+                # The level test and full marked sweep are known in advance.
+                # Include settling and the entire FIR tail in their peak estimate.
+                peak = 0.
+                for waveform in waveforms:
+                    response = sosfilt(sos, np.pad(waveform, (0, core.FS)))
+                    if fir is not None:
+                        response = fftconvolve(response, fir)
+                    peak = max(peak, float(np.max(np.abs(response))))
+                require(np.isfinite(peak) and peak > 0, '合成測定信号のピーク予測不正')
+                bound = peak
+            else:
+                bound = impulse_l1_bound(sos, fir)
+            bounds.append(gain+20*np.log10(bound*abs(coefficient)))
+            steps.append(step)
+        route['pipeline'] = steps
+        names = {name for step in steps[1:] for name in step['names']}
+        route['filters'] = {name: filt for name, filt in route['filters'].items() if name in names}
+        routes.append(route)
+    # A/B/A2 use the same gain and keep 3 dB below the unchanged hard cap.
+    # A tiny reserve covers rounding in the independently predicted peak.
+    attenuation = float(min(0., cap-3-max(bounds)-(0.05 if waveforms else 0.)))
+    for route in routes:
+        for step in route['pipeline'][1:]:
+            route['filters'][step['names'][0]]['parameters']['gain'] += attenuation
+    return routes, dict(cap_dbfs=cap, initial_dbfs=initial, attenuation_db=attenuation,
+                        level_ceiling_method='approved' if use_approved_cap else 'confirmed',
+                        guarded_outputs=guarded, measurement_hz=measurement_hz,
+                        peak_bound_method='sweep' if waveforms else 'impulse_l1')
+
+
+def trim_band(band):
+    band = band.copy()
+    for lo, hi in ranges(band):
+        if hi/lo < 1.4:
+            band &= ~((core.GRID >= lo) & (core.GRID <= hi))
+    return band
+
+
+def baseline_band(config, rows, baseline):
+    eligible = np.zeros(len(core.GRID), dtype=bool)
+    for row in rows:
+        lo, hi = row['measurement_hz']
+        eligible |= (core.GRID >= lo) & (core.GRID <= hi)
+    return trim_band(eligible & baseline[1] & (baseline[2] <= config['quality']['repeat_p95_db']))
+
+
+def compare(config, rows, captured, filters, has_advanced=False, common_band=None):
+    """Hold A's frequency mask and anchor fixed throughout the A/B/A2 comparison."""
+    baseline, trial, restored = captured
+    band = baseline_band(config, rows, baseline) if common_band is None else common_band
+    partial = config['quality'].get('partial_band_retries') is not None
+    if partial:
+        initial_band = band.copy()
+        if initial_band.any():
+            _, anchor = core.errors(np.atleast_2d(baseline[0]), initial_band, config)
+        band = common_reliable_band(band, captured, config)
+        if not band.any():
+            return dict(accepted=False, reason='合成比較の連続有効帯域不足', valid_ranges_hz=[], frequency_hz=[],
+                        before=[], after=[], restored=[], target=[], anchor_db=None, before_db=None, after_db=None,
+                        improvement_db=None, baseline_drift_db=None)
+    require(band.any() and core.rms(baseline[2][band]) <= config['quality']['repeat_rms_db'],
+            '合成基準測定の連続有効帯域・反復品質不足')
+    centers_valid = True
+    for filt in filters:
+        index = int(np.argmin(abs(core.GRID-filt['frequency_hz'])))
+        centers_valid &= bool(band[index])
+    if not partial:
+        require(centers_valid, '合成測定でPEQ中心周波数の品質を確認できません')
+    for measurement in (trial, restored):
+        require(np.all(measurement[1][band]) and np.max(measurement[2][band]) <= config['quality']['repeat_p95_db']
+                and core.rms(measurement[2][band]) <= config['quality']['repeat_rms_db'],
+                '合成比較で基準の有効帯域・反復品質を維持できません')
+    if not partial:
+        _, anchor = core.errors(np.atleast_2d(baseline[0]), band, config)
+    result = evaluate(baseline[0], trial[0], restored[0], band, config, anchor, filters or has_advanced)
+    if not centers_valid:
+        result.update(accepted=False, reason='合成測定でPEQ中心周波数の品質を確認できません')
+    result['centers_verified'] = centers_valid
+    result.update(valid_ranges_hz=ranges(band), frequency_hz=core.GRID[band].tolist(),
+                  before=(baseline[0][band]-anchor[0]).tolist(), after=(trial[0][band]-anchor[0]).tolist(),
+                  restored=(restored[0][band]-anchor[0]).tolist(), anchor_db=float(anchor[0]),
+                  target=core.target(config)[band].tolist())
+    return result
+
+
+def stereo_balance(results, config):
+    """Compare L/R at the normal routing gain, removing only known test attenuation."""
+    left = next((row for row in results if row['id'] == 'left'), None)
+    right = next((row for row in results if row['id'] == 'right'), None)
+    if left is None or right is None or not left['frequency_hz'] or not right['frequency_hz']:
+        return None
+    grid, li, ri = np.intersect1d(left['frequency_hz'], right['frequency_hz'], return_indices=True)
+    if not any(hi/lo >= 1.4 for lo, hi in ranges(np.isin(core.GRID, grid))):
+        return None
+    offset = left['anchor_db']-left['attenuation_db']-right['anchor_db']+right['attenuation_db']
+    differences = [np.asarray(left[key])[li]-np.asarray(right[key])[ri]+offset for key in ('before','after','restored')]
+    before, after, restored = differences
+    drift = core.rms(before-restored)
+    improvement = core.rms(before)-core.rms(after)
+    return dict(before_db=core.rms(before), after_db=core.rms(after), improvement_db=improvement,
+                baseline_drift_db=drift, accepted=(drift <= config['quality']['baseline_rms_db']
+                    and improvement >= -max(drift, config['quality']['improvement_db'])),
+                frequency_hz=grid.tolist())
+
+
+def accept_groups(results, config):
+    """Reject drift or any regression; require significant improvement overall."""
+    if not results or any(row['baseline_drift_db'] is None or row['improvement_db'] is None
+                          or not row.get('centers_verified', True) for row in results):
+        return False
+    stable = all(row['baseline_drift_db'] <= config['quality']['baseline_rms_db']
+                 and row['improvement_db'] >= -row['baseline_drift_db'] for row in results)
+    overall = next((row for row in results if row['id'] == 'all'), None)
+    balance = stereo_balance(results, config)
+    return bool(stable and overall and overall['accepted'] and (balance is None or balance['accepted']))
+
+
+def design_balanced_peq(config, rows, individual, previous_filters, results):
+    """Rank cut-only candidates using measured side/sum residuals and stereo error.
+
+    The acoustic sum is uncertain without reliable relative phase. A nominal
+    protection-response mixture, calibrated by the previous A/B difference, is
+    only a design estimate. Every resulting candidate needs a new A/B/A2 test.
+    """
+    group_map = {group['id']: group for group in results}
+    require(set(group_map) == {'all', 'left', 'right'}, '左右バランス設計には全体・左右の実測が必要です')
+    group_routes = dict(groups(rows, ['all', 'left', 'right']))
+    grid = core.GRID
+    masks, errors, absolute, actual_delta, weights = {}, {}, {}, {}, {}
+    for name, group in group_map.items():
+        band = np.isin(grid, group['frequency_hz'])
+        require(band.any() and group['baseline_drift_db'] is not None
+                and group['baseline_drift_db'] <= config['quality']['baseline_rms_db'], '左右設計の基準品質不足')
+        before, after, target = [np.asarray(group[key], dtype=float) for key in ('before','after','target')]
+        require(all(value.shape == (np.count_nonzero(band),) and np.isfinite(value).all()
+                    for value in (before, after, target)), '左右設計の実測値不正')
+        masks[name] = band
+        errors[name] = np.zeros(len(grid))
+        errors[name][band] = before-target
+        absolute[name] = np.zeros(len(grid))
+        absolute[name][band] = before+group['anchor_db']-group['attenuation_db']
+        actual_delta[name] = np.zeros(len(grid))
+        actual_delta[name][band] = after-before
+        amplitudes = np.asarray([abs(group_routes[name].get(row['id'], 0)) *
+            abs(sosfreqz(signal_sos(row, config['sample_rate']), worN=grid, fs=config['sample_rate'])[1])
+            for row in rows])
+        weights[name] = amplitudes/np.maximum(amplitudes.sum(axis=0), 1e-12)
+    stereo_band = trim_band(masks['left'] & masks['right'])
+    require(stereo_band.any(), '左右設計の共通有効帯域不足')
+    difference = absolute['left']-absolute['right']
+    baseline = {name: core.rms(errors[name][masks[name]]) for name in group_map}
+    baseline_stereo = core.rms(difference[stereo_band])
+
+    def model(curves):
+        amplitude = 10**(curves/20)
+        return {name: 20*np.log10(np.maximum((weight*amplitude).sum(axis=0), 1e-10))
+                for name, weight in weights.items()}
+
+    prior_curves = np.asarray([sum((core.peak_response(f['frequency_hz'], f['q'], f['gain_db'])
+                                 for f in previous_filters[row['id']]), np.zeros(len(grid))) for row in rows])
+    prior_model = model(prior_curves)
+    calibration = {}
+    for name, estimate in prior_model.items():
+        # Regularization keeps nearly-zero estimated changes from amplifying noise.
+        calibration[name] = np.clip((actual_delta[name]*estimate+.25)/(estimate**2+.25), -2., 3.)
+
+    def score(curves):
+        predicted = {name: response*calibration[name] for name, response in model(curves).items()}
+        rms = {name: core.rms((errors[name]+predicted[name])[masks[name]]) for name in group_map}
+        stereo = core.rms((difference+predicted['left']-predicted['right'])[stereo_band])
+        return rms['all']+.5*(rms['left']+rms['right'])+stereo, rms, stereo
+
+    result = {row['id']: [] for row in rows}
+    individual_masks = {row['id']: np.isin(grid, row['frequency_hz']) for row in individual}
+    candidates = []
+    settings = config['peq']
+    gains = np.arange(-.5, -settings['max_filter_cut_db']-.01, -.5)
+    for index, row in enumerate(rows):
+        output = row['id']
+        allowed = individual_masks[output] & (grid >= row['correction_hz'][0]) & (grid <= row['correction_hz'][1])
+        relevant = [name for name in group_map if output in group_routes[name]]
+        for name in relevant:
+            allowed &= masks[name]
+        # Existing individual cuts may be retained only where every relevant sum
+        # verified their center. New cuts use a dominant single output on one side.
+        centers = {(f['frequency_hz'], f['q']) for f in previous_filters[output]
+                   if allowed[np.argmin(abs(grid-f['frequency_hz']))]}
+        sides = [name for name in ('left','right') if name in relevant]
+        if len(sides) == 1:
+            side = sides[0]
+            scan = allowed & (weights[side][index] >= .75) & (errors[side] >= 1.)
+            centers.update((float(round(f,1)), q) for f in grid[::20][scan[::20]] for q in settings['q_values'])
+        for frequency, q in sorted(centers):
+            for gain in gains:
+                filt = dict(type='PK', frequency_hz=frequency, q=q, gain_db=float(gain))
+                candidates.append((index, filt, core.peak_response(frequency, q, gain)))
+
+    curves = np.zeros((len(rows), len(grid)))
+    current = score(curves)
+    for _ in range(len(rows)*settings['max_filters']):
+        best = None
+        for index, filt, response in candidates:
+            output = rows[index]['id']
+            if len(result[output]) >= settings['max_filters'] or np.min(curves[index]+response) < -settings['max_total_cut_db']-1e-8:
+                continue
+            trial = curves.copy()
+            trial[index] += response
+            cost, rms, stereo = score(trial)
+            if (any(rms[name] > baseline[name]+1e-8 for name in baseline) or stereo > baseline_stereo+1e-8
+                    or current[0]-cost < settings['min_improvement_db']*.5):
+                continue
+            if best is None or cost < best[0][0]:
+                best = ((cost, rms, stereo), index, filt, response)
+        if best is None:
+            break
+        current, index, filt, response = best
+        result[rows[index]['id']].append(filt)
+        curves[index] += response
+    result = {output: validate_filters(config, output, filters) for output, filters in result.items()}
+    return result, dict(predicted=True, baseline_error_db=baseline, predicted_error_db=current[1],
+                        baseline_stereo_db=baseline_stereo, predicted_stereo_db=current[2])
+
+
+def compare_design_results(hybrid, iir, config):
+    """Rank two measured corrections only over their common valid bins."""
+    if hybrid['accepted'] != iir['accepted']:
+        return dict(selected='hybrid' if hybrid['accepted'] else 'iir', reason='合成実測合格候補を優先')
+    if not hybrid['accepted']:
+        return dict(selected='baseline',reason='両候補とも合成実測不合格')
+    a={g['id']:g for g in hybrid['groups']}
+    b={g['id']:g for g in iir['groups']}
+    if set(a)!=set(b):
+        return dict(selected='iir',reason='比較経路不一致・IIRを優先')
+    improvements={'hybrid':0., 'iir':0.}
+    for name in a:
+        grid,ai,bi=np.intersect1d(a[name]['frequency_hz'],b[name]['frequency_hz'],return_indices=True)
+        if not trim_band(np.isin(core.GRID,grid)).any():
+            return dict(selected='iir',reason='共通有効帯域不足・IIRを優先')
+        for kind,group,idx in [('hybrid',a[name],ai),('iir',b[name],bi)]:
+            target=np.asarray(group['target'])[idx]
+            improvements[kind] += core.rms(np.asarray(group['before'])[idx]-target)-core.rms(np.asarray(group['after'])[idx]-target)
+    if a.keys() >= {'left','right'}:
+        grid=core.GRID
+        for group in (a['left'],a['right'],b['left'],b['right']):
+            grid=np.intersect1d(grid,group['frequency_hz'])
+        if not trim_band(np.isin(core.GRID,grid)).any():
+            return dict(selected='iir',reason='左右共通有効帯域不足・IIRを優先')
+        for kind,groups in [('hybrid',a),('iir',b)]:
+            left,right=groups['left'],groups['right']
+            li=np.searchsorted(left['frequency_hz'],grid); ri=np.searchsorted(right['frequency_hz'],grid)
+            offset=left['anchor_db']-left['attenuation_db']-right['anchor_db']+right['attenuation_db']
+            stereo=[core.rms(np.asarray(left[key])[li]-np.asarray(right[key])[ri]+offset) for key in ('before','after')]
+            improvements[kind]+=stereo[0]-stereo[1]
+    threshold=max(config['quality']['improvement_db'], max(g['baseline_drift_db'] for group in (a,b) for g in group.values()))
+    selected='hybrid' if improvements['hybrid']-improvements['iir']>=threshold else 'iir'
+    return dict(selected=selected,reason='共通有効帯域の実測誤差・左右差で比較',
+                improvements_db=improvements,threshold_db=threshold)

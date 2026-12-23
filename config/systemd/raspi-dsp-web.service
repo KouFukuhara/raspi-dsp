@@ -1,0 +1,18 @@
+[Unit]
+Description=Raspberry Pi DSP Web
+After=network.target
+
+[Service]
+Type=simple
+User=user
+WorkingDirectory=/home/user/raspi-dsp
+ExecStart=/home/user/raspi-dsp/script/start.sh
+Restart=always
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=20
+NoNewPrivileges=true
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

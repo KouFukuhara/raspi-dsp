@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+runs/*
+!runs/README.md
+backups/
+.DS_Store
+legacy/minidsp/runs/
+legacy/minidsp/20261219_*/
+raspi-dsp.zip
+
+.wheelhouse/

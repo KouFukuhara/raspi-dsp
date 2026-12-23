@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>raspi-drc</title><link rel="stylesheet" href="/style.css"><script defer src="/mock.js"></script></head>
+<body>
+<header><strong>raspi-drc</strong><a href="/">実機画面へ</a><span>開発モード · 模擬機器</span></header>
+<main>
+<section class="hero"><p class="eyebrow">Raspberry Pi 5 / 8×8 DSP</p><h1>車内音響の補正</h1><p>Raspberry Piのローカル開発環境。実機の接続状態は下の機器一覧で確認できます。</p></section>
+<div class="cards"><article><small>設定上の物理出力</small><strong id="physical">—</strong></article><article><small>有効予定出力</small><strong id="enabled">—</strong></article><article><small>設定上のミュート</small><strong>全ch</strong></article></div>
+<section><div class="section-heading"><h2>接続機器</h2><button id="devices-refresh" class="secondary">再検出</button></div>
+<p id="devices-status" role="status">読込中</p>
+<div class="tablewrap"><table><thead><tr><th>方向</th><th>デバイス / ALSA名</th><th>USB対応形式</th><th>現在のPCM状態</th></tr></thead><tbody id="devices"></tbody></table></div>
+<p>検出情報はLinuxの機器情報に基づきます。音声経路・録音品質・出力レベルは別途確認が必要です。</p>
+<p id="hardware-level-status" role="status">USB実機レベル試験：未実施</p></section>
+<section><h2>入力音源</h2>
+<div class="controls"><label>音源 <select id="source"><option value="rca">RCA アナログ入力</option><option value="airplay">AirPlay 受信</option></select></label><button id="source-save" disabled>切替設定を保存</button></div>
+<p id="source-status" role="status">読込中</p></section>
+<section><h2>配線・保護帯域</h2><p>機器確認後に上下限を設定してください。保存時はミュート・承認解除となります。</p>
+<div class="tablewrap"><table><thead><tr><th>DAC</th><th>機種</th><th>有効予定</th><th>下限 Hz</th><th>上限 Hz</th><th>状態</th><th></th></tr></thead><tbody id="outputs"></tbody></table></div></section>
+<section id="filter-section">
+<div class="section-heading"><div><h2>適用中のフィルター</h2><p>模擬DSP · 出力ごとのPEQを直接調整</p></div><label>出力 <select id="filter-output"></select></label></div>
+<div class="filter-status"><span id="filter-summary">読込中</span><span id="filter-status" role="status"></span></div>
+<canvas id="eq-chart" width="900" height="300" aria-label="PEQ合成応答と個別フィルターの周波数特性"></canvas>
+<div class="filter-legend"><span class="line primary-line">合成PEQ</span><span class="line secondary-line">個別PEQ</span><span>網掛け · 補正範囲</span><span>点をドラッグして調整</span></div>
+<div class="tablewrap"><table class="filter-table"><thead><tr><th>PEQ</th><th>周波数 Hz</th><th>ゲイン dB</th><th>Q</th><th></th></tr></thead><tbody id="filter-rows"></tbody></table></div>
+<div class="controls filter-controls"><button id="filter-add">PEQを追加</button><button id="filter-reload" class="secondary">再読込</button></div>
+<details class="protection-details" open><summary>保護フィルターを含む出力応答</summary>
+<canvas id="protection-chart" width="900" height="250" aria-label="保護フィルターとPEQを含んだ合成応答"></canvas>
+<div class="filter-legend"><span class="line primary-line">保護＋PEQ</span><span class="line protection-line">保護のみ</span></div></details>
+</section>
+<section><h2>模擬測定・設計・比較</h2><p>専用の架空の保護設定で、合成スイープからA/B/A2を解析します。</p>
+<div class="controls"><label>出力 <select id="output"></select></label><button id="start">模擬測定を開始</button><button id="stop" class="secondary">中止</button></div>
+<p id="status" role="status">待機中</p><div id="metrics"></div><canvas id="chart" width="900" height="320" aria-label="模擬周波数応答比較"></canvas><p id="legend" hidden>グレー 実測相当A (模擬)　緑 ターゲット　青 実測相当B (模擬)　橙 予測</p></section>
+<p id="message" role="alert"></p>
+</main></body></html>
