@@ -864,3 +864,7 @@
 - script/optimize-car-boot.shを追加。現在のカーネル用initramfsの生成・検査・バックアップ、旧Web/校正終了と旧GUIの自動起動停止、ネットワーク待機上限3秒、初期設定済みかつ永続接続プロファイルがある場合のCloud-init停止、自動更新タイマー停止、DSP8chミュート終了・Web→DSP停止順序・サービス停止タイムアウトの調整、復元コマンドを実装。EEPROM・音声設定・ネットワークプロファイル・ACC制御・fsckは維持。自動再起動なし。
 - script/start.shとserver.pyでWebと起動確認のPython処理を単一プロセスにまとめ、既存のミュート確認・段階復帰の条件は維持。SIGTERM時のジョブ停止・片付けを有効化。power_sequence.pyで8ch終了時ミュート確認に対応。2ch/8chおよびLAN API試験合格、Pythonコンパイル・シェル構文・差分確認成功。
 - sudo -n はパスワード要求でOSへの設定反映不可。ユーザーにスクリプトの管理者実行を依頼。カーネル起動・終了時間の再計測は管理者適用と正常再起動後に実施する。現行DSPはRCA Running、0 dB、ミュートOFF、クリップ0、ジョブなしを確認。ユーザーが更新したconfig/settings.json、config/raspiaudio_muted.ymlは変更・コミット対象外。
+- 管理者実行完了を確認。新initramfs_2712は6.18.68-v8-16k+の12 MB、旧16 MBのコピーをブート領域に保持。noresume追加、旧Web/校正・旧GUI自動起動・aptタイマー・EEPROM自動更新を無効化。旧Web/校正はinactive。NetworkManager待機3秒、DSP停止10秒・8chミュートExecStop、AirPlay停止10秒、Web停止20秒・KillMode=mixedを反映。Cloud-init無効化条件は満たさず維持。
+- 管理者バックアップ /var/backups/raspi-dsp-car-boot/20261223-122314。反映前後の現行DSPハッシュ7e5a590c…、RCA、Running、0 dB、ミュートOFF、クリップ0、設定リビジョン40dfe810…が一致。次の正常再起動後に51.621秒と比較予定。
+- 正常再起動後（boot ID 3ce75c98…）に計測。kernel 5.051秒（31.969秒短縮）、userspace 11.840秒（2.760秒短縮）、合計16.892秒（34.729秒短縮、67.3%改善）。ルートext4のマウントは5.677秒。初期RAMディスク更新後に旧30秒級の待機がなくなった。Webの待受開始はカーネル起動から約28.7秒（安全なDSP自動復帰を確認後）。
+- 現行DSPの自動常用復帰に成功。hat_boot marker playing、RCA・Running・ミュートOFF・0 dB・clip0、構成ハッシュ7e5a590c…と設定リビジョン40dfe810…は再起動前後一致。Web/Shairport Syncもactive。旧3サービスinactive。停止時はDSP正常終了を確認したが、開発用Codex SSHセッションが90秒タイムアウト待ちになったため車載の通常終了時間は未測定。
