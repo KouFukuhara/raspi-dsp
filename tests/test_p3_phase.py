@@ -147,3 +147,59 @@ class PhaseTest(unittest.TestCase):
         self.assertLessEqual(winner['filter_pre_db'],-30)
         self.assertLessEqual(max(winner['added_pre_db']),-30)
         self.assertFalse(out['application_allowed'])
+
+    def test_complete_common_ir_archive_to_prediction(self):
+        from script.raspi_drc.model import fingerprint, atomic_json
+        from script.raspi_drc.paths import CONFIG_DIR
+        cfg = load(CONFIG_DIR/'mock_settings.json')
+        cfg['outputs'] = cfg['outputs'][:2]
+        cfg['hat_workflow'] = load()['hat_workflow']
+        cfg['hat_workflow']['combined_measurement_groups'] = ['left','right','all']
+        cfg['measurement']['repeats'] = 2
+        pos = ['center','left','right']
+        f = core.GRID
+        mask = (f>=100) & (f<=3500)
+        ir = np.zeros(core.FS)
+        ir[7200] = 1
+        record = dict(frequency=f,valid=mask,phase_valid=mask,reference_id='out1',
+            phase_reference='common_reference',transfer_imag=np.zeros_like(f))
+        design = dict(eligible=True,selected=dict(input_eq={}),normal_configuration_hash='fixed',
+                      fixed_anchor_db=[0,0,0],valid_ranges_hz=[[200,3000]])
+        with tempfile.TemporaryDirectory() as tmp:
+            for p in pos:
+                root = Path(tmp)/'initial-positions'/p/'shared-reference'
+                atomic_json(root/'report.json',dict(reference='out1'))
+                for name in ('out1','out2'):
+                    folder = root/name
+                    folder.mkdir()
+                    for i in (1,2):
+                        np.savez(folder/f'A-{i}.npz',**record,electrical_real=np.ones_like(f),
+                            electrical_imag=np.zeros_like(f),transfer_real=np.ones_like(f))
+                for group,channels in [('left',[0]),('right',[1]),('all',[0,1])]:
+                    folder = root/'groups'/('combined-'+group)
+                    mapping = [dict(dest=c,sources=[dict(channel=0,gain=0)]) for c in channels]
+                    native = dict(devices=dict(capture=dict(channels=1)),
+                        filters=dict(g=dict(type='Gain',parameters=dict(gain=0))),
+                        mixers=dict(routing=dict(channels=dict(out=2),mapping=mapping)),
+                        pipeline=[dict(type='Mixer',name='routing'),dict(type='Filter',channels=channels,names=['g'])])
+                    atomic_json(folder/'A-configuration.json',native)
+                    meta = dict(measurement_configuration_hash=fingerprint(native),
+                        normal_configuration_hash='fixed',outputs=[dict(comparison=dict(accepted=True))],
+                        group_attenuation_db=0)
+                    atomic_json(folder/'measurement-manifest.json',dict(path_records=[meta],attenuation_db=0))
+                    amp = len(channels)
+                    for i in (1,2):
+                        atomic_json(folder/f'A-{i}.json',dict(passed=True))
+                        data = dict(record,transfer_real=np.full_like(f,amp),magnitude=np.full_like(f,core.db(amp)))
+                        np.savez(folder/f'A-{i}.npz',**data)
+                        np.savez(folder/f'phase-A-{i}.npz',**data,group_configuration_hash=fingerprint(native),
+                            reference_verified=True,raw_ir=ir*amp,origin_samples=7200,calibration_hz=[20.,20000.],
+                            calibration_db=[0.,0.],reference_arrivals=[100,500],sample_rate=core.FS,
+                            timing_uncertainty_samples=.5)
+            result = phase.from_run(tmp,cfg,pos,'left',design,{p:{'out1':0} for p in pos})
+            self.assertEqual(result['mode'],'common_excess_prediction')
+            self.assertEqual(len(result['windows']),18)
+            self.assertGreaterEqual(result['ranges_hz'][0][0],200)
+            self.assertLessEqual(result['ranges_hz'][-1][1],3000)
+            self.assertIsNone(result['selected'])
+            json.dumps(result,allow_nan=False)

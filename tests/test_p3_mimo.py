@@ -70,3 +70,11 @@ class MimoTest(unittest.TestCase):
             self.assertEqual(report['rank']['median_ratio_db'],mimo.rank(self.h,self.f,self.mask)['median_ratio_db'])
             missing = mimo.inspect_model(path,['a','b','e'],['s1','s2'],[71,145])
             self.assertEqual(missing['selected'],'common')
+
+    def test_verified_zero_coupling_is_distinct_from_a_missing_measurement(self):
+        self.h[0,1] = 0
+        self.h[1,0] = 0
+        result = mimo.rank(self.h,self.f,self.mask)
+        self.assertEqual(result['usable_bins'],len(self.f))
+        self.h[:] = 0
+        self.assertEqual(mimo.rank(self.h,self.f,self.mask)['usable_bins'],0)

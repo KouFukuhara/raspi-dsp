@@ -13,13 +13,13 @@ def _inputs(h, f, valid):
             or not len(f) or np.any(np.diff(f)<=0) or not np.isfinite(f).all()
             or f[0]<=0 or f[-1]>=core.FS/2):
         raise ValueError('低域行列の位置・出力・反復・周波数不正')
-    return h, f, m & np.isfinite(h) & (abs(h)>1e-12)
+    return h, f, m & np.isfinite(h)
 
 
 def rank(h, f, valid):
     """Require independent columns in every repeat and leave-one-position fold."""
     h, f, m = _inputs(h,f,valid)
-    good = np.all(m,axis=(0,1,2))
+    good = np.all(m,axis=(0,1,2)) & np.all(np.any(abs(h)>1e-12,axis=1),axis=(0,1))
     bins = [dict(hz=float(freq),ratio_db=None,repeat_error_db=None,usable=False) for freq in f]
     result = dict(valid_bins=int(good.sum()),usable_bins=0,bins=bins,median_ratio_db=None,
                   median_repeat_error_db=None)
@@ -73,7 +73,9 @@ def inspect_model(path, positions, outputs, band):
                 return dict(base,reason='同一地点の個別応答が不一致')
             rows.append(data[take[0]])
         h = np.asarray(rows)
-        diagnostics = rank(h,freqs[mask],np.isfinite(h))
+        # Historical DAC-normalized arrays are padded with zeros where the
+        # individual phase mask failed. Only an explicit mask can verify zero.
+        diagnostics = rank(h,freqs[mask],np.isfinite(h) & (abs(h)>1e-12))
         base.update(rank=diagnostics,reason='個別応答のランク診断のみ。独立合成と未知点の検証が必要')
         if 'mask_independent_phase' in d:
             base['verified'] = bool(np.all(d['mask_independent_phase'][:,mask]) and

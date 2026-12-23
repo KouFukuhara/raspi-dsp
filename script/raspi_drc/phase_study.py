@@ -299,6 +299,11 @@ def from_run(directory, config, positions, side, input_design, physical_samples,
             or any(groups[key]['normal_hash'] != input_design.get('normal_configuration_hash') for key in keys)):
         return unavailable('同じ固定経路の入力側補正が不足')
     eq = validate_input_eq(config,input_design['selected']['input_eq'])
+    qualified = np.zeros(len(core.GRID),bool)
+    for low,high in input_design.get('valid_ranges_hz',[]):
+        qualified |= (core.GRID>=low)&(core.GRID<=high)
+    if not qualified.any():
+        return unavailable('入力EQの補正対象帯域不足')
     anchors = np.asarray(input_design['fixed_anchor_db'],float)
     if anchors.shape!=(len(positions),):
         return unavailable('地点別の固定基準値不足')
@@ -330,7 +335,7 @@ def from_run(directory, config, positions, side, input_design, physical_samples,
         for repeat in range(config['measurement']['repeats']):
             responses = []
             floor = 0.
-            m = np.ones(len(core.GRID),bool)
+            m = qualified.copy()
             for g in (side,companion,'all'):
                 item = groups[pos,g]
                 sub = root/('combined-'+g)
