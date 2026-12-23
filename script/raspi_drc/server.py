@@ -1019,6 +1019,10 @@ class Handler(BaseHTTPRequestHandler):
                             diagnostics.request(config,'loopback',output,adc)
                         options['electrical_diagnostics'] = True
                         options['diagnostics_revision'] = fingerprint(available['diagnostics'])
+                    if raw_options.get('retry_from') is not None:
+                        from .hat_workflow import measurement_budget
+                        options['retry_from'] = raw_options['retry_from']
+                        measurement_budget(config, options)
                     if raw_options.get('multipoint_budget') is not None:
                         from .hat_workflow import measurement_budget
                         options['multipoint_budget'] = raw_options['multipoint_budget']

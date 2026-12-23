@@ -10,6 +10,7 @@ import socket
 import subprocess
 import time
 import uuid
+import wave
 from datetime import date
 from copy import deepcopy
 
@@ -47,8 +48,54 @@ def multipoint_comparison_settings():
     return values
 
 
+def continuation_source(config, options):
+    """Reuse completed electrical diagnostics after a safe, time-limited return."""
+    run_id = options.get('retry_from')
+    require(isinstance(run_id,str) and re.fullmatch(r'[0-9a-f]{32}',run_id), '再試行元ID不正')
+    root = RUNS_DIR/'hat_measurement'
+    folder = root/run_id
+    require(folder.is_dir() and folder.resolve().parent==root.resolve(), '再試行元がありません')
+    prior = json.loads((folder/'report.json').read_text())
+    resolution = json.loads((folder/'resolution.json').read_text())
+    require(prior.get('complete') is False and prior.get('simulated') is False and
+            resolution.get('state')=='restored' and prior.get('settings_hash')==fingerprint(config),
+            '再試行元の復元・設定条件不一致')
+    failure = json.loads((folder/'failure.json').read_text())
+    require(failure.get('reason')=='補正設計に使用できる実測帯域がありません', '再試行対象外の停止理由')
+    require(options.get('layout')=='single' and prior.get('positions')==measurement_positions(config)[:1] and
+            options.get('snr_mode')==prior.get('snr_mode') and not options.get('electrical_diagnostics'),
+            '再試行の位置・環境・電気測定条件不一致')
+    require(options.get('target_points')==prior.get('target_points'), '再試行のターゲット不一致')
+    require({r.get('output'):r.get('input_channel') for r in prior.get('electrical_diagnostics',[])} == diagnostics.LOOPBACK_PORTS and all(
+            len([item for item in result['levels'] if item.get('valid')])>=2 and
+            any(item.get('valid') for item in result['thd']) for result in prior['electrical_diagnostics']),
+            '再利用可能な電気測定がありません')
+    # Only completed recordings are counted; include the whole emitted
+    # waveform including silence/markers as a conservative upper bound.
+    folders = [folder]
+    for conditions in root.glob('*/conditions.json'):
+        if conditions.parent == folder:
+            continue
+        try:
+            if json.loads(conditions.read_text()).get('options',{}).get('retry_from')==run_id:
+                folders.append(conditions.parent)
+        except (OSError,ValueError,TypeError):
+            continue
+    used=0.
+    for measured in folders:
+        for path in measured.rglob('*-signal.wav'):
+            with wave.open(str(path),'rb') as audio:
+                used += audio.getnframes()/audio.getframerate()
+    remaining=int(config['hat_workflow']['max_total_signal_seconds']-used)
+    require(remaining>=1,'累積測定時間上限')
+    return prior,remaining
+
+
 def measurement_budget(config, options):
     hw = config['hat_workflow']
+    if options.get('retry_from') is not None:
+        _, remaining=continuation_source(config,options)
+        return dict(max_total_signal_seconds=remaining, max_job_seconds=multipoint_comparison_settings()['max_job_seconds'])
     approved = options.get('multipoint_budget')
     if approved is None:
         return {key: hw[key] for key in ('max_total_signal_seconds','max_job_seconds')}
@@ -321,7 +368,7 @@ def measure_combined(config, rows, playback_pair, best, confirmed_peaks, destina
                     progress('合成レベル試験', output=name, level=state)
                 try:
                     level = search_level(probe.probe, initial, maximum, probe.cap, level_snr_target,
-                                         limits, hw['signal_seconds'], level_progress,allow_band_snr=config['quality']['snr_mode']=='engine_running' or settings['allow_partial_band'])
+                                         limits, hw['signal_seconds'], level_progress,allow_band_snr=config['quality']['snr_mode']=='engine_running' or settings['allow_partial_band'],fallback_snr_db=limits.get('fallback_snr_db'))
                 except ValueError as error:
                     if not settings['allow_partial_band'] or str(error) != '測定レベル上限に到達してもSNR不足':
                         raise
@@ -730,12 +777,20 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
     require(not (options.get('fir') or options.get('timing')) or config['hat_workflow'].get('advanced') is not None,
             '高度補正設定がありません')
     require(not options.get('diagnostic_optimization') or (not resume_from), '歪み制約付き設計は新規測定で実行してください')
+    continuation = continuation_source(config,options) if options.get('retry_from') is not None else None
+    budget=measurement_budget(config, options)
     config = deepcopy(config)
     if 'target_points' in options:
         config['target_points'] = options['target_points']
     if 'snr_mode' in options:
         config['quality']['snr_mode'] = options['snr_mode']
-    config['hat_workflow'].update(measurement_budget(config, options))
+    config['hat_workflow'].update(budget)
+    if continuation is not None:
+        config['measurement']['duration_s']=min(config['measurement']['duration_s'],4)
+        limits=config['measurement']['level_search']
+        limits['fallback_snr_db']=limits['target_snr_db']
+        limits['target_snr_db']=max(limits['target_snr_db'],30)
+
     if options.get('compare_filters'):
         config['quality']['full_band_measurement']=True
     if options.get('fir_only'):
@@ -783,6 +838,12 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
         report['diagnostics_settings']=current_diagnostics
     if diagnostic_request is not None:
         report['diagnostic_only']=True
+    if continuation is not None:
+        prior, remaining=continuation
+        report['electrical_diagnostics']=prior['electrical_diagnostics']
+        report['electrical_source_run']=options['retry_from']
+        report['continuation_budget']=budget
+        report['measurement_duration_s']=config['measurement']['duration_s']
     atomic_json(destination/'report.json', report)
     position = positions[0]
 
@@ -985,7 +1046,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                                 progress('レベル試験', output=output, level=state)
                             level = search_level(probe.probe, initial, maximum, probe.cap, individual_snr_target,
                                                  limits, hw['signal_seconds'], level_progress,allow_band_snr=config['quality']['snr_mode']=='engine_running' or settings['allow_partial_band'],
-                                                 fallback_snr_db=level_snr_target if reserve and group_size > 1 else None)
+                                                 fallback_snr_db=limits.get('fallback_snr_db',level_snr_target if reserve and group_size > 1 else None))
                             atomic_json(chdir/'level.json', dict(input_dbfs=level, target_snr_db=individual_snr_target,
                                                                combined_group_size=group_size if reserve else 1))
                         require(level <= probe.max_input()+1e-8, '比較信号の出力余裕不足')

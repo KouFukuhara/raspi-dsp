@@ -449,6 +449,39 @@ class HatWorkflowTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             hat.measurement_budget(self.config,dict(layout='single',compare_filters=True,multipoint_budget=budget))
 
+    def test_continuation_budget_counts_prior_and_retry_signals(self):
+        import wave
+        with tempfile.TemporaryDirectory() as temporary, patch.object(hat,'RUNS_DIR',Path(temporary)):
+            root=Path(temporary)/'hat_measurement'
+            run_id='a'*32
+            prior=root/run_id
+            retry=root/('b'*32)
+            prior.mkdir(parents=True)
+            retry.mkdir()
+            options=dict(retry_from=run_id,layout='single',snr_mode='quiet',
+                         target_points=self.config['target_points'])
+            atomic_json(prior/'report.json',dict(complete=False,simulated=False,
+                settings_hash=fingerprint(self.config),positions=hat.measurement_positions(self.config)[:1],
+                snr_mode='quiet',target_points=options['target_points'],
+                electrical_diagnostics=[dict(output=output,input_channel=adc,
+                    levels=[dict(valid=True),dict(valid=True)],thd=[dict(valid=True)])
+                    for output,adc in hat.diagnostics.LOOPBACK_PORTS.items()]))
+            atomic_json(prior/'resolution.json',dict(state='restored'))
+            atomic_json(prior/'failure.json',dict(reason='補正設計に使用できる実測帯域がありません'))
+            atomic_json(retry/'conditions.json',dict(options=options))
+            for folder,seconds in [(prior,3),(retry,2)]:
+                with wave.open(str(folder/'test-signal.wav'),'wb') as stream:
+                    stream.setparams((1,2,8000,0,'NONE','not compressed'))
+                    stream.writeframes(b'\x00'*(seconds*8000*2))
+            budget=hat.measurement_budget(self.config,options)
+            self.assertEqual(budget['max_total_signal_seconds'],
+                             self.config['hat_workflow']['max_total_signal_seconds']-5)
+            with self.assertRaises(ValueError):
+                hat.measurement_budget(self.config,dict(options,snr_mode='engine_running'))
+            atomic_json(prior/'resolution.json',dict(state='pending'))
+            with self.assertRaises(ValueError):
+                hat.measurement_budget(self.config,options)
+
     def test_multipoint_rejects_a_candidate_that_regresses_at_one_point(self):
         row = self.config['outputs'][0]
         frequency = 800.
