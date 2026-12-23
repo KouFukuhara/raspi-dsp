@@ -63,7 +63,7 @@ def continuation_source(config, options):
     failure = json.loads((folder/'failure.json').read_text())
     require(failure.get('reason')=='補正設計に使用できる実測帯域がありません', '再試行対象外の停止理由')
     require(options.get('layout')=='single' and prior.get('positions')==measurement_positions(config)[:1] and
-            options.get('snr_mode')==prior.get('snr_mode') and not options.get('electrical_diagnostics'),
+            options.get('snr_mode') in ('quiet','engine_running') and not options.get('electrical_diagnostics'),
             '再試行の位置・環境・電気測定条件不一致')
     require(options.get('target_points')==prior.get('target_points'), '再試行のターゲット不一致')
     require({r.get('output'):r.get('input_channel') for r in prior.get('electrical_diagnostics',[])} == diagnostics.LOOPBACK_PORTS and all(
@@ -789,7 +789,8 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
         config['measurement']['duration_s']=min(config['measurement']['duration_s'],4)
         limits=config['measurement']['level_search']
         limits['fallback_snr_db']=limits['target_snr_db']
-        limits['target_snr_db']=max(limits['target_snr_db'],30)
+        if config['quality']['snr_mode']=='engine_running':
+            limits['target_snr_db']=max(limits['target_snr_db'],30)
 
     if options.get('compare_filters'):
         config['quality']['full_band_measurement']=True

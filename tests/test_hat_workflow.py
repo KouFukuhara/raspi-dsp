@@ -476,8 +476,8 @@ class HatWorkflowTest(unittest.TestCase):
             budget=hat.measurement_budget(self.config,options)
             self.assertEqual(budget['max_total_signal_seconds'],
                              self.config['hat_workflow']['max_total_signal_seconds']-5)
-            with self.assertRaises(ValueError):
-                hat.measurement_budget(self.config,dict(options,snr_mode='engine_running'))
+            self.assertEqual(hat.measurement_budget(self.config,dict(options,snr_mode='engine_running'))['max_total_signal_seconds'],
+                             self.config['hat_workflow']['max_total_signal_seconds']-5)
             atomic_json(prior/'resolution.json',dict(state='pending'))
             with self.assertRaises(ValueError):
                 hat.measurement_budget(self.config,options)
