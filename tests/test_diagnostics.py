@@ -25,6 +25,21 @@ class DiagnosticsTest(unittest.TestCase):
         self.row=self.config['outputs'][0]
         self.d=diagnostics.settings()
 
+    def test_permanent_loopback_ports_are_isolated(self):
+        config = load()
+        original = fingerprint(config)
+        for output, adc in diagnostics.LOOPBACK_PORTS.items():
+            self.assertEqual(diagnostics.request(config, 'loopback', output, adc)['input_channel'], adc)
+            with self.assertRaises(ValueError):
+                diagnostics.request(config, 'loopback', output, 1)
+            temporary = diagnostics.loopback_config(config, output)
+            native, manifest = protected_preview(temporary, self.hw['measurement_capture_device'],
+                self.hw['playback_device'], measurement_output=output)
+            self.assertEqual([row['physical_channel'] for row in manifest['outputs'] if not row['muted']], [adc+4])
+            self.assertEqual(manifest['outputs'][adc+3]['cap_dbfs'], -5)
+            check_configuration(native)
+            self.assertEqual(fingerprint(config), original)
+
     def test_tone_alignment_thd_and_gain_reference(self):
         x,marker,p1,p2=diagnostics.tone_signal(self.row,1000,-25,self.d)
         t=np.arange(round(self.d['tone_seconds']*core.FS))/core.FS

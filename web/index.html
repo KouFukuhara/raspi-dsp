@@ -57,7 +57,7 @@
 <label class="confirmation" hidden><input id="hat-diagnostic-optimization" type="checkbox"> 自動補正にTHD・音量別周波数特性の制約と候補再測定を追加（固定1点・追加音出し）</label>
 
 <fieldset id="hat-crossover-editor"><legend>クロスオーバー・位相差・遅延</legend>
-<div class="controls"><label>クロスオーバー <select id="hat-cross-mode"><option value="off">現在の保護設定</option><option value="auto">周波数・方式・次数を自動探索</option><option value="manual">指定値を測定・検証</option></select></label>
+<div class="controls"><label>クロスオーバー <select id="hat-cross-mode"><option value="off" hidden>現在の保護設定</option><option value="auto">周波数・方式・次数を自動探索</option><option value="manual">指定値を測定・検証</option></select></label>
 <label>周波数 (Hz) <input id="hat-cross-frequency" type="number" min="1" step="1"></label>
 <label>方式 <select id="hat-cross-family"><option value="butterworth">Butterworth</option><option value="linkwitz_riley">Linkwitz–Riley</option></select></label>
 <label>次数 <select id="hat-cross-order"><option value="2">2次 / 12 dB/oct</option><option value="4">4次 / 24 dB/oct</option><option value="6">6次 / 36 dB/oct</option><option value="8">8次 / 48 dB/oct</option></select></label></div>
@@ -66,7 +66,7 @@
 <div class="tablewrap"><table><thead><tr><th>出力</th><th>遅延（ms）</th><th>ゲイン（dB）</th><th>極性</th><th>PEQ周波数 / ゲイン / Q（測定候補）</th></tr></thead><tbody id="hat-design-rows"></tbody></table></div>
 <label><input id="hat-peq-manual" type="checkbox"> 表のPEQを再測定する（選択したフィルターを手動編集）</label>
 <div class="controls"><button id="hat-design-load" type="button" class="secondary">表示中の測定結果を入力欄へ反映</button></div>
-<p>固定1点で先にクロスオーバー・時間差・位相を測定し、続いて補正を設計します。指定値も実測判定を通過した場合だけ候補になります。</p>
+<p>基準位置でクロスオーバー・時間差・位相を測定し、続いて補正を設計します。多点では各位置で合成応答を確認します。指定値も実測判定を通過した場合だけ候補になります。</p>
 </fieldset>
 
 <label id="hat-engine-confirm-row" class="confirmation" hidden><input id="hat-engine-confirm" type="checkbox"> 停車し安全な換気環境で、エンジン回転数・送風・アンプ音量を一定に保ちます。</label>
@@ -75,7 +75,7 @@
 <p>曲線の点を上下にドラッグしてレベルを調整できます。周波数とゲインは表でも編集できます。</p>
 <canvas id="target-editor-chart" width="900" height="320" aria-label="手動ターゲット曲線"></canvas>
 <div class="tablewrap"><table class="target-point-table"><thead><tr><th>周波数 (Hz)</th><th>相対レベル (dB)</th><th>操作</th></tr></thead><tbody id="target-point-rows"></tbody></table></div>
-<div class="controls target-editor-actions"><button id="target-add-point" class="secondary" disabled>制御点を追加</button><button id="target-save" disabled>手動ターゲットを保存</button><button id="target-save-design" disabled>保存して設計する</button></div><p id="target-editor-status" role="status">設定を読込中</p></details>
+<div class="controls target-editor-actions"><button id="target-add-point" class="secondary" disabled>制御点を追加</button><button id="target-save" disabled>手動ターゲットを保存</button><button id="target-save-design" hidden disabled>保存して設計する</button></div><p id="target-editor-status" role="status">設定を読込中</p></details>
 <p id="hat-measure-conditions"></p>
 <label class="confirmation" hidden><input id="hat-confirm" type="checkbox"> 配線・アンプ音量・UMIK-1 本体ラベルの番号 7129322（90°校正）・測定位置・測定時の出力上限を確認しました。音源を停止し、現場で監視します。</label>
 <label id="hat-combined-confirm-row" class="confirmation" hidden><input id="hat-combined-confirm" type="checkbox"> 複数出力の同時測定を承認します。各出力の承認済み測定上限から同時出力数に応じて共通上限を設定し、低レベルから音響反応と出力を確認して段階的に試験します。</label>
