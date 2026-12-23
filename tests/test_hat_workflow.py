@@ -424,6 +424,40 @@ class HatWorkflowTest(unittest.TestCase):
                     self.assertTrue((destination/'positions'/position/'combined-all'/f'{label}-1.npz').exists())
             self.assertTrue(self.client.muted)
 
+    def test_virtual_design_expands_to_tweeters_and_distinct_crossover_domains(self):
+        from script.raspi_drc import crossover, virtual_design
+        from script.raspi_drc.measurement_model import MeasurementModel
+        for count in (4,6,8):
+            config=deepcopy(self.config)
+            for index,row in enumerate(config['outputs']):
+                if index<count:
+                    physical=row['physical_channel']
+                    row.update(deepcopy(config['outputs'][0]),id=f'out{physical}',physical_channel=physical,
+                        enabled=True,muted=False,route=[1,0] if physical%2 else [0,1])
+                    if physical>4:
+                        row.update(protection_hz=[1000,20000],measurement_hz=[2000,16000],correction_hz=[2500,12000])
+                else:
+                    row.update(enabled=False,muted=True)
+            rows=hat.output_plan(config)
+            shape=(3,count,2,len(hat.core.GRID))
+            mag=np.broadcast_to(hat.core.target(config),shape).copy()
+            valid=np.ones(shape,dtype=bool)
+            model=MeasurementModel(['center','left','right'],[r['id'] for r in rows],mag,valid,
+                np.zeros(shape,dtype=complex),np.zeros(shape,dtype=bool),np.ones((3,count,shape[-1]),complex),[],fingerprint(config))
+            result=virtual_design.design(config,model)
+            self.assertEqual(len(result['outputs']),count)
+            self.assertIsNone(result['selected'])
+            if count==6:
+                low=dict(enabled_default=True,high_outputs=['out1','out2'],low_outputs=['out3','out4'],
+                    trials=[dict(frequency_hz=800,order=4,family='linkwitz_riley')],evaluation_octaves=.25,phase_step_ms=.5,trial_duration_s=3)
+                high=dict(low, high_outputs=['out5','out6'],low_outputs=['out1','out2'],
+                          trials=[dict(frequency_hz=3000,order=4,family='linkwitz_riley')])
+                config['hat_workflow']['crossover_searches']=[low,high]
+                self.assertEqual(len(crossover.search_plans(config,rows)),2)
+                config['hat_workflow']['crossover_searches']=[low,low]
+                with self.assertRaises(ValueError):
+                    crossover.search_plans(config,rows)
+
     def test_virtual_design_measures_only_ranked_family(self):
         self.config['outputs'][2].update(enabled=False, muted=True)
         self.hw['max_iterations'] = 1

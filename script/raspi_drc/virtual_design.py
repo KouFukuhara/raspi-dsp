@@ -211,6 +211,19 @@ def from_run(source, config, *, positions=None, settings_hash=None, constraints=
     result['coherent_search']=coherent_search(config,coherent)
     destination=Path(destination) if destination else RUNS_DIR/'offline_design'/uuid.uuid4().hex
     save_model(model,destination)
+    if coherent:
+        entries=list(coherent.items())
+        electrical=np.zeros((len(entries),len(model.outputs),len(core.GRID)),complex)
+        for index,(_,item) in enumerate(entries):
+            electrical[index,item['active']]=item['electrical']
+        transfer=np.asarray([item['transfer'] for _,item in entries])
+        np.savez_compressed(destination/'coherent-model.npz',frequency=core.GRID,
+            positions=[key[0] for key,_ in entries],groups=[key[1] for key,_ in entries],
+            output_ids=model.outputs,reference_ids=[item['reference'] for _,item in entries],
+            transfer_real=transfer.real,transfer_imag=transfer.imag,
+            electrical_real=electrical.real,electrical_imag=electrical.imag,
+            mask_phase=np.asarray([item['valid'] for _,item in entries]),
+            validation_rms_db=np.asarray([item['validation_rms_db'] for _,item in entries]))
     result.update(id=destination.name,source_run=Path(source).name,created_date=date.today().isoformat())
     atomic_json(destination/'report.json',result)
     return result

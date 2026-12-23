@@ -948,6 +948,14 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
 
 
     destination = Path(destination)
+    model_source=destination
+    prior_virtual=None
+    if virtual_requested and continuation is not None:
+        source_report=continuation[0]
+        if (source_report.get('options',{}).get('virtual_design') and source_report.get('initial_positions')
+                and source_report.get('snr_mode')==config['quality']['snr_mode']):
+            prior_virtual=source_report
+            model_source=RUNS_DIR/'hat_measurement'/options['retry_from']
     calibration_path = CALIBRATION_DIR/hw['calibration_file']
     calibration = (np.array([1.,FS/2]),np.zeros(2)) if diagnostic_request and diagnostic_request['mode']=='loopback' else core.cal_read(calibration_path)
     report = dict(simulated=False, complete=False, position=positions[0], positions=positions, outputs=[],
@@ -997,6 +1005,12 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                     '開始前にDSPをミュートしてください')
             original_volume = client.command('GetVolume')
             report['original_configuration_hash'] = fingerprint(original)
+            if prior_virtual is not None:
+                require(prior_virtual.get('original_configuration_hash')==report['original_configuration_hash']
+                        and prior_virtual.get('microphone')==report['microphone']
+                        and prior_virtual.get('calibration_sha256')==report['calibration_sha256']
+                        and prior_virtual.get('diagnostics_settings')==current_diagnostics,
+                        '仮想再試行元のDSP・マイク・診断条件不一致')
             atomic_json(destination/'report.json', report)
             atomic_json(destination/'original_volume.json', original_volume)
             atomic_json(destination/'original.json', original)
@@ -1019,6 +1033,8 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
             optimizer_diagnostic_options = dict(current_diagnostics,auto=True) if options.get('diagnostic_optimization') else None
             diagnostic_mic_signature=diagnostics.mic_signature(hw,report['microphone'],require_controls=False) if optimizer_diagnostic_options else None
             if diagnostic_mic_signature is not None:
+                if prior_virtual is not None:
+                    require(prior_virtual.get('diagnostic_mic_signature')==diagnostic_mic_signature,'仮想再試行元のマイク入力条件不一致')
                 report['diagnostic_mic_signature']=diagnostic_mic_signature
 
             diagnostic_costs={r['id']:diagnostics.profile_signal_cost(r,optimizer_diagnostic_options,config)
@@ -1138,6 +1154,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                     if virtual_trial is not None and not (virtual_trial['filters'].get(output) or virtual_trial['firs'].get(output)):
                         best[output]=[]
                         output_results.append(dict(id=output,name=row['name'],accepted=False,best_filters=[],frequency_hz=[],reason='独立反復の改善候補なし'))
+                        atomic_json(destination/'report.json',report)
                         continue
 
 
@@ -1198,6 +1215,8 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                             initial=diagnostic_data.get('A')
                             if label=='A' or initial and initial['accepted']:
                                 following_rows=rows[len(output_results)+1:]
+                                if virtual_trial is not None:
+                                    following_rows=[r for r in following_rows if virtual_trial['filters'].get(r['id']) or virtual_trial['firs'].get(r['id'])]
                                 reserve_wall=final_group_wall+sum(final_sweep_wall+8+diagnostic_wall_costs[r['id']] for r in following_rows)
                                 reserve_signal=final_group_cost+sum(final_sweep_cost+hw['signal_seconds']+diagnostic_costs[r['id']] for r in following_rows)
                                 if wall_remaining()<reserve_wall+diagnostic_wall_costs[output] or remaining<reserve_signal+diagnostic_costs[output]:
@@ -1259,7 +1278,40 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                         if virtual_trial is not None:
                             from .feedback import evaluate, common_reliable_band
                             from .measurement import ranges
-                            baseline = measure('A', [])
+                            from .measurement_model import _repeat, _load_repeat, electrical_response
+                            baseline_folder=model_source/'initial-positions'/positions[0]/f'ch{row["physical_channel"]}'
+                            saved_route=json.loads((baseline_folder/'A-configuration.json').read_text())
+                            level=json.loads((baseline_folder/'level.json').read_text())['input_dbfs']
+                            require(np.isfinite(level) and level<=0,'仮想基準Aの入力レベル不正')
+                            expected_route,expected_manifest=protected_preview(config,hw['measurement_capture_device'],
+                                hw['playback_device'],measurement_output=output)
+                            saved_gain=next(f['parameters']['gain'] for f in saved_route['filters'].values() if f['type']=='Gain')
+                            baseline_gain=saved_gain
+                            require(saved_gain<=expected_manifest['outputs'][row['physical_channel']-1]['headroom_gain_db']+1e-8,
+                                    '仮想基準Aの出力余裕不足')
+                            for filt in expected_route['filters'].values():
+                                if filt['type']=='Gain':
+                                    filt['parameters']['gain']=saved_gain
+                            require(saved_route['mixers']['routing']==expected_route['mixers']['routing']
+                                and np.allclose(electrical_response(saved_route,row['physical_channel']),
+                                    electrical_response(expected_route,row['physical_channel']),rtol=1e-8,atol=1e-10),
+                                '仮想基準Aの保護・電気経路不一致')
+                            measurements=[]; masks=[]; qualities=[]
+                            for index in range(1,repeats+1):
+                                path,quality=_repeat(baseline_folder,index)
+                                mag,valid,_,_=_load_repeat(path)
+                                measurements.append(mag);masks.append(valid);qualities.append(quality)
+                            confirmed_peaks[output]=min(float(q['output_peak_dbfs']) for q in qualities)
+                            require(-100<confirmed_peaks[output]<=row['measurement_max_dbfs'],'仮想基準Aの確認済み出力レベル不正')
+                            values=np.asarray(measurements)
+                            baseline=(values.mean(axis=0),np.logical_and.reduce(masks),np.ptp(values,axis=0))
+                            initial=next(r for r in report['initial_outputs'] if r['id']==output)
+                            if diagnostic_options is not None:
+                                diagnostic_data['A']=initial.get('diagnostics',{}).get('A',{})
+                                require(diagnostic_data['A'].get('accepted') is True,'仮想基準Aの診断未合格')
+                                require(abs(diagnostic_data['A']['levels'][0]['input_dbfs']-level)<1e-8,'仮想基準Aと診断レベル不一致')
+                            atomic_json(chdir/'reused-baseline.json',dict(source_run=model_source.name,
+                                position=positions[0],output=output,configuration_hash=fingerprint(saved_route),input_dbfs=level))
                             band = usable_band() & baseline[1]
                             lo_c, hi_c = row['correction_hz']
                             band &= (core.GRID>=lo_c)&(core.GRID<=hi_c)
@@ -1397,7 +1449,13 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
 
                     atomic_json(destination/'report.json', report)
 
-            if all_modes:
+            if all_modes and prior_virtual is not None:
+                report['initial_positions']=prior_virtual['initial_positions']
+                report['initial_outputs']=prior_virtual['initial_outputs']
+                report['initial_source_run']=model_source.name
+                report['virtual_references']=prior_virtual.get('virtual_references',{})
+                atomic_json(destination/'report.json',report)
+            elif all_modes:
                 report['initial_positions'] = []
                 baseline_dir = destination/'initial-positions'
                 baseline_dir.mkdir()
@@ -1630,12 +1688,19 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                 if optimizer_diagnostic_options is not None:
                     constraints={row['id']:np.isin(core.GRID,row.get('diagnostics',{}).get('A',{}).get('valid_frequency_hz',[]))
                                  for row in report['initial_outputs']}
-                prediction=from_run(destination,config,positions=positions,settings_hash=settings_hash,
+                prediction=from_run(model_source,config,positions=positions,settings_hash=settings_hash,
                                     constraints=constraints,destination=destination/'virtual-design')
                 report['virtual_design']=prediction
+                atomic_json(destination/'virtual-run-summary.json',dict(created_date=date.today().isoformat(),outputs=len(rows)))
                 atomic_json(destination/'report.json',report)
                 require(prediction['selected'] is not None,'独立反復で改善する仮想候補がありません')
                 candidate=prediction['modes'][prediction['selected']]
+                from .measurement_model import _repeat
+                for row in rows:
+                    folder=model_source/'initial-positions'/positions[0]/f'ch{row["physical_channel"]}'
+                    confirmed_peaks[row['id']]=min(float(_repeat(folder,index)[1]['output_peak_dbfs'])
+                        for index in range(1,config['measurement']['repeats']+1))
+                    require(-100<confirmed_peaks[row['id']]<=row['measurement_max_dbfs'],'仮想基準Aの出力レベル不正')
                 report['timing']=dict(accepted=False,reason='共通時間基準の独立検証が必要')
                 report['crossover']=dict(accepted=False,reason='共通位相品質が未検証のため既存設定を維持')
                 individual_pass(destination,report['outputs'],design_advanced=False,virtual_trial=candidate)
@@ -1722,7 +1787,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                         from .virtual_design import residual_feedback
                         transition.quiet_mute()
                         progress('実測残差による仮想モデル更新')
-                        update=residual_feedback(destination,config,settings_hash,report['outputs'],
+                        update=residual_feedback(model_source,config,settings_hash,report['outputs'],
                             dict(filters=designs[kind][0],firs=designs[kind][1]),destination/'virtual-feedback',
                             constraints=constraints)
                         updated=update.get('selected')

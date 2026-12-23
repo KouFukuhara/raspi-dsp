@@ -97,6 +97,16 @@ def history():
                                 created_at=path.stat().st_mtime, rejected=True))
         except (OSError, ValueError, KeyError, TypeError):
             continue
+    for path in (RUNS_DIR/'hat_measurement').glob('*/virtual-run-summary.json'):
+        try:
+            destination=directory(path.parent.name)
+            if (destination/'manifest.json').is_file() or (destination/'multipoint-rejected.json').is_file():
+                continue
+            summary=read(path)
+            entries.append(dict(id=destination.name,created_date=summary['created_date'],outputs=summary['outputs'],
+                                rejected=True,virtual=True,created_at=path.stat().st_mtime))
+        except (OSError,ValueError,KeyError,TypeError):
+            continue
     for path in (RUNS_DIR/'hat_measurement').glob('*/diagnostic-summary.json'):
         try:
             summary=read(path)

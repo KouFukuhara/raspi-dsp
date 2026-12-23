@@ -458,11 +458,17 @@ def optimizer_diagnostics(probe,row,level,d,config,cal,destination,spend,progres
         else:
             tone_options=dict(d)
             if baseline is not None:
-                tone_options['frequencies_hz']=[r['frequency_hz'] for r in baseline['thd']]
+                tone_options['frequencies_hz']=[r['frequency_hz'] for r in baseline['thd'] if r.get('valid')]
             elif initial_measurement is not None:
                 valid=np.asarray(initial_measurement[1],dtype=bool)
                 tone_options['frequencies_hz']=[f for f in d['frequencies_hz'] if valid[np.argmin(abs(core.GRID-f))]]
             thd=thd_measurement(probe,row,high,tone_options,config,cal,destination,spend,progress)
+            if baseline is not None:
+                # Unusable baseline tones must stay excluded; they need not be
+                # emitted again to compare a candidate against the accepted mask.
+                thd.extend(dict(frequency_hz=r['frequency_hz'],valid=False,measured=False,
+                    reason='基準品質により候補比較対象外') for r in baseline['thd'] if not r.get('valid'))
+                thd.sort(key=lambda r:r['frequency_hz'])
             mask=diagnostic_mask(thd,levels,d)
             result=dict(levels=levels,thd=thd,accepted=bool(mask.any()),
                         valid_frequency_hz=core.GRID[mask].tolist(),reason='歪み・音量別応答の有効帯域を確認' if mask.any() else '歪み・音量別応答の共通品質不足')

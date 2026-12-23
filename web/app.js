@@ -1173,7 +1173,7 @@ function downloadHatJson(data,name){
 function displayedHatReport(){return hatSelectedReport||hatResultState;}
 $('hat-export').onclick=()=>{
     const data=displayedHatReport();
-    if(!data?.report?.complete&&!data?.report?.multipoint?.complete&&!data?.report?.provisional)return;
+    if(!data?.report?.complete&&!data?.report?.multipoint?.complete&&!data?.report?.provisional&&!data?.report?.virtual_design)return;
     const {id,report,manifest}=data;
     downloadHatJson({id,report,manifest},'raspi-drc-'+(manifest?.created_date||'report')+'-'+id.slice(0,8)+'.json');
 };
@@ -1191,7 +1191,7 @@ async function refreshHatHistory(){
         const entries=await api('/api/hat/history');
         const select=$('hat-history'),previous=select.value,latest=node('option','現在の測定');latest.value='';select.replaceChildren(latest);
         for(const row of entries){
-            const option=node('option',new Date(row.created_at*1000).toLocaleString()+' · '+row.outputs+'出力'+(row.diagnostic?' · 診断 '+diagnosticModeLabel(row.diagnostic):row.rejected?' · 多点比較で見送り':row.provisional?' · 暫定適用':'')+' · '+row.id.slice(0,8));
+            const option=node('option',new Date(row.created_at*1000).toLocaleString()+' · '+row.outputs+'出力'+(row.diagnostic?' · 診断 '+diagnosticModeLabel(row.diagnostic):row.rejected?(row.virtual?' · 仮想候補・未採用':' · 多点比較で見送り'):row.provisional?' · 暫定適用':'')+' · '+row.id.slice(0,8));
             option.value=row.id;select.append(option);
         }
         if([...select.options].some(option=>option.value===previous))select.value=previous;
@@ -1205,7 +1205,7 @@ $('hat-history').onchange=async()=>{
     try{
         if(id){const data=await api('/api/hat/report?id='+encodeURIComponent(id));if($('hat-history').value===id)hatSelectedReport=data;}
         const displayed=displayedHatReport();
-        $('hat-report-html').disabled=(!displayed?.report?.complete&&!displayed?.report?.multipoint?.complete)||displayed?.report?.diagnostic_only;
+        $('hat-report-html').disabled=(!displayed?.report?.complete&&!displayed?.report?.multipoint?.complete&&!displayed?.report?.virtual_design)||displayed?.report?.diagnostic_only;
         renderHatResults(displayedHatReport()?.report);
     }catch(e){$('hat-history-status').textContent=e.message;}
 };
@@ -1391,7 +1391,7 @@ async function hatPoll(){
         const state=await api('/api/hat/status');
         hatRevision=state.revision;hatRunning=state.running||state.booting;hatPending=state.pending;
         hatResultState=state;updateHatControls();updateSourceControls();
-        if(!state.running&&(state.report?.complete||state.report?.multipoint?.complete||state.report?.provisional)&&state.id!==hatHistoryRun){
+        if(!state.running&&(state.report?.complete||state.report?.multipoint?.complete||state.report?.provisional||state.report?.virtual_design)&&state.id!==hatHistoryRun){
             hatHistoryRun=state.id;
             refreshHatHistory();
             if(state.report?.diagnostics?.mode==='spl_reference')refreshHatOptions();
@@ -1423,7 +1423,7 @@ async function hatPoll(){
         $('hat-provisional-register').disabled=!provisional||!pendingReady||busy||hatRunning||liveState?.muted!==true;
         $('hat-provisional-restore').disabled=!provisional||$('hat-restore').disabled;
         const displayed=displayedHatReport();
-        $('hat-export').disabled=!displayed?.report?.complete&&!displayed?.report?.multipoint?.complete&&!displayed?.report?.provisional;
+        $('hat-export').disabled=!displayed?.report?.complete&&!displayed?.report?.multipoint?.complete&&!displayed?.report?.provisional&&!displayed?.report?.virtual_design;
         $('hat-export-filters').disabled=(!displayed?.report?.complete&&!displayed?.report?.provisional)||!displayed?.manifest;
         $('hat-profile-state').textContent=provisional?'暫定候補適用中・合成検証未完了。試聴または復元できます。':hatPending?(state.report?.combined?.complete?state.report.combined.reason+'。':'')+'試験候補を保存または復元してください。':
             state.saved?(state.saved.provisional?'常用登録済み（合成応答未確認）':'起動設定に保存済み')+' · '+state.saved.id.slice(0,8):state.resolution?.state==='restored'?'元の構成に復元済み':'保存された車載補正構成はありません。';
@@ -1496,7 +1496,7 @@ async function hatPoll(){
             const card=node('article');card.append(node('strong',hatPositionName(position)),
                 node('p',initialDone?'A: 個別測定済み':'A: 待機'),node('p',point?(point.accepted?'B: 合成検証合格':'B: 合成検証見送り'):done?'B: 測定済み':progress?.position===position&&state.running?'測定中':'B: 待機'));grid.append(card);
         }
-        $('hat-report-html').disabled=(!displayed?.report?.complete&&!displayed?.report?.multipoint?.complete)||displayed?.report?.diagnostic_only;
+        $('hat-report-html').disabled=(!displayed?.report?.complete&&!displayed?.report?.multipoint?.complete&&!displayed?.report?.virtual_design)||displayed?.report?.diagnostic_only;
         renderHatResults(displayedHatReport()?.report);
     }catch(e){$('hat-measure-status').textContent=e.message;}
     setTimeout(hatPoll,1000);
