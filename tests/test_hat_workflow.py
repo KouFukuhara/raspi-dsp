@@ -172,6 +172,9 @@ class HatWorkflowTest(unittest.TestCase):
                 power_sequence.hat_boot(lambda: self.client, lambda _: None, marker=marker, boot_id='boot1')
                 self.assertFalse(self.client.muted)
                 self.assertEqual(self.client.volume, 0)
+                timing=hat_profile.read(marker)['timing']
+                self.assertLessEqual(timing['started_s'],timing['music_ready_s'])
+                self.assertIn('configuration_verified_s',timing)
                 self.client.set_mute(True)
                 power_sequence.hat_boot(lambda: self.client, lambda _: None, marker=marker, boot_id='boot1')
                 self.assertTrue(self.client.muted)

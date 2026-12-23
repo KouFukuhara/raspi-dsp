@@ -1079,12 +1079,44 @@ class RaspiDrcTest(unittest.TestCase):
         client8 = EightChannelClient()
         stop(client8, pause=lambda _: None)
         self.assertTrue(client8.muted)
+        cancelled = FakeClient()
+        def check_cancelled():
+            if cancelled.gain >= -55:
+                raise ValueError('cancel')
+        with self.assertRaisesRegex(ValueError,'cancel'):
+            start(cancelled,pause=lambda _: None,checkpoint=check_cancelled)
+        self.assertTrue(cancelled.muted)
         for fail_at in (-60, -40):
             client = FakeClient(fail_at)
             with self.assertRaisesRegex(ValueError, '起動時'):
                 start(client, pause=lambda _: None)
             self.assertTrue(client.muted)
             self.assertLess(client.gain, 0)
+
+    def test_boot_gate_allows_readiness_and_cancels_audio_start(self):
+        from io import BytesIO
+        import threading
+        from unittest.mock import Mock
+        from script.raspi_drc.server import Handler
+
+        request = Handler.__new__(Handler)
+        request.allowed_origin = Mock(return_value='http://127.0.0.1:8765')
+        request.headers = {'Origin':'http://127.0.0.1:8765','Content-Type':'application/json','Content-Length':'2'}
+        request.rfile = BytesIO(b'{}')
+        request.path = '/api/hat/measure-mode'
+        pending = threading.Event()
+        pending.set()
+        request.server = Mock(boot_pending=pending, boot_cancel=threading.Event(), boot_complete=Mock())
+        request.server.boot_complete.wait.return_value = False
+        request.json = Mock()
+        request.do_POST()
+        self.assertEqual(request.json.call_args.args[1],409)
+        self.assertFalse(request.server.boot_cancel.is_set())
+        request.rfile = BytesIO(b'{}')
+        request.path = '/api/hat/mute'
+        request.do_POST()
+        self.assertTrue(request.server.boot_cancel.is_set())
+        self.assertTrue(request.json.call_args.args[0]['ok'])
 
     def test_source_switch_mutes_and_selects_capture_channels(self):
         from script.raspi_drc.camilla import muted_preview

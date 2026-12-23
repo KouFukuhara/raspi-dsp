@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
+from pathlib import Path
 import socket
 import signal
 import struct
@@ -262,10 +263,19 @@ def real_status(server):
     return result
 
 
+def audio_booting(server):
+    event = getattr(server, 'boot_pending', None)
+    return event is not None and event.is_set() is True
+
+
 class Server(ThreadingHTTPServer):
     def __init__(self, port, host='0.0.0.0'):
         super().__init__((host, port), Handler)
         self.lock = threading.Lock()
+        self.boot_pending = threading.Event()
+        self.boot_cancel = threading.Event()
+        self.boot_complete = threading.Event()
+        self.boot_complete.set()
         self.job = None
         self.destination = None
         self.job_kind = None
@@ -451,7 +461,10 @@ class Handler(BaseHTTPRequestHandler):
             name, kind = files[self.path]
             self.send_bytes((WEB_DIR/name).read_bytes(), kind)
         elif self.path == '/api/live':
-            self.json(live_dsp())
+            if audio_booting(self.server):
+                self.json(dict(available=False, booting=True, state='Starting'))
+            else:
+                self.json(live_dsp())
         elif self.path == '/api/measurement/settings':
             try:
                 config = measurement_settings()
@@ -538,11 +551,12 @@ class Handler(BaseHTTPRequestHandler):
                         directory = max((p for p in (RUNS_DIR/'hat_measurement').glob('*') if p.is_dir()),
                                         key=lambda p:p.stat().st_mtime_ns, default=None)
                 config = load()
-                result = dict(running=active, id=directory.name if directory else None, revision=fingerprint(config),
+                booting = audio_booting(self.server)
+                result = dict(running=active, booting=booting, id=directory.name if directory else None, revision=fingerprint(config),
                               pending=pending.name if pending else None, saved=saved,
                               protected_available=bool(active_outputs(config)),
                               protected=hat_profile.protected_playback_record())
-                if not active and pending is None:
+                if not active and pending is None and not booting:
                     result['provisional_source'] = hat_profile.provisional_source(directory, config)
                 if directory:
                     for name in ('progress', 'report', 'failure', 'resolution', 'manifest'):
@@ -561,7 +575,7 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == '/api/source':
             with self.server.lock:
                 config = load()
-                live = live_dsp()
+                live = {} if audio_booting(self.server) else live_dsp()
                 capture = config['airplay_capture_device'] if config['source'] == 'airplay' else config.get('hat_workflow', {}).get('playback_device')
                 self.json({'source': config['source'], 'capture_channels': capture_channels(config),
                            'live': bool(live.get('available') and live.get('state') == 'Running' and live.get('capture') == capture)})
@@ -603,6 +617,14 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < length <= 32768:
                 raise ValueError('入力サイズが不正')
             body = json.loads(self.rfile.read(length))
+            if audio_booting(self.server):
+                if self.path not in ('/api/hat/mute','/api/stop'):
+                    self.json({'error': 'DSP起動確認中です。完了後に操作してください。'}, 409)
+                    return
+                self.server.boot_cancel.set()
+                if not self.server.boot_complete.wait(3):
+                    self.json({'ok':True,'message':'起動時再生復帰の中止を要求しました'})
+                    return
             if self.path == '/api/measurement/heartbeat':
                 # Publish each monitor token, socket and process as a single session.
                 # A slow operation holding the hardware/API lock must not delay heartbeats.
@@ -1157,30 +1179,55 @@ def main():
     def stop_service(_signum, _frame):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, stop_service)
-    if os.environ.get('INVOCATION_ID'):
-        # The server already imports the numerical/audio modules. Keep the
-        # existing verified boot sequence in this process to avoid importing
-        # the same stack twice, and publish the Web endpoint only afterwards.
-        from .power_sequence import hat_boot
+    from .power_sequence import boot_seconds, hat_boot
+    boot_thread = None
+    service_boot = bool(os.environ.get('INVOCATION_ID'))
+    interrupted = any((RUNS_DIR/path/'active.json').is_file() for path in ('hat_measurement','usb_filter_trials'))
+    if service_boot and interrupted:
+        # The recovery worker must start only after the boot safety check.
         try:
             hat_boot()
         except Exception as error:
             print(f'DSP起動確認に失敗しました。Webで状態を確認してください。: {error}', file=sys.stderr, flush=True)
     server = Server(args.port, args.host)
-    print(f'このコンピューター: http://127.0.0.1:{server.server_port}', flush=True)
-    if args.host == '0.0.0.0':
-        addresses = lan_addresses()
-        if addresses:
-            for address in addresses:
-                print(f'LAN内の端末: http://{address}:{server.server_port}', flush=True)
-        else:
-            print(f'LAN内の端末: http://{socket.gethostname()}:{server.server_port} '
-                  f'または http://<このコンピューターのLAN IP>:{server.server_port}', flush=True)
     try:
+        if service_boot and not interrupted:
+            marker = RUNS_DIR/'hardware_check'/'hat_boot.json'
+            try:
+                current_boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+                previous = hat_profile.read(marker) if marker.is_file() else {}
+                pending = previous.get('boot_id') != current_boot or previous.get('state') == 'checking'
+            except (OSError, ValueError, TypeError):
+                pending = True
+            if pending:
+                server.boot_pending.set()
+                server.boot_complete.clear()
+                def initialize_audio():
+                    try:
+                        hat_boot(cancel=server.boot_cancel)
+                    except Exception as error:
+                        print(f'DSP起動確認に失敗しました。Webで状態を確認してください。: {error}', file=sys.stderr, flush=True)
+                    finally:
+                        server.boot_pending.clear()
+                        server.boot_complete.set()
+                boot_thread = threading.Thread(target=initialize_audio, name='hat-boot')
+                boot_thread.start()
+        if args.host == '0.0.0.0':
+            addresses = lan_addresses()
+            if addresses:
+                for address in addresses:
+                    print(f'LAN内の端末: http://{address}:{server.server_port}', flush=True)
+            else:
+                print(f'LAN内の端末: http://{socket.gethostname()}:{server.server_port} '
+                      f'または http://<このコンピューターのLAN IP>:{server.server_port}', flush=True)
+        print(f'Web待受開始: 起動後 {boot_seconds():.3f} 秒 http://127.0.0.1:{server.server_port}', flush=True)
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if boot_thread is not None and boot_thread.is_alive():
+            server.boot_cancel.set()
+            boot_thread.join()
         if server.job and server.job.poll() is None:
             server.job.terminate()
             server.job.wait()

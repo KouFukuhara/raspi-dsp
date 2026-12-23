@@ -255,8 +255,8 @@ if(window.location.hash==='#devices-section')$('devices-section').open=true;
 async function live() {
     try {
         const s=await api('/api/live'); liveState=s;updateUsbReadiness();renderSourceStatus();
-        $('dsp-state').textContent=s.available?s.state:'未接続';$('dsp-channels').textContent=s.available?s.output_channels+'ch':'—';$('dsp-clips').textContent=s.available?s.clipped_samples:'—';
-        $('dsp-title').textContent=s.available?s.title:'CamillaDSP情報を取得できません';
+        $('dsp-state').textContent=s.booting?'起動確認中':s.available?s.state:'未接続';$('dsp-channels').textContent=s.available?s.output_channels+'ch':'—';$('dsp-clips').textContent=s.available?s.clipped_samples:'—';
+        $('dsp-title').textContent=s.booting?'保護付き起動処理中':s.available?s.title:'CamillaDSP情報を取得できません';
         $('dsp-mute').textContent=s.available?(s.muted?'ミュート':'音量 '+db(s.volume_db)):'—';
         $('dsp-input').textContent=s.capture||'—';$('dsp-output').textContent=s.playback||'—';$('dsp-rate').textContent=s.sample_rate?s.sample_rate+' Hz':'—';
         $('dsp-filters').textContent='';renderLiveFilters(s);
@@ -1342,7 +1342,7 @@ async function sendHatAuditionHeartbeat(){
 async function hatPoll(){
     try{
         const state=await api('/api/hat/status');
-        hatRevision=state.revision;hatRunning=state.running;hatPending=state.pending;
+        hatRevision=state.revision;hatRunning=state.running||state.booting;hatPending=state.pending;
         hatResultState=state;updateHatControls();updateSourceControls();
         if(!state.running&&(state.report?.complete||state.report?.multipoint?.complete||state.report?.provisional)&&state.id!==hatHistoryRun){
             hatHistoryRun=state.id;
@@ -1364,10 +1364,10 @@ async function hatPoll(){
         $('hat-mode-play').disabled=Boolean(hatPending)||$('hat-play').disabled;
         $('hat-mode-measure').disabled=busy||hatRunning||!liveState?.available;
         const musicPlaying=(savedReady||protectedActive)&&liveState?.muted===false;
-        const mode=hatRunning?'測定中':hatPending?(provisional?(liveState?.muted?'暫定適用・ミュート':'暫定試聴中'):(liveState?.muted?'候補確認中・ミュート':'候補試聴中')):!liveState?.available?'DSP未接続':liveState.muted?'ミュート':musicPlaying?'音楽再生モード':'再生準備';
+        const mode=state.booting?'DSP起動確認中':hatRunning?'測定中':hatPending?(provisional?(liveState?.muted?'暫定適用・ミュート':'暫定試聴中'):(liveState?.muted?'候補確認中・ミュート':'候補試聴中')):!liveState?.available?'DSP未接続':liveState.muted?'ミュート':musicPlaying?'音楽再生モード':'再生準備';
         $('hat-mode-status').textContent=mode;
         $('hat-mode-status').className='filter-state-badge '+(musicPlaying&&!hatRunning&&!hatPending?'active':'pending');
-        $('hat-mode-guide').textContent=hatRunning?'専用測定経路でフィードバック補正を実行中です。':provisional?'個別合格フィルターを暫定適用済み。試聴、常用登録、復元が可能です。':hatPending?'測定結果を確認し、候補を試聴・採用するか、測定前の構成に復元してください。':registeredIndividual?'個別実測済みフィルターを常用登録済み。合成応答の検証は未完了です。':savedReady?'採用済みフィルターで音楽再生できます。':hatProtectedPlayback?'測定前でも、承認済み出力の保護フィルターと出力上限を適用して再生できます。':state.protected_available?'設定と稼働中の入力源、DSPの状態を確認してください。':'出力の設定表から「再生保護」を承認してください。';
+        $('hat-mode-guide').textContent=state.booting?'保護フィルターと音量の復帰を確認しています。完了後に操作できます。':hatRunning?'専用測定経路でフィードバック補正を実行中です。':provisional?'個別合格フィルターを暫定適用済み。試聴、常用登録、復元が可能です。':hatPending?'測定結果を確認し、候補を試聴・採用するか、測定前の構成に復元してください。':registeredIndividual?'個別実測済みフィルターを常用登録済み。合成応答の検証は未完了です。':savedReady?'採用済みフィルターで音楽再生できます。':hatProtectedPlayback?'測定前でも、承認済み出力の保護フィルターと出力上限を適用して再生できます。':state.protected_available?'設定と稼働中の入力源、DSPの状態を確認してください。':'出力の設定表から「再生保護」を承認してください。';
         $('hat-down').disabled=$('hat-up').disabled=!ready||(!hatPlaybackId&&!protectedActive)||liveState?.muted!==false;
         $('hat-adopt').disabled=!pendingReady||provisional||busy||hatRunning||liveState?.muted!==true;
         $('hat-restore').disabled=!hatPending||busy||hatRunning;
