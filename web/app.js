@@ -1044,6 +1044,9 @@ async function refreshHatOptions(){
         if([...select.options].some(option=>option.value===previous))select.value=previous;
         $('hat-base-target').hidden=select.options.length<=1;
         if(!hatOptions){
+            const limits=state.dirac_limits_hz||[];
+            $('exchange-low').value=limits[0]??'';
+            $('exchange-high').value=limits[1]??'';
             $('hat-snr-mode').value=state.snr_mode;
             $('hat-filter-mode').value=state.advanced&&(state.advanced.fir_default||state.crossover?.enabled_default)?'compare':'iir';
             $('hat-timing').checked=Boolean(state.advanced?.timing_default||state.crossover?.enabled_default);
@@ -1340,6 +1343,66 @@ function displayedHatReport(){
 function canExport(report){
     return Boolean(report?.complete||report?.multipoint?.complete||report?.provisional||report?.virtual_design);
 }
+let exchangeBusy=false;
+function updateExchange(data){
+    const report=data?.report, manifest=data?.manifest;
+    const id=data?.id||'';
+    if($('exchange').dataset.run!==id){
+        $('exchange').dataset.run=id;
+        $('exchange-status').textContent='';
+    }
+    const outputs=manifest?.outputs?.filter(row=>!row.muted)||[];
+    if(!hatOptions?.dirac_limits_hz){
+        $('exchange-source').textContent=hatOptions?'書き出しには更新したWebサービスの起動が必要です。':'書き出し条件を確認中です。';
+        for(const kind of ['xml','zip','dirac'])$('exchange-'+kind).disabled=true;
+        return;
+    }
+    const ready=Boolean(id&&report&&!report.diagnostic_only&&canExport(report));
+    const hasTarget=ready&&report.target_points?.length>=2;
+    const device=ready&&manifest?.sample_rate===48000&&outputs.length&&outputs.every(row=>row.physical_channel<=4)&&
+        (report.complete||report.provisional)&&!report.measurement_only;
+    const warnings=[];
+    if(outputs.some(row=>row.delay_samples))warnings.push('遅延は設定表から手入力');
+    if(outputs.some(row=>row.crossover?.length))warnings.push('追加クロスはAdvanced係数で移行');
+    if(outputs.some(row=>row.fir_taps||report?.selected_firs?.[row.id]?.length)||Object.values(manifest?.input_eq||{}).some(eq=>eq.fir?.length))warnings.push('FIRは除外');
+    $('exchange-source').textContent=ready?'対象　'+id.slice(0,8)+(report.manual_design?' · 手動設計、補正後の実測なし':report.provisional?' · 暫定設計':'')+
+        (hasTarget?'':' · 目標曲線の記録なし'):'書き出す測定結果を選択してください。';
+    $('exchange-limits').textContent=!device?'保存済みの4出力以内の再生用設計が必要です。':
+        warnings.length?warnings.join('。')+'。係数 ZIP を使用してください。':'ヘッドルームとトリムを出力ゲインに含めます。';
+    $('exchange-xml').disabled=exchangeBusy||!device||warnings.length>0;
+    $('exchange-zip').disabled=exchangeBusy||!device;
+    $('exchange-dirac').disabled=exchangeBusy||!hasTarget;
+}
+async function downloadExchange(format){
+    const data=displayedHatReport();
+    if(!data?.id||exchangeBusy)return;
+    const params=new URLSearchParams({id:data.id,format});
+    if(format==='dirac'){
+        for(const key of ['low','high']){
+            const value=$('exchange-'+key).value;
+            if(!value){$('exchange-status').textContent='補正範囲の上下限を入力してください。';return;}
+            params.set(key,value);
+        }
+    }
+    exchangeBusy=true;
+    updateExchange(data);
+    $('exchange-status').textContent='保存した設計を確認中です。';
+    try{
+        const response=await fetch('/api/hat/exchange?'+params,{signal:AbortSignal.timeout(30000)});
+        if(!response.ok)throw Error((await response.json()).error||'書き出しに失敗しました。');
+        const name=response.headers.get('Content-Disposition')?.match(/filename="([^"]+)"/)?.[1];
+        if(!name)throw Error('ファイル名を取得できません。');
+        const blob=await response.blob();
+        if(displayedHatReport()?.id!==data.id)return;
+        const link=node('a'), url=URL.createObjectURL(blob);
+        link.href=url;link.download=name;link.click();
+        setTimeout(()=>URL.revokeObjectURL(url),1000);
+        $('exchange-status').textContent=name+' を書き出しました。';
+    }catch(error){
+        if(displayedHatReport()?.id===data.id)$('exchange-status').textContent=error.message;
+    }finally{exchangeBusy=false;updateExchange(displayedHatReport());}
+}
+for(const kind of ['xml','zip','dirac'])$('exchange-'+kind).onclick=()=>downloadExchange(kind);
 function canSaveSlot(data){
     const report=data?.report, tx=report?.feedback_transaction;
     return Boolean(data?.manifest&&report?.complete&&report.simulated===false&&report.settings_hash===hatRevision&&
@@ -1350,6 +1413,7 @@ function canSaveSlot(data){
 }
 function updateReportControls(){
     const data=displayedHatReport(), report=data?.report;
+    updateExchange(data);
     const history=Boolean($('hat-history').value);
     $('report-context').textContent=(history?'履歴を表示中':'現在の測定')+
         (data?.id?' · '+data.id.slice(0,8):'')+(history?'　試聴・採用するには「現在の測定」に戻ってください。':'');

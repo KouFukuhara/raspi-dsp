@@ -213,3 +213,8 @@ header a{color:#abb9c8;font-size:13px;text-decoration:none}header a:hover{color:
     .console summary { padding: 4px 0; }
     .console .notice,.console details:not(.device-details) { padding: 12px; }
 }
+.exchange-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(350px,100%),1fr)); gap: 14px; }
+.exchange-grid>div { padding: 16px; background: #182939; border: 1px solid var(--line); border-radius: 9px; }
+.console .exchange-grid h3 { margin-top: 0; }
+#exchange-dirac { margin-top: 12px; }
+#exchange-status,#exchange-limits { color: #e7d2a0; }

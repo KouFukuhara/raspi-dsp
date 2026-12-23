@@ -40,6 +40,7 @@ LOCAL_NETWORKS = tuple(ipaddress.ip_network(value) for value in (
 
 def hat_design_options(config):
     from .usb_design import target_editor_limits
+    from .device_export import CURTAINS
     targets = [dict(id=profile['id'],name=profile['name'],target_points=target_configuration(config,profile)['target_points'])
                for profile in load_target_profiles()]
     limits = target_editor_limits()
@@ -51,7 +52,7 @@ def hat_design_options(config):
     diagnostic_options=diagnostics.settings()
     from .hat_workflow import multipoint_comparison_settings
     multi_budget = multipoint_comparison_settings()
-    return dict(multipoint_budget=multi_budget,targets=targets, target_limits=limits, revision=fingerprint([targets,limits,crossover_plan,diagnostic_options,multi_budget]), diagnostics=diagnostic_options,
+    return dict(dirac_limits_hz=CURTAINS, multipoint_budget=multi_budget,targets=targets, target_limits=limits, revision=fingerprint([targets,limits,crossover_plan,diagnostic_options,multi_budget]), diagnostics=diagnostic_options,
                 spl_reference_registered=diagnostics.spl_reference_path().is_file(), snr_mode=config['quality']['snr_mode'],
                 crossover=crossover_plan,
                 advanced=config['hat_workflow'].get('advanced'), positions=measurement_positions(config))
@@ -447,9 +448,11 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def send_bytes(self, payload, content_type, status=200):
+    def send_bytes(self, payload, content_type, status=200, *, attachment=None):
         self.send_response(status)
         self.send_header('Content-Type', content_type)
+        if attachment is not None:
+            self.send_header('Content-Disposition', f'attachment; filename="{attachment}"')
         self.send_header('Content-Length', str(len(payload)))
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
@@ -557,6 +560,18 @@ class Handler(BaseHTTPRequestHandler):
             self.json(sorted(sources,key=lambda row:row['created_at'],reverse=True))
         elif self.path == '/api/hat/history':
             self.json(hat_profile.history())
+        elif urlsplit(self.path).path == '/api/hat/exchange':
+            from .device_export import download
+            try:
+                params = parse_qs(urlsplit(self.path).query, max_num_fields=4,
+                                  strict_parsing=True, keep_blank_values=True)
+                filename, mime, payload = download(params)
+            except ValueError as error:
+                self.json({'error': str(error)}, 400)
+            except (OSError, KeyError, IndexError, AttributeError, TypeError, OverflowError):
+                self.json({'error': '保存した設計の項目が不足しているか、形式が不正です'}, 400)
+            else:
+                self.send_bytes(payload, mime, attachment=filename)
         elif urlsplit(self.path).path == '/api/hat/report-html':
             try:
                 from .hat_report import render

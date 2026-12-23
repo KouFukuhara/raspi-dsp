@@ -95,6 +95,29 @@
 <section id="report-view"><div class="section-heading"><h2>測定結果と履歴</h2><a id="candidate-jump" href="#current-candidate" hidden>試聴・採用・復元へ ↓</a></div>
 <div class="controls"><label>測定結果 <select id="hat-history"><option value="">現在の測定</option></select></label><button id="hat-history-refresh" class="secondary">履歴更新</button><button id="hat-report-html" class="secondary" disabled>フィルターレポート</button><button id="hat-export" class="secondary" disabled>結果をダウンロード</button><button id="hat-export-filters" class="secondary" disabled>フィルターをダウンロード</button></div>
 <p id="hat-history-status" role="status"></p><p id="report-context"></p>
+<details id="exchange">
+<summary>miniDSP・Dirac Live に書き出す</summary>
+<p id="exchange-source"></p>
+<div class="exchange-grid">
+<div>
+<h3>miniDSP DDRC-24</h3>
+<p>48 kHz・OUT 1〜4 用。XML は Device Console の IMPORT 用です。係数 ZIP には出力別の PEQ・保護とクロス・設定表を収録します。</p>
+<div class="controls"><button id="exchange-xml" disabled>プリセット XML</button><button id="exchange-zip" class="secondary" disabled>係数 ZIP</button></div>
+<p id="exchange-limits"></p>
+</div>
+<div>
+<h3>Dirac Live</h3>
+<p>保存した目標曲線を Load target curve で読み込みます。補正範囲は書き出し時だけ変更できます。フィルターは Dirac Live 側で再計算してください。</p>
+<div class="controls">
+<label>下限 Hz <input type="number" step="any" id="exchange-low"></label>
+<label>上限 Hz <input type="number" step="any" id="exchange-high"></label>
+</div>
+<button id="exchange-dirac" disabled>目標曲線 .targetcurve</button>
+</div>
+</div>
+<p>CamillaDSP のリミッターと FIR は移行できません。実機から切り離した状態で経路・保護帯域・音量・既存補正との重複を確認してください。</p>
+<p id="exchange-status" role="status"></p>
+</details>
 <div id="hat-results"></div>
 <details id="save-slot"><summary>表示中の結果をスロットに登録</summary>
 <p>実測合格済みの構成が対象です。登録後は再生画面から切り替えられます。</p>
