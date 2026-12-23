@@ -172,20 +172,36 @@ def joint_peq(config, model, coherent):
                 continue
             unique[json.dumps(valid,sort_keys=True)]=valid
         choices[row['id']]=list(unique.values())
+    lows=[row['id'] for row in rows if row['id'] in choices and
+          (row['protection_hz'][1]<=350 or (any(s['type']=='lowpass' for s in row.get('crossover',[])) and
+                                        not any(s['type']=='highpass' for s in row.get('crossover',[]))))]
+    blocks=[([output],variants) for output,variants in choices.items() if output not in lows]
+    if lows:
+        common={}
+        for output in lows:
+            for variant in choices[output]:
+                try:
+                    for other in lows:
+                        validate_filters(config,other,variant)
+                except ValueError:
+                    continue
+                common[json.dumps(variant,sort_keys=True)]=variant
+        blocks.append((lows,list(common.values())))
     selected={}
     quality=evaluate(selected,train=True)
     counted=0
     for _ in range(3):
         changed=False
-        for output,variants in choices.items():
+        for outputs,variants in blocks:
             best=selected
             best_quality=quality
             for filters in variants:
                 candidate=dict(selected)
-                if filters:
-                    candidate[output]=filters
-                else:
-                    candidate.pop(output,None)
+                for output in outputs:
+                    if filters:
+                        candidate[output]=filters
+                    else:
+                        candidate.pop(output,None)
                 tested=evaluate(candidate,train=True)
                 counted+=1
                 if tested and tested['within_degradation_limit'] and tested['mean_improvement_db']>best_quality['mean_improvement_db']+1e-9:
@@ -204,7 +220,7 @@ def joint_peq(config, model, coherent):
     else:
         configuration_hash=None
     return dict(selected=selected or None, training=quality, validation=validation,
-        candidates_evaluated=counted, configuration_hash=configuration_hash, application_allowed=False)
+        candidates_evaluated=counted, common_low_outputs=lows,configuration_hash=configuration_hash, application_allowed=False)
 
 
 def run(sources, *, exploratory=False):
@@ -230,7 +246,15 @@ def run(sources, *, exploratory=False):
             boost_allowed_bins=0)
 
     report['coherent_groups']=[dict(position=key[0],group=key[1],validation_rms_db=value['validation_rms_db'],
-                                   valid_ranges_hz=value['valid_ranges_hz']) for key,value in coherent.items()]
+                                   valid_ranges_hz=value['valid_ranges_hz'],
+                                   phase_verified_ranges_hz=value.get('phase_verified_ranges_hz',[])) for key,value in coherent.items()]
+    from .virtual_design import coherent_search
+    from .input_design import read_group_measurements,design_input_eq
+    report['coherent_search']=coherent_search(config,coherent,positions=model.positions)
+    direct={}
+    for position,_,reference_id in sources:
+        direct.update(read_group_measurements(run_path(reference_id),config,[position],coherent))
+    report['input_eq_design']=design_input_eq(config,direct,model.positions,diagnostic_masks=constraints)
     if exploratory:
         report['exploratory']=design(config,model)
         report['exploratory']['application_allowed']=False
@@ -251,6 +275,7 @@ def run(sources, *, exploratory=False):
             transfer_real=transfer.real,transfer_imag=transfer.imag,
             electrical_real=electrical.real,electrical_imag=electrical.imag,
             mask_phase=np.asarray([value['valid'] for _,value in entries]),
+            mask_independent_phase=np.asarray([value.get('phase_verified',np.zeros(len(core.GRID),bool)) for _,value in entries]),
             validation_rms_db=np.asarray([value['validation_rms_db'] for _,value in entries]))
     atomic_json(destination/'report.json',report)
     return dict(id=report['id'],positions=model.positions,selected=report['selected'],

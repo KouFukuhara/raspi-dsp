@@ -35,7 +35,7 @@ def fir_response(coefficients, grid=core.GRID):
 def validate_fir(config, row, coefficients, peq=()):
     options = config['hat_workflow']['advanced']
     h = np.asarray(coefficients, dtype=float)
-    if h.shape != (options['fir_taps'],) or not np.isfinite(h).all() or not np.any(h):
+    if h.ndim!=1 or len(h) not in (256,512,1024,2048,4096) or not np.isfinite(h).all() or not np.any(h):
         raise ValueError('FIR係数・タップ数不正')
     grid = np.linspace(0, core.FS/2, 32769)
     response = core.db(np.fft.rfft(h,65536))
@@ -125,6 +125,52 @@ def design_fir(config, row, result, *, phase="minimum"):
         if improvement >= config['quality']['improvement_db']:
             return h.tolist()
     return None
+
+
+def select_fir_length(config,row,result,training_error,*,tolerance_db=.05,phase='minimum'):
+    """Re-synthesize lengths independently; choose only on training data."""
+    from copy import deepcopy
+    error=np.atleast_2d(np.asarray(training_error,float))
+    frequency=np.asarray(result['frequency_hz'],float)
+    if error.shape[-1]!=len(frequency) or not np.isfinite(error).all():
+        raise ValueError('FIR学習誤差不正')
+    before=np.sqrt(np.mean(error**2,axis=1))
+    candidates=[];eligible=[]
+    for taps in (1024,2048,4096):
+        candidate_config=deepcopy(config)
+        candidate_config['hat_workflow']['advanced']['fir_taps']=taps
+        record=dict(taps=taps,eligible=False,estimated_partitions=int(np.ceil(taps/1024)))
+        try:
+            coefficients=design_fir(candidate_config,row,result,phase=phase)
+            if coefficients is not None:
+                validate_fir(candidate_config,row,coefficients,result['best_filters'])
+        except ValueError as error:
+            record['reason']=str(error)
+            candidates.append(record)
+            continue
+        if coefficients is None:
+            record['reason']='制約内で改善する係数なし'
+        else:
+            after=np.sqrt(np.mean((error+fir_response(coefficients,frequency))**2,axis=1))
+            improvement=float(np.mean(before-after))
+            record.update(training_before_db=float(before.mean()),training_after_db=float(after.mean()),
+                          training_improvement_db=improvement)
+            if np.min(before-after)>=-.5 and improvement>=config['quality']['improvement_db']:
+                record.update(eligible=True,reason='学習データ改善・独立反復は未評価')
+                eligible.append((record,coefficients))
+            else:
+                record['reason']='学習の改善量または最悪位置制約不足'
+        candidates.append(record)
+    qualified=min(eligible,key=lambda item:item[0]['training_after_db']) if eligible else None
+    if qualified is not None:
+        best=qualified[0]['training_after_db']
+        selected=min((item for item in eligible if item[0]['training_after_db']<=best+tolerance_db),
+                     key=lambda item:item[0]['taps'])
+    else:
+        selected=None
+    return (selected[1] if selected else None, dict(candidates=candidates,
+        selected_taps=selected[0]['taps'] if selected else None,selection_repeat='training',
+        tolerance_db=tolerance_db,validation_pending=True))
 
 
 class TimingQualityError(ValueError):

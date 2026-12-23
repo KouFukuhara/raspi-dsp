@@ -1059,6 +1059,15 @@ $('hat-start').onclick=async()=>{
         if($('hat-layout').value!=='multi'&&$('hat-layout').value!=='single')options.position=$('hat-layout').value;
         options.virtual_design=!$('hat-delay-manual').checked&&!$('hat-peq-manual').checked&&$('hat-cross-mode').value!=='manual';
         if($('hat-baseline-only').checked){options.measurement_only=true;options.virtual_design=true;options.timing=true;options.crossover=false;options.electrical_diagnostics=false;}
+        if($('hat-input-only').checked){
+            if(options.layout!=='multi'||options.measurement_only||options.crossover||!options.virtual_design)throw Error('入力EQ比較は多点・固定クロス・仮想測定を選択してください');
+            options.input_eq_only=true;options.timing=true;
+            if($('hat-input-reuse').checked){
+                const source=$('hat-offline-source').value;
+                if(!source)throw Error('再利用する3地点の基準Aを選択してください');
+                options.input_eq_source=source;options.electrical_diagnostics=false;
+            }
+        }
         if(budget)options.multipoint_budget=budget;
         if($('hat-cross-mode').value==='fixed') options.fixed_crossover_trial={frequency_hz:Number($('hat-cross-frequency').value),family:$('hat-cross-family').value,order:Number($('hat-cross-order').value)};
         if($('hat-cross-mode').value==='manual'&&!options.measurement_only) options.crossover_trial={frequency_hz:Number($('hat-cross-frequency').value),family:$('hat-cross-family').value,order:Number($('hat-cross-order').value)};
@@ -1088,7 +1097,35 @@ function renderOfflinePrediction(report,container=$('hat-offline-results')){
         const row=node('tr');for(const text of [kind.toUpperCase(),Number(mode.score_db).toFixed(2)+' dB',mode.reason])row.append(node('td',text));table.append(row);
     }
     container.append(table);
-    if(report.coherent_search)container.append(node('p','クロスオーバー・位相・遅延：'+report.coherent_search.reason));
+    if(report.coherent_search){
+        const alignment=report.coherent_search;
+        container.append(node('p','クロスオーバー・位相・遅延：'+alignment.reason));
+        const candidate=alignment.selected;
+        if(candidate){
+            const table=node('table');const header=node('tr');
+            for(const label of ['出力','遅延（標本）','トリム（dB）','極性'])header.append(node('th',label));
+            table.append(header);
+            for(const [output,delay] of Object.entries(candidate.delays)){
+                const row=node('tr');
+                for(const value of [output,delay,candidate.trims_db[output],candidate.polarities[output]])row.append(node('td',String(value)));
+                table.append(row);
+            }
+            container.append(table);
+        }
+    }
+    const input=report.input_eq_design;
+    if(input){
+        container.append(node('h4','左右入力EQ'),node('p',input.reason));
+        const plan=input.measurement_plan;
+        if(plan)container.append(node('p','初回 '+plan.initial_state_sweeps+' 本・入力EQ更新 '+plan.input_eq_state_sweeps+' 本/状態・A/B/A2 '+plan.input_eq_aba2_sweeps+' 本（診断等を除く）'));
+        if(input.selected?.validation){
+            const c=input.selected;
+            container.append(node('p','独立反復のL/R目標誤差 '+c.validation_before.target_rms_db.toFixed(2)+' → '+c.validation.target_rms_db.toFixed(2)+' dB（予測）'));
+            for(const [side,eq] of Object.entries(c.input_eq||{})){
+                container.append(node('p',side.toUpperCase()+' · PEQ '+eq.peq.length+' 本 · FIR '+(eq.fir?.length||0)+' taps'));
+            }
+        }
+    }
     for(const [output,quality] of Object.entries(report.excitation_compatibility||{})){
         container.append(node('p',output+' · '+quality.reason+' · 比較可能 '+quality.compatible_bins+' 点'));
     }
@@ -1197,7 +1234,7 @@ $('hat-export-filters').onclick=()=>{
     const {id,report,manifest}=data;
     const outputs=report.selected_filters??Object.fromEntries(report.outputs.map(row=>[row.id,row.best_filters]));
     downloadHatJson({schema_version:1,created_date:manifest.created_date,measurement_id:id,settings_hash:report.settings_hash,outputs,provisional:Boolean(report.provisional),
-        firs:report.selected_firs||{},delay_samples:report.selected_delays||{},crossovers:report.selected_crossovers||{},trim_db:report.selected_trims_db||{},polarity:report.selected_polarities||{}},
+        input_eq:report.selected_input_eq||{},firs:report.selected_firs||{},delay_samples:report.selected_delays||{},crossovers:report.selected_crossovers||{},trim_db:report.selected_trims_db||{},polarity:report.selected_polarities||{}},
         'raspi-drc-filters-'+manifest.created_date+'-'+id.slice(0,8)+'.json');
 };
 async function refreshHatHistory(){
@@ -1275,7 +1312,7 @@ function renderHatResults(report){
     const groups=points.length?points.flatMap(point=>point.groups.map(group=>({...group,name:hatPositionName(point.position)+' · '+group.name}))):report?.combined?.groups||[];
     const initial=(report?.initial_positions||[]).flatMap(point=>point.outputs.map(row=>({...row,name:hatPositionName(point.position)+' · '+row.name+' 初期A'})));
     const rows=[...individual,...groups,...initial];
-    const key=JSON.stringify([rows,report?.multipoint,report?.combined?.accepted,report?.selected_filters,report?.selected_firs,report?.selected_delays,report?.timing,report?.crossover,report?.phase,report?.filter_comparison,report?.multipoint_modes,report?.multipoint_feedback,report?.target_search,report?.pure_fir_comparison,report?.options?.target_name,report?.virtual_design]);
+    const key=JSON.stringify([rows,report?.multipoint,report?.combined?.accepted,report?.selected_filters,report?.selected_input_eq,report?.selected_firs,report?.selected_delays,report?.timing,report?.crossover,report?.phase,report?.filter_comparison,report?.multipoint_modes,report?.multipoint_feedback,report?.target_search,report?.pure_fir_comparison,report?.options?.target_name,report?.virtual_design]);
     if(key===hatResultKey)return;
     hatResultKey=key;
     const results=$('hat-results');results.replaceChildren();
@@ -1367,6 +1404,12 @@ function renderHatResults(report){
         results.prepend(summary);
     }
     if(report?.selected_filters)results.prepend(node('p','最終候補 · PEQ '+Object.values(report.selected_filters).reduce((n,f)=>n+f.length,0)+'本 · FIR '+Object.keys(report.selected_firs||{}).length+'出力 · 時間差補正 '+Object.values(report.selected_delays||{}).filter(v=>v>0).length+'出力'));
+    if(report?.selected_input_eq){
+        for(const [side,eq] of Object.entries(report.selected_input_eq)){
+            const bands=eq.peq.map(p=>p.frequency_hz+' Hz / '+p.gain_db+' dB / Q '+p.q).join(' · ');
+            results.prepend(node('p','入力 '+side.toUpperCase()+' · PEQ '+(bands||'なし')+' · FIR '+(eq.fir?.length||0)+' taps'));
+        }
+    }
     if(report?.target_search?.length){
         const recommendation=report.target_search[0],block=node('article');
         block.append(node('h3','ターゲット曲線の探索'),node('p','候補 低域 '+recommendation.low_db+' dB / 高域 '+recommendation.high_db+' dB · 実測残差 '+recommendation.error_db.toFixed(2)+' dB'));
@@ -1449,7 +1492,7 @@ async function hatPoll(){
         $('hat-engine-confirm-row').hidden=true;
         const multipoint=$('hat-layout').value==='multi';
         $('hat-timing').checked=combinedEnabled; $('hat-diagnostic-optimization').checked=true;
-        for(const id of ['hat-layout','hat-baseline-only','hat-snr-mode','hat-target','hat-options-refresh','hat-engine-confirm'])$(id).disabled=hatRunning||busy;
+        for(const id of ['hat-layout','hat-baseline-only','hat-input-only','hat-input-reuse','hat-snr-mode','hat-target','hat-options-refresh','hat-engine-confirm'])$(id).disabled=hatRunning||busy;
         $('hat-target-modifiers').querySelectorAll('input').forEach(input=>{input.disabled=hatRunning||busy;});
         $('hat-filter-mode').disabled=hatRunning||busy||!hatOptions?.advanced;
         $('hat-cross-mode').disabled=hatRunning||busy||!hatOptions?.crossover;
@@ -1461,7 +1504,7 @@ async function hatPoll(){
         $('hat-peq-manual').disabled=hatRunning||busy;
         $('hat-design-load').disabled=hatRunning||busy||!displayed?.report?.complete;
         $('hat-design-rows').querySelectorAll('input,select').forEach(input=>{input.disabled=hatRunning||busy;});
-        $('hat-slot-save').disabled=hatRunning||busy||!displayed?.report?.complete||displayed?.report?.diagnostic_only===true||displayed?.report?.measurement_only===true;
+        $('hat-slot-save').disabled=hatRunning||busy||!displayed?.manifest||!displayed?.report?.complete||displayed?.report?.diagnostic_only===true||displayed?.report?.measurement_only===true;
         $('hat-slots').querySelectorAll('button').forEach(button=>{button.disabled=hatRunning||busy||Boolean(hatPending)||liveState?.muted!==true||button.dataset.empty==='true';});
 
         $('hat-timing').disabled=hatRunning||busy||!combinedEnabled||!hatOptions?.advanced;

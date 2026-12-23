@@ -42,6 +42,17 @@ def render(report, run_id, created_date=''):
             prediction_html+='<tr>'+''.join('<td>'+escape(str(v))+'</td>' for v in
                 (name,f"{mode['score_db']:.2f} dB",mode['reason']))+'</tr>'
         prediction_html+='</table><p>'+escape(prediction.get('coherent_search',{}).get('reason',''))+'</p>'
+        input_eq=prediction.get('input_eq_design',{})
+        if input_eq:
+            prediction_html+='<h3>左右入力EQ</h3><p>'+escape(input_eq['reason'])+'</p>'
+            plan=input_eq.get('measurement_plan',{})
+            if plan:
+                prediction_html+=f"<p>初回 {plan['initial_state_sweeps']} 本、入力EQ更新 {plan['input_eq_state_sweeps']} 本/状態、A/B/A2 {plan['input_eq_aba2_sweeps']} 本（追加診断等を除く）</p>"
+            selected_input=input_eq.get('selected',{})
+            if selected_input.get('validation'):
+                before=selected_input['validation_before']['target_rms_db']
+                after=selected_input['validation']['target_rms_db']
+                prediction_html+=f'<p>独立反復の予測誤差 {before:.2f} → {after:.2f} dB</p>'
         for output,quality in prediction.get('excitation_compatibility',{}).items():
             prediction_html+='<p>'+escape(f"{output} · {quality['reason']} · 比較可能 {quality['compatible_bins']} 点")+'</p>'
     table = ['<tr><th>出力</th><th>PEQ</th><th>FIR</th><th>遅延</th><th>クロスオーバー</th></tr>']
@@ -51,6 +62,10 @@ def render(report, run_id, created_date=''):
         delay = report.get('selected_delays', {}).get(output,0)*1000/48000
         crossover = report.get('selected_crossovers', {}).get(output,[])
         table.append('<tr>'+''.join('<td>'+escape(str(v))+'</td>' for v in (output,peq,fir,f'{delay:.2f} ms',crossover))+'</tr>')
+    for side,eq in report.get('selected_input_eq',{}).items():
+        peq=' / '.join(f"{f['frequency_hz']} Hz {f['gain_db']} dB Q {f['q']}" for f in eq.get('peq',[])) or '—'
+        table.append('<tr>'+''.join('<td>'+escape(str(v))+'</td>' for v in
+            ('入力 '+side.upper(),peq,len(eq.get('fir') or []),'—','—'))+'</tr>')
     curves = []
     for name,row in rows:
         if not row.get('frequency_hz'):

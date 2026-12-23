@@ -93,12 +93,40 @@ def impulse_l1_bound(sos, fir=None):
     return bound
 
 
+def routing_step(native):
+    return next(step for step in native['pipeline'] if step['type']=='Mixer' and step['name']=='routing')
+
+
+def input_steps(native):
+    """Physical capture filters before the logical output routing mixer."""
+    index=native['pipeline'].index(routing_step(native))
+    return native['pipeline'][:index]
+
+
+def output_step(native, channel):
+    index=native['pipeline'].index(routing_step(native))
+    return next(step for step in native['pipeline'][index+1:]
+                if step['type']=='Filter' and step['channels']==[channel])
+
+
+def rebind_inputs(native, channel_map, count):
+    """Rebind logical stereo to new capture channels without moving its EQ."""
+    routing=native['mixers']['routing']
+    routing['channels']['in']=count
+    for mapping in routing['mapping']:
+        for source in mapping['sources']:
+            source['channel']=channel_map[source['channel']]
+    for step in input_steps(native):
+        if step['type']!='Filter':
+            raise ValueError('通常再生の入力段が不正です')
+        step['channels']=[channel_map[ch] for ch in step['channels']]
+
 def protected_preview(config, capture, playback, chunksize=1024, measurement_output=None, filters=None, firs=None, delays=None,
-                      *, limit_playback_input=False, profile_date=None):
+                      *, limit_playback_input=False, profile_date=None, input_eq=None):
     """Compile a protected baseline or an isolated stereo measurement route."""
     validate(config)
     result = muted_preview(config, capture, playback, chunksize)
-    if limit_playback_input and (measurement_output is not None or filters or firs or delays):
+    if limit_playback_input and (measurement_output is not None or filters or firs or delays or input_eq):
         raise ValueError('入力ピーク制限は補正前の音楽再生専用です')
     mode = 'protected_playback' if limit_playback_input else 'protected_baseline'
     created_date = (profile_date or date.today()).isoformat()
@@ -118,7 +146,11 @@ def protected_preview(config, capture, playback, chunksize=1024, measurement_out
     if firs or delays:
         from .advanced import validate_options, validate_fir
         validate_options(config)
-    if any(filters.values()) or firs or delays:
+    from .input_design import validate_input_eq, sos_for_peq, SIDES
+    input_eq=validate_input_eq(config,input_eq,filters,firs)
+    if measurement_output is not None and input_eq:
+        raise ValueError('個別枝の測定では入力EQを固定・除外してください')
+    if any(filters.values()) or firs or delays or input_eq:
         mode = 'protected_peq'
     channels = capture_channels(config)
     input_indices = [0,1] if config['source'] == 'airplay' else [ch-1 for ch in (config['input_channels'] or [])]
@@ -143,6 +175,27 @@ def protected_preview(config, capture, playback, chunksize=1024, measurement_out
                     mode=mode, source=config['source'] if measurement_output is None else 'measurement',
                     sample_rate=config['sample_rate'], capture_channels=channels,
                     physical_outputs=config['physical_outputs'], outputs=[])
+    input_bounds=np.ones(2)
+    if input_eq:
+        for side, eq in input_eq.items():
+            i=SIDES.index(side)
+            sos=sos_for_peq(eq['peq'],config['sample_rate'])
+            names=[]
+            for n,peak in enumerate(eq['peq']):
+                b0,b1,b2,a0,a1,a2=map(float,sos[n])
+                name=f'input_{side}_peq_{n+1}_{created_date}'
+                result['filters'][name]=dict(type='Biquad',parameters=dict(type='Free',b0=b0/a0,b1=b1/a0,
+                      b2=b2/a0,a1=a1/a0,a2=a2/a0))
+                names.append(name)
+            if eq['fir'] is not None:
+                name=f'input_{side}_fir_{created_date}'
+                result['filters'][name]=dict(type='Conv',parameters=dict(type='Values',values=eq['fir']))
+                names.append(name)
+            result['pipeline'].insert(0,dict(type='Filter',channels=[input_indices[i]],names=names))
+            input_bounds[i]=impulse_l1_bound(sos,eq['fir'])
+        manifest['input_eq']=input_eq
+        manifest['input_eq_l1_bounds']=input_bounds.tolist()
+        manifest['input_eq_hash']=fingerprint(input_eq)
     if measurement_output is not None:
         manifest['measurement_output'] = measurement_output
         manifest['measurement_input_channel'] = 1
@@ -194,9 +247,9 @@ def protected_preview(config, capture, playback, chunksize=1024, measurement_out
             cap = row['cap_dbfs']
             if measurement_output is not None and row.get('measurement_max_dbfs') is not None:
                 cap = min(cap, row['measurement_max_dbfs'])
-            route_norm = sum(abs(value) for value in route)
+            route_norm = float(np.dot(np.abs(route),input_bounds))
             # Keep an extra 1 dB margin, and constrain the final filter separately.
-            normal_route_norm = sum(abs(value) for value in row['route'])
+            normal_route_norm = float(np.dot(np.abs(row['route']),input_bounds))
             gain = float(cap-1-20*np.log10(max(1., bound*max(route_norm, normal_route_norm))))
             mapping[index] = dict(dest=index, mute=False, sources=[
                 dict(channel=input_index, gain=abs(value), inverted=value<0, scale='linear')
@@ -237,6 +290,7 @@ def protected_preview(config, capture, playback, chunksize=1024, measurement_out
             result['pipeline'].append(dict(type='Filter', channels=[index], names=names))
             details.update(muted=False, route=route, protection_hz=row['protection_hz'], order=row['order'],
                            cap_dbfs=cap, headroom_gain_db=gain, impulse_l1_bound=bound,
+                           routed_input_l1_bound=route_norm,
                            protection_response_hz=frequencies, protection_response_db=response_db,
                            peq=peq, combined_response_db=(20*np.log10(np.maximum(np.abs(combined), 1e-15))).tolist(),
                            predicted_peak_bound_dbfs=peak_bound_dbfs)
@@ -263,7 +317,7 @@ def protected_preview(config, capture, playback, chunksize=1024, measurement_out
                      for row in enabled)
         for row in enabled:
             index = row['physical_channel']-1
-            step = next(step for step in result['pipeline'] if step.get('channels') == [index])
+            step = output_step(result,index)
             parameters = result['filters'][step['names'][0]]['parameters']
             if limit_playback_input:
                 row['required_input_limit_dbfs'] = row['input_limit_dbfs']
@@ -280,8 +334,8 @@ def protected_preview(config, capture, playback, chunksize=1024, measurement_out
         # Only the selected output survives in the isolated native route.
         selected = next(row for row in enabled if row['id'] == measurement_output)
         index = selected['physical_channel']-1
-        step = next(step for step in result['pipeline'] if step.get('channels') == [index])
-        result['pipeline'] = [result['pipeline'][0], step]
+        step = output_step(result,index)
+        result['pipeline'] = [routing_step(result), step]
         result['filters'] = {name: result['filters'][name] for name in step['names']}
         for row in enabled:
             if row is not selected:

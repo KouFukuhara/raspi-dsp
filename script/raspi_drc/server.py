@@ -159,8 +159,9 @@ def live_dsp():
         pipeline = config.get('pipeline') or []
         filters = config.get('filters') or {}
         output_routes = []
-        if pipeline and pipeline[0]['type'] == 'Mixer' and not pipeline[0].get('bypassed'):
-            mixer = config['mixers'][pipeline[0]['name']]
+        routing=next((step for step in pipeline if step['type']=='Mixer' and step['name'] in ('routing','silence')),None)
+        if routing is not None and not routing.get('bypassed'):
+            mixer = config['mixers'][routing['name']]
             active_inputs = sorted({source['channel']+1 for row in mixer['mapping'] if not row.get('mute')
                                     for source in row['sources'] if not source.get('mute')})
             output_routes = [dict(channel=row['dest']+1, sources=row['sources'],
@@ -989,7 +990,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError('ターゲット設定が変更されました。再確認してください')
                     target = hat_target_selection(options.get('targets', [options.get('target', 'standard')]), available)
                     mode = options.get('snr_mode',config['quality']['snr_mode'])
-                    if mode not in ('quiet','engine_running') or any(type(options.get(key,False)) is not bool for key in ('fir','fir_only','timing','crossover','compare_filters','diagnostic_optimization','electrical_diagnostics','virtual_design','measurement_only')) or options.get('fir_only') and not options.get('fir'):
+                    if mode not in ('quiet','engine_running') or any(type(options.get(key,False)) is not bool for key in ('fir','fir_only','timing','crossover','compare_filters','diagnostic_optimization','electrical_diagnostics','virtual_design','measurement_only','input_eq_only')) or options.get('fir_only') and not options.get('fir'):
                         raise ValueError('測定・高度補正条件不正')
                     if (options.get('fir') or options.get('timing')) and not available['advanced']:
                         raise ValueError('高度補正設定がありません')
@@ -1046,6 +1047,16 @@ class Handler(BaseHTTPRequestHandler):
 
                     if raw_options.get('position') is not None:
                         options['position']=raw_options['position']
+                    if raw_options.get('input_eq_only'):
+                        if layout!='multi' or not raw_options.get('virtual_design') or not options['timing'] or options.get('crossover') or raw_options.get('measurement_only'):
+                            raise ValueError('入力EQ反復は固定クロスの3地点測定に限定します')
+                        options['input_eq_only']=True
+                        source=raw_options.get('input_eq_source')
+                        if source is not None:
+                            hat_profile.directory(source)
+                            options['input_eq_source']=source
+                    elif raw_options.get('input_eq_source') is not None:
+                        raise ValueError('入力EQ基準の指定条件不正')
                     if raw_options.get('measurement_only'):
                         if not raw_options.get('virtual_design') or not options['timing'] or diagnostic_request is not None:
                             raise ValueError('基準測定専用モードの条件不正')

@@ -4,7 +4,7 @@ from copy import deepcopy
 import numpy as np
 from scipy.signal import butter, sosfilt, sosfreqz, fftconvolve
 
-from .camilla import configure_measurement_capture, impulse_l1_bound, protected_preview
+from .camilla import configure_measurement_capture, impulse_l1_bound, protected_preview, routing_step, output_step, input_steps
 from .measurement import ranges
 from .model import fingerprint
 from .numerics import core
@@ -13,7 +13,7 @@ from .filters import signal_sos, validate_filters
 from .usb_level_check import require
 
 
-def groups(rows, selected):
+def groups(rows, selected, *, input_side=False):
     """Preserve the signed normal routing weights for L, R and correlated L+R."""
     result = []
     seen = set()
@@ -22,18 +22,19 @@ def groups(rows, selected):
             continue
         weights = {row['id']: (sum(row['route']) if name == 'all' else row['route'][0 if name == 'left' else 1])
                    for row in rows}
-        weights = {output: value for output, value in weights.items() if value}
+        weights = {row['id']:weights[row['id']] for row in rows
+                   if weights[row['id']] or (input_side and name=='all' and any(row['route']))}
         key = tuple(weights.items())
-        if weights and key not in seen:
+        if weights and (input_side or key not in seen):
             result.append((name, weights))
             seen.add(key)
     return result
 
 
-def matched_playback(config, capture, playback, filters, firs=None, delays=None, *, profile_date=None, candidate_config=None, baseline_delays=None):
+def matched_playback(config, capture, playback, filters, firs=None, delays=None, *, profile_date=None, candidate_config=None, baseline_delays=None, input_eq=None, baseline_input_eq=None):
     """Use common conservative headroom across every active output and both paths."""
-    a, am = protected_preview(config, capture, playback, delays=baseline_delays, profile_date=profile_date)
-    b, bm = protected_preview(candidate_config or config, capture, playback, filters=filters, firs=firs, delays=delays, profile_date=profile_date)
+    a, am = protected_preview(config, capture, playback, delays=baseline_delays, profile_date=profile_date,input_eq=baseline_input_eq)
+    b, bm = protected_preview(candidate_config or config, capture, playback, filters=filters, firs=firs, delays=delays, profile_date=profile_date,input_eq=input_eq)
     return match_playback_paths([(a, am), (b, bm)])
 
 
@@ -48,8 +49,7 @@ def match_playback_paths(paths):
         for details in manifest['outputs']:
             if details['muted']:
                 continue
-            step = next(step for step in native['pipeline'] if step['type'] == 'Filter'
-                        and step['channels'] == [details['physical_channel']-1])
+            step = output_step(native,details['physical_channel']-1)
             filt = native['filters'][step['names'][0]]
             require(filt['type'] == 'Gain' and np.isclose(filt['parameters']['gain'], details['headroom_gain_db'], rtol=0, atol=1e-8),
                     '出力ゲイン構成不正')
@@ -65,12 +65,11 @@ def unity_playback(candidate, manifest):
     """Replace fixed measurement attenuation with an equivalent peak bound for music."""
     candidate, manifest = deepcopy(candidate), deepcopy(manifest)
     active = [row for row in manifest['outputs'] if not row['muted']]
-    threshold = min(row['headroom_gain_db'] + 20*np.log10(sum(abs(weight) for weight in row['route']))
+    threshold = min(row['headroom_gain_db'] + 20*np.log10(row.get('routed_input_l1_bound',sum(abs(weight) for weight in row['route'])))
                     for row in active)
     threshold = float(min(0., threshold))
     for row in active:
-        step = next(step for step in candidate['pipeline'] if step['type'] == 'Filter'
-                    and step['channels'] == [row['physical_channel']-1])
+        step = output_step(candidate,row['physical_channel']-1)
         old = step['names'][0]
         gain = candidate['filters'][old]
         require(gain['type'] == 'Gain' and gain['parameters']['gain'] == row['headroom_gain_db'],
@@ -80,7 +79,7 @@ def unity_playback(candidate, manifest):
         candidate['filters'].pop(old)
         candidate['filters'][new] = dict(type='Limiter', parameters=dict(clip_limit=threshold, soft_clip=False))
         step['names'][0] = new
-        peak_bound = float(20*np.log10(row['impulse_l1_bound'] * min(10**(threshold/20), sum(abs(weight) for weight in row['route']))))
+        peak_bound = float(20*np.log10(row['impulse_l1_bound'] * min(10**(threshold/20), row.get('routed_input_l1_bound',sum(abs(weight) for weight in row['route'])))))
         require(peak_bound <= row['predicted_peak_bound_dbfs']+1e-8 and peak_bound <= row['cap_dbfs'],
                 '常用再生の最大ピーク余裕不足')
         row.update(measurement_headroom_gain_db=row['headroom_gain_db'], headroom_gain_db=0.,
@@ -90,7 +89,7 @@ def unity_playback(candidate, manifest):
 
 
 def measurement_pair(config, playback_pair, weights, rows, confirmed_peaks, *, use_sweep_peak=False,
-                     use_approved_cap=False):
+                     use_approved_cap=False, group_name=None):
     """Measure the matched normal paths through a dedicated protected mono input.
 
     The group cap accounts for the number of simultaneous outputs. Individual
@@ -99,6 +98,11 @@ def measurement_pair(config, playback_pair, weights, rows, confirmed_peaks, *, u
     preserves relative speaker gains and is identical for A and B.
     """
     hw = config['hat_workflow']
+    stereo_input=any(manifest.get('input_eq') for _,manifest in playback_pair)
+    if stereo_input:
+        require(group_name in ('all','left','right'),'入力EQ測定にはL/R/同時の指定が必要です')
+        expected=dict(groups(rows,[group_name],input_side=True)).get(group_name)
+        require(weights==expected,'入力EQ測定の左右割当不一致')
     active = [row for row in rows if row['id'] in weights]
     reduction = 20*np.log10(len(active))
     for row in active:
@@ -118,12 +122,12 @@ def measurement_pair(config, playback_pair, weights, rows, confirmed_peaks, *, u
     measurement_hz = [min(row['measurement_hz'][0] for row in active),
                       max(row['measurement_hz'][1] for row in active)]
     waveforms = []
-    if use_sweep_peak:
+    if use_sweep_peak and not stereo_input:
         lo, hi = measurement_hz
         tone = core.sweep(lo, hi, hw['signal_seconds'], 0, .15)
         waveforms = [np.pad(tone, (core.FS//4, core.FS//4)),
                      core.make_signal(lo, hi, config['measurement']['duration_s'], 0)[0]]
-    from .measurement_model import electrical_response, compare_electrical_paths
+    from .measurement_model import electrical_response, compare_electrical_paths, _filter_response
     playback_pair = match_playback_paths(playback_pair)
     routes = []
     bounds = []
@@ -138,14 +142,36 @@ def measurement_pair(config, playback_pair, weights, rows, confirmed_peaks, *, u
         mixer['channels']['in'] = 2
         for mapping in mixer['mapping']:
             mapping.update(mute=True, sources=[])
-        steps = [route['pipeline'][0]]
+        normal_inputs = [0,1] if manifest['source']=='airplay' else [ch-1 for ch in config['input_channels']]
+        routing = routing_step(route)
+        if stereo_input:
+            enabled_sides=[group_name in ('all','left'),group_name in ('all','right')]
+            prefix=input_steps(route)
+            for step in prefix:
+                require(step['type']=='Filter','入力EQの前段構成不正')
+                step['channels']=[normal_inputs.index(ch) for ch in step['channels']]
+            route['mixers']['measurement_stereo']=dict(channels={'in':2,'out':2},
+                mapping=[dict(dest=i,mute=not enabled,sources=[dict(channel=0,gain=1.,scale='linear')] if enabled else [])
+                         for i,enabled in enumerate(enabled_sides)])
+            steps=[dict(type='Mixer',name='measurement_stereo'),*prefix,routing]
+        else:
+            steps=[routing]
         output_records = []
         for row in active:
             index = row['physical_channel']-1
             coefficient = weights[row['id']]
-            mixer['mapping'][index] = dict(dest=index, mute=False, sources=[
-                dict(channel=0, gain=abs(coefficient), inverted=coefficient<0, scale='linear')])
-            step = next(step for step in route['pipeline'] if step['type'] == 'Filter' and step['channels'] == [index])
+            if stereo_input:
+                source_weights=manifest['outputs'][index]['route']
+                mixer['mapping'][index]=dict(dest=index,mute=False,sources=[
+                    dict(channel=i,gain=abs(value),inverted=value<0,scale='linear')
+                    for i,value in enumerate(source_weights) if value])
+                input_norm=sum(abs(value)*bound for value,bound,enabled in
+                    zip(source_weights,manifest.get('input_eq_l1_bounds',[1.,1.]),enabled_sides) if enabled)
+            else:
+                mixer['mapping'][index] = dict(dest=index, mute=False, sources=[
+                    dict(channel=0, gain=abs(coefficient), inverted=coefficient<0, scale='linear')])
+                input_norm=abs(coefficient)
+            step = output_step(route,index)
             gain = route['filters'][step['names'][0]]['parameters']['gain']
             limiter = route['filters'][step['names'][-1]]
             require(limiter['type'] == 'Limiter', '最終リミッター構成不正')
@@ -184,20 +210,32 @@ def measurement_pair(config, playback_pair, weights, rows, confirmed_peaks, *, u
                 bound = peak
             else:
                 bound = impulse_l1_bound(sos, fir)
-            peak_bound = gain+20*np.log10(bound*abs(coefficient))
+            peak_bound = gain+20*np.log10(max(1e-15,bound*input_norm))
             bounds.append(peak_bound)
             # Confirm the normal signed routing from the serialized pipeline.
             normal_details = manifest['outputs'][index]
-            normal_inputs = [0,1] if manifest['source']=='airplay' else [ch-1 for ch in config['input_channels']]
             expected_stage = electrical_response(normal,index+1)
+            sides=[]
             for input_index in range(normal['devices']['capture']['channels']):
                 coefficient_expected = sum(value for idx,value in zip(normal_inputs,normal_details['route']) if idx==input_index)
-                check = compare_electrical_paths(electrical_response(normal,index+1,input_channel=input_index+1),
-                                                 expected_stage*coefficient_expected)
+                before_mix=np.ones(len(core.GRID),complex)
+                for prefix in input_steps(normal):
+                    if input_index in prefix['channels']:
+                        before_mix*=_filter_response(normal,prefix['names'],core.GRID)
+                expected=expected_stage*coefficient_expected*before_mix
+                check = compare_electrical_paths(electrical_response(normal,index+1,input_channel=input_index+1),expected)
                 require(check['accepted'], '通常再生と出力割当・電気応答不一致')
             guard_response = sosfreqz(extra,worN=core.GRID,fs=config['sample_rate'])[1] if len(extra) else 1.
-            comparison = compare_electrical_paths(electrical_response(route,index+1,input_channel=1),
-                                                 expected_stage*coefficient*guard_response)
+            if stereo_input:
+                expected=sum((electrical_response(normal,index+1,input_channel=ch+1) for ch,enabled in
+                              zip(normal_inputs,enabled_sides) if enabled),np.zeros(len(core.GRID),complex))
+                # Evaluate the complete candidate route including the split mixer.
+                comparison_route={**route,'pipeline':[*steps,step]}
+                comparison=compare_electrical_paths(electrical_response(comparison_route,index+1,input_channel=1),
+                                                    expected*guard_response)
+            else:
+                comparison = compare_electrical_paths(electrical_response(route,index+1,input_channel=1),
+                                                     expected_stage*coefficient*guard_response)
             require(comparison['accepted'], '合成測定と通常再生の電気応答不一致')
             output_records.append(dict(id=row['id'], physical_channel=index+1,
                                        input_coefficient=coefficient, headroom_gain_db=gain, comparison=comparison,
@@ -205,7 +243,7 @@ def measurement_pair(config, playback_pair, weights, rows, confirmed_peaks, *, u
                                        peak_bound_before_group_dbfs=float(peak_bound)))
             steps.append(step)
         route['pipeline'] = steps
-        names = {name for step in steps[1:] for name in step['names']}
+        names = {name for step in steps if step['type']=='Filter' for name in step['names']}
         route['filters'] = {name: filt for name, filt in route['filters'].items() if name in names}
         routes.append(route)
         path_records.append(dict(normal_configuration_hash=manifest['configuration_hash'],
@@ -214,7 +252,8 @@ def measurement_pair(config, playback_pair, weights, rows, confirmed_peaks, *, u
     # A tiny reserve covers rounding in the independently predicted peak.
     attenuation = float(min(0., cap-3-max(bounds)-(0.05 if waveforms else 0.)))
     for route in routes:
-        for step in route['pipeline'][1:]:
+        for row in active:
+            step=output_step(route,row['physical_channel']-1)
             route['filters'][step['names'][0]]['parameters']['gain'] += attenuation
     for route, record in zip(routes, path_records):
         record['measurement_configuration_hash'] = fingerprint(route)
@@ -222,7 +261,7 @@ def measurement_pair(config, playback_pair, weights, rows, confirmed_peaks, *, u
         for output in record['outputs']:
             output['predicted_peak_bound_dbfs'] = output['peak_bound_before_group_dbfs']+attenuation
     return routes, dict(cap_dbfs=cap, initial_dbfs=initial, attenuation_db=attenuation,
-                        path_records=path_records,
+                        path_records=path_records, input_side_eq=stereo_input, group_name=group_name,
                         level_ceiling_method='approved' if use_approved_cap else 'confirmed',
                         guarded_outputs=guarded, measurement_hz=measurement_hz,
                         peak_bound_method='sweep' if waveforms else 'impulse_l1')
@@ -297,8 +336,17 @@ def stereo_balance(results, config):
     before, after, restored = differences
     drift = core.rms(before-restored)
     improvement = core.rms(before)-core.rms(after)
+    level_band=(grid>=500)&(grid<=2000)
+    level_metrics=dict()
+    if level_band.any():
+        level_metrics=dict(level_before_db=float(np.mean(before[level_band])),
+                           level_after_db=float(np.mean(after[level_band])),
+                           level_restored_db=float(np.mean(restored[level_band])),
+                           level_bins=int(level_band.sum()),
+                           shape_before_db=core.rms(before-before.mean()),
+                           shape_after_db=core.rms(after-after.mean()))
     return dict(before_db=core.rms(before), after_db=core.rms(after), improvement_db=improvement,
-                baseline_drift_db=drift, accepted=(drift <= config['quality']['baseline_rms_db']
+                **level_metrics, baseline_drift_db=drift, accepted=(drift <= config['quality']['baseline_rms_db']
                     and improvement >= -max(drift, config['quality']['improvement_db'])),
                 frequency_hz=grid.tolist())
 

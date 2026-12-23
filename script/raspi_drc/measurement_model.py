@@ -60,7 +60,8 @@ def electrical_response(native, physical_channel, frequencies=core.GRID, *, inpu
     frequencies = np.asarray(frequencies, dtype=float)
     channel = physical_channel - 1
     if input_channel is None:
-        step = next(s for s in native['pipeline'] if s['type'] == 'Filter' and s['channels'] == [channel])
+        from .camilla import output_step
+        step = output_step(native,channel)
         return _filter_response(native, step['names'], frequencies)
     count = native['devices']['capture']['channels']
     if not 1 <= input_channel <= count:
@@ -91,6 +92,46 @@ def electrical_response(native, physical_channel, frequencies=core.GRID, *, inpu
     if not 0 <= channel < len(responses):
         raise ValueError('経路の出力チャンネル不正')
     return responses[channel]
+
+
+def render_linear(native, frames):
+    """Sample-domain counterpart of electrical_response for measurement peak prediction."""
+    from scipy.signal import lfilter, fftconvolve
+    signal=np.asarray(frames,float).copy()
+    if signal.ndim!=2 or signal.shape[1]!=native['devices']['capture']['channels']:
+        raise ValueError('測定波形の入力数不正')
+    for step in native['pipeline']:
+        if step.get('bypassed'):
+            continue
+        if step['type']=='Mixer':
+            mixer=native['mixers'][step['name']]
+            output=np.zeros((len(signal),mixer['channels']['out']))
+            for mapping in mixer['mapping']:
+                if mapping.get('mute'):continue
+                for source in mapping['sources']:
+                    if source.get('mute'):continue
+                    gain=source['gain'] if source.get('scale','dB')=='linear' else 10**(source['gain']/20)
+                    output[:,mapping['dest']]+=signal[:,source['channel']]*gain*(-1 if source.get('inverted') else 1)
+            signal=output
+        elif step['type']=='Filter':
+            for channel in step['channels']:
+                x=signal[:,channel]
+                for name in step['names']:
+                    filt=native['filters'][name];p=filt['parameters']
+                    if filt['type']=='Gain':
+                        x=x*10**(p['gain']/20)*(-1 if p.get('inverted') else 1)
+                    elif filt['type']=='Biquad' and p['type']=='Free':
+                        x=lfilter([p['b0'],p['b1'],p['b2']],[1,p['a1'],p['a2']],x)
+                    elif filt['type']=='Conv' and p['type']=='Values':
+                        x=fftconvolve(x,p['values'])[:len(x)]
+                    elif filt['type']=='Delay' and p['unit']=='samples' and not p.get('subsample'):
+                        x=np.pad(x,(round(p['delay']),0))[:len(x)]
+                    elif filt['type']!='Limiter':
+                        raise ValueError('測定波形のDSP経路不正')
+                signal[:,channel]=x
+        else:
+            raise ValueError('測定波形のDSP経路不正')
+    return signal
 
 
 def compare_electrical_paths(actual, expected, *, magnitude_tolerance_db=.01,
@@ -371,6 +412,8 @@ def validate_coherent_model(directory, config, positions):
             gains=[]
             for step in native['pipeline']:
                 if step['type']=='Filter':
+                    if step in native['pipeline'][:native['pipeline'].index(next(s for s in native['pipeline'] if s.get('name')=='routing'))]:
+                        continue
                     stage=native['filters'][step['names'][0]]
                     if stage['type']=='Gain':
                         gains.append(stage['parameters']['gain'])
@@ -382,23 +425,40 @@ def validate_coherent_model(directory, config, positions):
             electrical=np.asarray([electrical_response(native,rows[j]['physical_channel'],input_channel=1) for j in active])
             predicted=np.sum(transfer[active]*electrical[:,None,:],axis=0)
             band=np.logical_and.reduce([phase_masks[j] for j in active])
-            errors=[]; measured_repeats=[]
+            errors=[]; measured_repeats=[]; observed_masks=[]
+            group_phase=np.ones(len(core.GRID),dtype=bool)
             for repeat in range(config['measurement']['repeats']):
                 try:
                     path,_=_repeat(group,repeat+1)
                 except ValueError:
                     band[:]=False;break
-                measured,valid,_,_=_load_repeat(path)
+                measured,valid,measured_transfer,measured_phase=_load_repeat(path)
+                observed_masks.append(valid)
+                independent=group/f'phase-A-{repeat+1}.npz'
+                phase_path=independent if independent.is_file() else path
+                if independent.is_file():
+                    phase_magnitude,phase_valid,measured_transfer,measured_phase=_load_repeat(independent)
+                    measured_phase &= phase_valid & (abs(phase_magnitude-measured)<=min(3.,config['quality']['repeat_p95_db']))
+                with np.load(phase_path,allow_pickle=False) as recorded:
+                    same_reference=('reference_id' in recorded and str(recorded['reference_id'])==reference and
+                                    'phase_reference' in recorded and str(recorded['phase_reference'])=='common_reference')
+                    if independent.is_file():
+                        same_reference &= ('group_configuration_hash' in recorded and
+                                           str(recorded['group_configuration_hash'])==fingerprint(native))
+                phase_difference=np.angle(predicted[repeat]*np.conj(measured_transfer),deg=True)
+                group_phase &= measured_phase & same_reference & (abs(phase_difference)<=15)
                 error=core.db(predicted[repeat])-measured
-                band &= valid & (abs(error)<=config['quality']['repeat_p95_db'])
+                band &= valid & (abs(error)<=min(3.,config['quality']['repeat_p95_db']))
                 errors.append(error); measured_repeats.append(measured)
             band=combined.trim_band(band)
             if not band.any() or not errors:
                 continue
             rms=float(core.rms(np.asarray(errors)[:,band]))
-            if rms>config['quality']['repeat_rms_db']:
+            if rms>min(1.5,config['quality']['repeat_rms_db']):
                 continue
             result[(position,name)]=dict(transfer=transfer,active=active,electrical=electrical,
                 valid=band,predicted=predicted,measured=np.asarray(measured_repeats),reference=reference,validation_rms_db=rms,
-                valid_ranges_hz=ranges(band))
+                valid_ranges_hz=ranges(band),measured_valid=np.asarray(observed_masks),
+                phase_verified=group_phase&band,phase_verified_ranges_hz=ranges(group_phase&band),
+                amplitude_verified=True,independent_phase_verified=bool(np.any(group_phase&band)))
     return result

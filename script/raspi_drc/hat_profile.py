@@ -144,6 +144,19 @@ def measured_candidate(destination, config):
     require({row['id']:row['trim_db'] for row in manifest['outputs'] if row.get('trim_db')} == report.get('selected_trims_db',{}) and
             {row['id']:row['polarity'] for row in manifest['outputs'] if row.get('polarity',1)!=1} == report.get('selected_polarities',{}),
             '選択ゲイン・極性の完全性不良')
+    input_eq=manifest.get('input_eq',{})
+    if input_eq:
+        comparison=report.get('input_eq_comparison',{})
+        require(report.get('selected_input_eq')==input_eq and manifest.get('input_eq_hash')==fingerprint(input_eq)
+                and report.get('input_eq_adoption_allowed') is True and comparison.get('complete') is True
+                and comparison.get('accepted') is True and len(comparison.get('points',[]))==3,
+                '入力EQの独立3地点検証または完全性不足')
+        if report.get('options',{}).get('diagnostic_optimization'):
+            require(report.get('input_eq_diagnostics_verified') is True and all(
+                {g.get('id') for g in point.get('groups',[])}=={'left','right','all'} and all(
+                    g.get('input_eq_diagnostics',{}).get(stage,{}).get('accepted') is True
+                    for g in point['groups'] for stage in ('A','B'))
+                for point in comparison['points']),'入力EQ候補の歪み・音量別検証不足')
     selected_firs = report.get('selected_firs', {})
     selected_delays = report.get('selected_delays', {})
     if report.get('options',{}).get('diagnostic_optimization'):
@@ -496,12 +509,8 @@ def switch_input(previous, selected, client_factory=CamillaControl):
             channel_map = dict(zip(old_indices, new_indices))
             target['devices']['capture'] = device['capture']
             target['devices']['enable_rate_adjust'] = device['enable_rate_adjust']
-            mixer = target['mixers'][target['pipeline'][0]['name']]
-            mixer['channels']['in'] = device['capture']['channels']
-            for route in mixer['mapping']:
-                for source in route['sources']:
-                    require(source['channel'] in channel_map, '登録済み入力経路が不正です')
-                    source['channel'] = channel_map[source['channel']]
+            from .camilla import rebind_inputs
+            rebind_inputs(target,channel_map,device['capture']['channels'])
             target['description'] = 'raspi-drc source transfer '+fingerprint(selected)
             manifest.update(source=selected['source'], capture_channels=device['capture']['channels'],
                             settings_hash=fingerprint(selected), configuration_hash=fingerprint(target))
