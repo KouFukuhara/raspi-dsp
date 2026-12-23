@@ -124,7 +124,7 @@ def analyze_short(y, tone, start):
     return info
 
 
-def analyze(x,y,marker,p1,p2,lo,hi,duration,cal,q,*, timing=None, alignment=None):
+def analyze(x,y,marker,p1,p2,lo,hi,duration,cal,q,*, timing=None, alignment=None, archive=None):
     if not np.isfinite(y).all():
         raise ValueError('録音に不正値')
     peak = float(np.max(abs(y)))
@@ -220,6 +220,14 @@ def analyze(x,y,marker,p1,p2,lo,hi,duration,cal,q,*, timing=None, alignment=None
                               smoothed_valid_bins=int(np.count_nonzero(valid)),
                               snr_threshold_db=threshold,smoothing_octaves=1/6)
     info['analysis_window']=dict(sweep_samples=len(xx),recording_samples=len(yy),fft_samples=n)
+    if archive is not None and alignment is not None:
+        # Keep the measured pre-roll. No peak alignment, smoothing or gate here.
+        from scipy.fft import irfft
+        archive.update(raw_ir=irfft(H,n)[:FS].astype(np.float32), origin_samples=round(.15*FS),
+            sample_rate=FS, calibration_hz=cf, calibration_db=cg, fft_samples=n,
+            reference_arrivals=[a,b], reference_times_s=[p1,p2], drift_ppm=ppm,
+            timing_uncertainty_samples=alignment['timing_uncertainty_samples'],
+            window_samples=[start,end], sweep_hz=[lo,hi], reference_delay_samples=a-scale*p1*FS)
     if engine_running:
         # Require a continuous usable range; downstream extraction still checks every bin
         # and repeat across all captures.

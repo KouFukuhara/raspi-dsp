@@ -893,14 +893,15 @@ def measure_virtual_reference(config, rows, confirmed_peaks, destination, client
             progress('固定広帯域時間基準 A',output=row['id'],repeat=repeat+1,repeats=config['measurement']['repeats'])
             recorded,peaks,predicted,_,trigger=probe.capture_signal(frames,stem,*details['measurement_hz'])
             try:
+                archive={}
                 magnitude,valid,transfer,phase,info=reference_measurement.analyze(recorded[trigger:,0],
                     target,marker,p1,p2,target_band,duration, calibration,
-                    dict(quality,snr_band_hz=target_band),hw['advanced'],reference_band=(low,high))
+                    dict(quality,snr_band_hz=target_band),hw['advanced'],reference_band=(low,high),archive=archive)
                 electrical=electrical_response(route,row['physical_channel'],input_channel=1 if same else 2)
                 np.savez_compressed(stem.with_suffix('.npz'),frequency=core.GRID,magnitude=magnitude,valid=valid,
                     transfer_real=transfer.real,transfer_imag=transfer.imag,phase_valid=phase,
                     electrical_real=electrical.real,electrical_imag=electrical.imag,
-                    phase_reference='common_reference',reference_verified=False,reference_id=reference['id'])
+                    phase_reference='common_reference',reference_verified=False,reference_id=reference['id'],**archive)
                 info.update(output_peak_dbfs=peaks,predicted_peak_dbfs=predicted)
                 atomic_json(stem.with_suffix('.json'),info)
                 trials.append(dict(phase_bins=int(np.count_nonzero(phase)),sync=info['common_reference']))
@@ -988,12 +989,14 @@ def measure_group_reference_phase(config,rows,confirmed_peaks,root,baseline_root
             stem=folder/f'phase-A-{repeat+1}'
             recorded,peaks,predicted,_,trigger=probe.capture_signal(frames,stem,*settings['measurement_hz'])
             try:
+                archive={}
                 magnitude,valid,transfer,phase,quality=reference_measurement.analyze(recorded[trigger:,0],target,marker,p1,p2,
                     [lo,hi],duration,calibration,dict(config['quality'],allow_partial_band=True,snr_band_hz=[lo,hi]),
-                    hw['advanced'],reference_band=reference_band)
+                    hw['advanced'],reference_band=reference_band,archive=archive)
                 np.savez_compressed(stem.with_suffix('.npz'),frequency=core.GRID,magnitude=magnitude,valid=valid,
                     transfer_real=transfer.real,transfer_imag=transfer.imag,phase_valid=phase,
-                    reference_id=reference_id,phase_reference='common_reference',reference_verified=True,group_configuration_hash=fingerprint(original))
+                    reference_id=reference_id,phase_reference='common_reference',reference_verified=True,
+                    group_configuration_hash=fingerprint(original),**archive)
                 quality.update(output_peak_dbfs=peaks,predicted_peak_dbfs=predicted)
                 atomic_json(stem.with_suffix('.json'),quality)
                 trials.append(dict(phase_bins=int(phase.sum())))

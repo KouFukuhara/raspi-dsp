@@ -103,11 +103,11 @@ def alignment(recorded, marker, p1,p2, options, quality, *, reference_band=None)
         reference_marker_snr_band_hz=list(reference_band) if reference_band is not None else None)
 
 
-def analyze(recorded,target,marker,p1,p2,target_band,duration,calibration,quality,options, *, reference_band=None):
+def analyze(recorded,target,marker,p1,p2,target_band,duration,calibration,quality,options, *, reference_band=None, archive=None):
     sync=alignment(recorded,marker,p1,p2,options,quality,reference_band=reference_band)
     timing={}
     magnitude,valid,info=core.analyze(target,recorded,marker,p1,p2,*target_band,duration,
-        calibration,quality,timing=timing,alignment=sync)
+        calibration,quality,timing=timing,alignment=sync,archive=archive)
     phase_valid=valid & (360*core.GRID*sync['timing_uncertainty_samples']/core.FS<=15)
     transfer=timing['transfer']
     # Normalize the complex magnitude to the calibrated smoothed measurement
