@@ -39,6 +39,9 @@ def matched_playback(config, capture, playback, filters, firs=None, delays=None,
 
 def match_playback_paths(paths):
     """Apply one gain to the baseline and every competing native configuration."""
+    paths = deepcopy(tuple(paths))
+    for native, manifest in paths:
+        require(manifest.get('configuration_hash') == fingerprint(native), '再生経路構成ハッシュ不一致')
     gain = min(row['headroom_gain_db'] for _, manifest in paths
                for row in manifest['outputs'] if not row['muted'])
     for native, manifest in paths:
@@ -48,10 +51,12 @@ def match_playback_paths(paths):
             step = next(step for step in native['pipeline'] if step['type'] == 'Filter'
                         and step['channels'] == [details['physical_channel']-1])
             filt = native['filters'][step['names'][0]]
-            require(filt['type'] == 'Gain', '出力ゲイン構成不正')
+            require(filt['type'] == 'Gain' and np.isclose(filt['parameters']['gain'], details['headroom_gain_db'], rtol=0, atol=1e-8),
+                    '出力ゲイン構成不正')
             details['predicted_peak_bound_dbfs'] += gain-details['headroom_gain_db']
             details['headroom_gain_db'] = gain
             filt['parameters']['gain'] = gain
+        manifest['common_safety_db'] = gain
         manifest['configuration_hash'] = fingerprint(native)
     return tuple(paths)
 
@@ -118,9 +123,12 @@ def measurement_pair(config, playback_pair, weights, rows, confirmed_peaks, *, u
         tone = core.sweep(lo, hi, hw['signal_seconds'], 0, .15)
         waveforms = [np.pad(tone, (core.FS//4, core.FS//4)),
                      core.make_signal(lo, hi, config['measurement']['duration_s'], 0)[0]]
+    from .measurement_model import electrical_response, compare_electrical_paths
+    playback_pair = match_playback_paths(playback_pair)
     routes = []
     bounds = []
-    for normal, _ in playback_pair:
+    path_records = []
+    for normal, manifest in playback_pair:
         route = deepcopy(normal)
         devices = route['devices']
         devices['capture'].update(device=hw['measurement_capture_device'], channels=2)
@@ -131,6 +139,7 @@ def measurement_pair(config, playback_pair, weights, rows, confirmed_peaks, *, u
         for mapping in mixer['mapping']:
             mapping.update(mute=True, sources=[])
         steps = [route['pipeline'][0]]
+        output_records = []
         for row in active:
             index = row['physical_channel']-1
             coefficient = weights[row['id']]
@@ -175,19 +184,45 @@ def measurement_pair(config, playback_pair, weights, rows, confirmed_peaks, *, u
                 bound = peak
             else:
                 bound = impulse_l1_bound(sos, fir)
-            bounds.append(gain+20*np.log10(bound*abs(coefficient)))
+            peak_bound = gain+20*np.log10(bound*abs(coefficient))
+            bounds.append(peak_bound)
+            # Confirm the normal signed routing from the serialized pipeline.
+            normal_details = manifest['outputs'][index]
+            normal_inputs = [0,1] if manifest['source']=='airplay' else [ch-1 for ch in config['input_channels']]
+            expected_stage = electrical_response(normal,index+1)
+            for input_index in range(normal['devices']['capture']['channels']):
+                coefficient_expected = sum(value for idx,value in zip(normal_inputs,normal_details['route']) if idx==input_index)
+                check = compare_electrical_paths(electrical_response(normal,index+1,input_channel=input_index+1),
+                                                 expected_stage*coefficient_expected)
+                require(check['accepted'], '通常再生と出力割当・電気応答不一致')
+            guard_response = sosfreqz(extra,worN=core.GRID,fs=config['sample_rate'])[1] if len(extra) else 1.
+            comparison = compare_electrical_paths(electrical_response(route,index+1,input_channel=1),
+                                                 expected_stage*coefficient*guard_response)
+            require(comparison['accepted'], '合成測定と通常再生の電気応答不一致')
+            output_records.append(dict(id=row['id'], physical_channel=index+1,
+                                       input_coefficient=coefficient, headroom_gain_db=gain, comparison=comparison,
+                                       guard_filters=step['names'][-1-len(extra):-1] if len(extra) else [],
+                                       peak_bound_before_group_dbfs=float(peak_bound)))
             steps.append(step)
         route['pipeline'] = steps
         names = {name for step in steps[1:] for name in step['names']}
         route['filters'] = {name: filt for name, filt in route['filters'].items() if name in names}
         routes.append(route)
+        path_records.append(dict(normal_configuration_hash=manifest['configuration_hash'],
+                                 outputs=output_records))
     # A/B/A2 use the same gain and keep 3 dB below the unchanged hard cap.
     # A tiny reserve covers rounding in the independently predicted peak.
     attenuation = float(min(0., cap-3-max(bounds)-(0.05 if waveforms else 0.)))
     for route in routes:
         for step in route['pipeline'][1:]:
             route['filters'][step['names'][0]]['parameters']['gain'] += attenuation
+    for route, record in zip(routes, path_records):
+        record['measurement_configuration_hash'] = fingerprint(route)
+        record['group_attenuation_db'] = attenuation
+        for output in record['outputs']:
+            output['predicted_peak_bound_dbfs'] = output['peak_bound_before_group_dbfs']+attenuation
     return routes, dict(cap_dbfs=cap, initial_dbfs=initial, attenuation_db=attenuation,
+                        path_records=path_records,
                         level_ceiling_method='approved' if use_approved_cap else 'confirmed',
                         guarded_outputs=guarded, measurement_hz=measurement_hz,
                         peak_bound_method='sweep' if waveforms else 'impulse_l1')

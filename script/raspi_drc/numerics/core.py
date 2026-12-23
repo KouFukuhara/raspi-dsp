@@ -193,7 +193,9 @@ def analyze(x,y,marker,p1,p2,lo,hi,duration,cal,q,*, timing=None, alignment=None
         # Use the measured sweep excitation to establish edge reliability.
         # SNR and smoothing masks below still apply to every usable bin.
         valid=(GRID>=lo)&(GRID<=hi)&(np.interp(GRID,f,power)>=power.max()*1e-5)
+    swept_bins=int(np.count_nonzero(valid))
     valid &= (GRID>=cf[0])&(GRID<=cf[-1])
+    calibrated_bins=int(np.count_nonzero(valid))
     # Estimate per-band sweep SNR by comparing full-record energy against scaled pre-silence.
     # One sixth octave bands, using a tapered noise FFT and energy normalization.
     w=np.hanning(len(noise)); N=rfft(noise*w,n); noise_power=abs(N)**2*len(yy)/max(np.sum(w*w),1)
@@ -208,10 +210,16 @@ def analyze(x,y,marker,p1,p2,lo,hi,duration,cal,q,*, timing=None, alignment=None
         if r>l: quality[i]=float(10*np.log10(max(np.sum(abs(Y[band])**2)/max(np.sum(noise_power[band]),1e-30)-1,1e-30)))
     threshold = max(q['snr_db'],q['band_snr_db']) if engine_running else q['band_snr_db']
     valid &= quality>=threshold
+    snr_bins=int(np.count_nonzero(valid))
     mag=np.interp(GRID,f,db(H))-np.interp(np.log(GRID),np.log(cf),cg)
     mag=gaussian_filter1d(mag,120/6/2.355,mode='nearest')
     # Exclude bins near unreliable bands to avoid smoothing invalid response into fit.
     valid &= gaussian_filter1d(valid.astype(float),120/6/2.355,mode='nearest')>.98
+    info['band_coverage']=dict(grid_bins=len(GRID),swept_bins=swept_bins,
+                              calibrated_bins=calibrated_bins,snr_bins=snr_bins,
+                              smoothed_valid_bins=int(np.count_nonzero(valid)),
+                              snr_threshold_db=threshold,smoothing_octaves=1/6)
+    info['analysis_window']=dict(sweep_samples=len(xx),recording_samples=len(yy),fft_samples=n)
     if engine_running:
         # Require a continuous usable range; downstream extraction still checks every bin
         # and repeat across all captures.

@@ -104,7 +104,7 @@ def history():
                 continue
             summary=read(path)
             entries.append(dict(id=destination.name,created_date=summary['created_date'],outputs=summary['outputs'],
-                                rejected=True,virtual=True,created_at=path.stat().st_mtime))
+                                rejected=not summary.get('measurement_only',False),virtual=True,measurement_only=summary.get('measurement_only',False),created_at=path.stat().st_mtime))
         except (OSError,ValueError,KeyError,TypeError):
             continue
     for path in (RUNS_DIR/'hat_measurement').glob('*/diagnostic-summary.json'):

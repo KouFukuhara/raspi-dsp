@@ -42,6 +42,8 @@ def render(report, run_id, created_date=''):
             prediction_html+='<tr>'+''.join('<td>'+escape(str(v))+'</td>' for v in
                 (name,f"{mode['score_db']:.2f} dB",mode['reason']))+'</tr>'
         prediction_html+='</table><p>'+escape(prediction.get('coherent_search',{}).get('reason',''))+'</p>'
+        for output,quality in prediction.get('excitation_compatibility',{}).items():
+            prediction_html+='<p>'+escape(f"{output} · {quality['reason']} · 比較可能 {quality['compatible_bins']} 点")+'</p>'
     table = ['<tr><th>出力</th><th>PEQ</th><th>FIR</th><th>遅延</th><th>クロスオーバー</th></tr>']
     for output, filters in selected_filters.items():
         peq = ' / '.join(f"{f['frequency_hz']} Hz {f['gain_db']} dB Q {f['q']}" for f in filters) or '—'
@@ -92,6 +94,8 @@ def render(report, run_id, created_date=''):
             values = [f"{tone['frequency_hz']} Hz {tone['spl_db']:.1f} dB SPL" for tone in measured.get('thd',[]) if 'spl_db' in tone]
             if values:
                 diagnostics.append(row['name']+' '+stage+' · '+', '.join(values))
+            for tone in measured.get('quality_coverage',{}).get('excluded_tones',[]):
+                diagnostics.append(f"{row['name']} {stage} {tone['frequency_hz']} Hz · {tone['reason']} · {tone.get('next_measurement') or ''}")
     for name,row in rows:
         before,after=row.get('before_db'),row.get('after_db')
         errors=f'{before:.2f} → {after:.2f} dB' if isinstance(before,(int,float)) and isinstance(after,(int,float)) else '—'

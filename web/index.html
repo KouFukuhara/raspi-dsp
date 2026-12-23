@@ -57,7 +57,7 @@
 <label class="confirmation" hidden><input id="hat-diagnostic-optimization" type="checkbox"> 自動補正にTHD・音量別周波数特性の制約と候補再測定を追加（固定1点・追加音出し）</label>
 
 <details id="hat-crossover-editor"><summary>手動クロスオーバー・位相差・遅延設定</summary>
-<div class="controls"><label>クロスオーバー <select id="hat-cross-mode"><option value="off" hidden>現在の保護設定</option><option value="auto">周波数・方式・次数を自動探索</option><option value="manual">指定値を測定・検証</option></select></label>
+<div class="controls"><label>クロスオーバー <select id="hat-cross-mode"><option value="off">現在の固定クロス・保護設定</option><option value="fixed">指定値を基準Aから使用</option><option value="auto">周波数・方式・次数を自動探索</option><option value="manual">指定値を測定・検証</option></select></label>
 <label>周波数 (Hz) <input id="hat-cross-frequency" type="number" min="1" step="1"></label>
 <label>方式 <select id="hat-cross-family"><option value="butterworth">Butterworth</option><option value="linkwitz_riley">Linkwitz–Riley</option></select></label>
 <label>次数 <select id="hat-cross-order"><option value="2">2次 / 12 dB/oct</option><option value="4">4次 / 24 dB/oct</option><option value="6">6次 / 36 dB/oct</option><option value="8">8次 / 48 dB/oct</option></select></label></div>
@@ -79,6 +79,7 @@
 <p id="hat-measure-conditions"></p>
 <label class="confirmation" hidden><input id="hat-confirm" type="checkbox"> 配線・アンプ音量・UMIK-1 本体ラベルの番号 7129322（90°校正）・測定位置・測定時の出力上限を確認しました。音源を停止し、現場で監視します。</label>
 <label id="hat-combined-confirm-row" class="confirmation" hidden><input id="hat-combined-confirm" type="checkbox"> 複数出力の同時測定を承認します。各出力の承認済み測定上限から同時出力数に応じて共通上限を設定し、低レベルから音響反応と出力を確認して段階的に試験します。</label>
+<label><input id="hat-baseline-only" type="checkbox"> 基準A・共通時間基準・合成応答のみ測定</label>
 <div class="controls"><button id="hat-start" disabled>自動測定・仮想設計・フィードバック開始</button><button id="hat-stop" class="danger" disabled>停止</button></div>
 <details id="hat-offline-design"><summary>保存済み測定から仮想設計（音出しなし）</summary>
 <div class="controls"><label>基準A <select id="hat-offline-source"></select></label><button id="hat-offline-refresh" class="secondary">履歴更新</button><button id="hat-offline-start" disabled>候補を仮想比較</button></div><p id="hat-offline-status" role="status"></p><div id="hat-offline-results"></div></details>

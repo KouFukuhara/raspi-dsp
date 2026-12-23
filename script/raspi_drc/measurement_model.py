@@ -31,26 +31,83 @@ class MeasurementModel:
         return np.all(self.valid, axis=(0, 2))
 
 
-def electrical_response(native, physical_channel, frequencies=core.GRID):
-    """Evaluate the deployed linear filter path, with the final limiter inactive."""
-    channel = physical_channel - 1
-    step = next(s for s in native['pipeline'] if s['type'] == 'Filter' and s['channels'] == [channel])
+def _filter_response(native, names, frequencies):
     response = np.ones(len(frequencies), dtype=complex)
-    for name in step['names']:
+    for name in names:
         filt = native['filters'][name]
         p = filt['parameters']
         if filt['type'] == 'Biquad' and p['type'] == 'Free':
             response *= freqz([p['b0'], p['b1'], p['b2']], [1,p['a1'],p['a2']],
-                              worN=frequencies, fs=core.FS)[1]
+                              worN=frequencies, fs=native['devices']['samplerate'])[1]
         elif filt['type'] == 'Gain':
             response *= 10**(p['gain']/20) * (-1 if p.get('inverted') else 1)
         elif filt['type'] == 'Conv' and p['type'] == 'Values':
-            response *= freqz(p['values'], worN=frequencies, fs=core.FS)[1]
+            response *= freqz(p['values'], worN=frequencies, fs=native['devices']['samplerate'])[1]
         elif filt['type'] == 'Delay' and p['unit'] == 'samples':
-            response *= np.exp(-2j*np.pi*frequencies*p['delay']/core.FS)
+            response *= np.exp(-2j*np.pi*frequencies*p['delay']/native['devices']['samplerate'])
         elif filt['type'] != 'Limiter':
             raise ValueError('モデル化できないDSPフィルター')
     return response
+
+
+def electrical_response(native, physical_channel, frequencies=core.GRID, *, input_channel=None):
+    """Linear transfer with all limiters inactive.
+
+    With input_channel (1-based), evaluate the complete native pipeline, including
+    every mixer and any pre-mixer filters. The historical output-stage-only API
+    remains available to callers that already multiply known routing weights.
+    """
+    frequencies = np.asarray(frequencies, dtype=float)
+    channel = physical_channel - 1
+    if input_channel is None:
+        step = next(s for s in native['pipeline'] if s['type'] == 'Filter' and s['channels'] == [channel])
+        return _filter_response(native, step['names'], frequencies)
+    count = native['devices']['capture']['channels']
+    if not 1 <= input_channel <= count:
+        raise ValueError('経路の入力チャンネル不正')
+    responses = np.zeros((count,len(frequencies)),complex)
+    responses[input_channel-1] = 1
+    for step in native['pipeline']:
+        if step.get('bypassed'):
+            continue
+        if step['type'] == 'Mixer':
+            mixer = native['mixers'][step['name']]
+            output = np.zeros((mixer['channels']['out'],len(frequencies)),complex)
+            for mapping in mixer['mapping']:
+                if mapping.get('mute'):
+                    continue
+                for source in mapping['sources']:
+                    if source.get('mute'):
+                        continue
+                    gain = source['gain']
+                    if source.get('scale','dB') == 'dB':
+                        gain = 10**(gain/20)
+                    output[mapping['dest']] += responses[source['channel']]*gain*(-1 if source.get('inverted') else 1)
+            responses = output
+        elif step['type'] == 'Filter':
+            responses[step['channels']] *= _filter_response(native, step['names'], frequencies)
+        else:
+            raise ValueError('モデル化できないDSP経路')
+    if not 0 <= channel < len(responses):
+        raise ValueError('経路の出力チャンネル不正')
+    return responses[channel]
+
+
+def compare_electrical_paths(actual, expected, *, magnitude_tolerance_db=.01,
+                             phase_tolerance_degrees=.1, leakage_tolerance=1e-10):
+    """Compare two known-normalized complex responses without fitting offsets."""
+    actual, expected = np.asarray(actual), np.asarray(expected)
+    if actual.shape != expected.shape or not np.isfinite(actual).all() or not np.isfinite(expected).all():
+        raise ValueError('比較経路の数値不正')
+    active = abs(expected) > leakage_tolerance
+    difference = actual[active]/expected[active]
+    magnitude = float(np.max(abs(core.db(difference)), initial=0.))
+    phase = float(np.max(abs(np.angle(difference, deg=True)), initial=0.))
+    leakage = float(np.max(abs(actual[~active]), initial=0.))
+    return dict(accepted=bool(magnitude <= magnitude_tolerance_db and phase <= phase_tolerance_degrees
+                              and leakage <= leakage_tolerance),
+                maximum_magnitude_error_db=magnitude, maximum_phase_error_degrees=phase,
+                maximum_leakage=leakage)
 
 
 def _read(path):
@@ -146,6 +203,10 @@ def load_model(directory, config, *, positions=None, settings_hash=None):
         calibration = CALIBRATION_DIR/config['hat_workflow']['calibration_file']
         if report.get('calibration_sha256') != _digest(calibration):
             raise ValueError('測定基準とマイク校正が一致しません')
+    from .crossover import selected_sections
+    if report.get('baseline_crossovers') is not None or selected_sections(config):
+        if report.get('baseline_crossovers') != selected_sections(config):
+            raise ValueError('基準Aと固定クロスオーバーが一致しません')
     calibration=core.cal_read(CALIBRATION_DIR/config['hat_workflow']['calibration_file'])
     rows = output_plan(config)
     positions = list(positions or report.get('positions', []))
@@ -194,12 +255,58 @@ def load_model(directory, config, *, positions=None, settings_hash=None):
                 records.append(dict(position=position, output=row['id'], repeat=k+1,
                     source=str(path.relative_to(directory)), sha256=_digest(path),
                     configuration_hash=fingerprint(native), input_dbfs=level,
+                    output_peak_dbfs=quality.get('output_peak_dbfs'),
                     snr_db=quality.get('snr_db'), drift_ppm=quality.get('drift_ppm'), waveform_hashes=files,reconstructed=reconstructed))
             spread = np.ptp(magnitude[i,j],axis=0)
             valid[i,j] &= spread <= min(config['quality']['repeat_p95_db'],config['quality']['repeat_rms_db'])
             phase[i,j] &= valid[i,j]
             phase[i,j] &= np.max(abs(np.angle(transfer[i,j]*np.conj(transfer[i,j,0]),deg=True)),axis=0)<=15
     return MeasurementModel(positions,[r['id'] for r in rows],magnitude,valid,transfer,phase,electrical,records,expected)
+
+
+def excitation_compatibility(model, position_outputs, maximum_level_deviation_db):
+    """Determine per-output level compatibility without inventing normalization.
+
+    A sweep's transfer is normalized by its known input. If measured final
+    peaks differ, require an independently measured linear level span at
+    every location before combining those bins.
+    """
+    masks, details = {}, {}
+    for output in model.outputs:
+        levels = {}
+        for pos in model.positions:
+            values = [r.get('output_peak_dbfs') for r in model.records
+                      if r['position']==pos and r['output']==output]
+            levels[pos] = float(np.median(values)) if values and all(
+                isinstance(v,(float,int)) and np.isfinite(v) for v in values) else None
+        mask = np.ones(len(core.GRID),bool)
+        reason = '単一地点'
+        if len(levels)>1:
+            known = all(v is not None for v in levels.values())
+            if known and max(levels.values())-min(levels.values())<=.75:
+                reason = '実出力レベル一致'
+            elif known:
+                low,high=min(levels.values()),max(levels.values())
+                for position in model.positions:
+                    diagnostic=position_outputs.get(position,{}).get(output,{}).get('diagnostics',{}).get('A',{})
+                    measured=diagnostic.get('levels',[])
+                    if (len(measured)<2 or not all(r.get('valid') and isinstance(r.get('output_peak_dbfs'),(int,float)) for r in measured)):
+                        mask[:]=False
+                        break
+                    first,last=min(measured,key=lambda r:r['output_peak_dbfs']),max(measured,key=lambda r:r['output_peak_dbfs'])
+                    if first['output_peak_dbfs']>low+.75 or last['output_peak_dbfs']<high-.75:
+                        mask[:]=False
+                        break
+                    f,i,j=np.intersect1d(first['frequency_hz'],last['frequency_hz'],return_indices=True)
+                    diff=np.asarray(last['response_db'])[j]-np.asarray(first['response_db'])[i]
+                    mask &= np.isin(core.GRID,f[abs(diff)<=maximum_level_deviation_db])
+                reason='正規化・音量別直線性確認' if mask.any() else '出力レベル差・直線性未確認。再測定が必要'
+            else:
+                mask[:]=False
+                reason='実出力レベル未確認。再測定が必要'
+        masks[output]=mask
+        details[output]=dict(output_peak_dbfs=levels,compatible_bins=int(mask.sum()),reason=reason)
+    return masks,details
 
 
 def save_model(model, destination):
@@ -261,8 +368,18 @@ def validate_coherent_model(directory, config, positions):
             if not (group/'A-configuration.json').is_file():
                 continue
             native=_read(group/'A-configuration.json')
+            gains=[]
+            for step in native['pipeline']:
+                if step['type']=='Filter':
+                    stage=native['filters'][step['names'][0]]
+                    if stage['type']=='Gain':
+                        gains.append(stage['parameters']['gain'])
+            # Historical responses are still readable for inspection, but
+            # an unmatched safety stage cannot establish normal-playback phase.
+            if not gains or max(gains)-min(gains)>.01:
+                continue
             active=[j for j,row in enumerate(rows) if row['id'] in weights]
-            electrical=np.asarray([electrical_response(native,rows[j]['physical_channel'])*weights[rows[j]['id']] for j in active])
+            electrical=np.asarray([electrical_response(native,rows[j]['physical_channel'],input_channel=1) for j in active])
             predicted=np.sum(transfer[active]*electrical[:,None,:],axis=0)
             band=np.logical_and.reduce([phase_masks[j] for j in active])
             errors=[]; measured_repeats=[]

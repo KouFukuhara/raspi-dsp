@@ -127,7 +127,7 @@ def protected_preview(config, capture, playback, chunksize=1024, measurement_out
         if capture == playback:
             raise ValueError('測定専用入力とDAC出力を別に指定してください')
         mode = 'isolated_measurement'
-        active = {row['physical_channel']:row}
+        # Compile all active paths first so isolation never changes relative headroom.
         channels = 2
         input_indices = [0,1]
         result['devices']['capture']['channels'] = channels
@@ -158,6 +158,13 @@ def protected_preview(config, capture, playback, chunksize=1024, measurement_out
             trim_section = bool(row.get('trim_db') or row.get('polarity',1)!=1)
             peq = filters.get(row['id'], [])
             fir = validate_fir(config, row, firs[row['id']], peq) if row['id'] in firs else None
+            if peq or fir is not None:
+                from .diagnostics import check_diagnostic_gain
+                from .numerics import core
+                gain_check=check_diagnostic_gain(peq,fir,np.zeros(len(core.GRID),dtype=bool))
+                if not gain_check['accepted']:
+                    raise ValueError('未診断帯域の増幅を検出しました')
+                details['diagnostic_gain_check']=gain_check
             delay = delays.get(row['id'],0)
             if type(delay) is not int or delay<0 or (delay and delay>config['hat_workflow']['advanced']['timing_max_ms']*config['sample_rate']/1000):
                 raise ValueError('時間補正サンプル数不正')
@@ -184,10 +191,13 @@ def protected_preview(config, capture, playback, chunksize=1024, measurement_out
             response_db = (20*np.log10(np.maximum(np.abs(response), 1e-15))).tolist()
             bound = impulse_l1_bound(sos, fir)
             route = row['route'] if measurement_output is None else [1, 0]
-            cap = row['cap_dbfs'] if measurement_output is None else row['measurement_max_dbfs']
+            cap = row['cap_dbfs']
+            if measurement_output is not None and row.get('measurement_max_dbfs') is not None:
+                cap = min(cap, row['measurement_max_dbfs'])
             route_norm = sum(abs(value) for value in route)
             # Keep an extra 1 dB margin, and constrain the final filter separately.
-            gain = float(cap-1-20*np.log10(max(1., bound*route_norm)))
+            normal_route_norm = sum(abs(value) for value in row['route'])
+            gain = float(cap-1-20*np.log10(max(1., bound*max(route_norm, normal_route_norm))))
             mapping[index] = dict(dest=index, mute=False, sources=[
                 dict(channel=input_index, gain=abs(value), inverted=value<0, scale='linear')
                 for input_index, value in zip(input_indices, route) if value != 0])
@@ -245,6 +255,39 @@ def protected_preview(config, capture, playback, chunksize=1024, measurement_out
             if measurement_output is not None:
                 details.update(measurement_hz=row['measurement_hz'], initial_dbfs=row['initial_dbfs'])
         manifest['outputs'].append(details)
+    # The first filter is a safety stage. Keep the least permissive gain or
+    # input ceiling common; output trims remain part of the actual SOS path.
+    enabled = [row for row in manifest['outputs'] if not row['muted']]
+    if enabled:
+        common = min(row['input_limit_dbfs'] if limit_playback_input else row['headroom_gain_db']
+                     for row in enabled)
+        for row in enabled:
+            index = row['physical_channel']-1
+            step = next(step for step in result['pipeline'] if step.get('channels') == [index])
+            parameters = result['filters'][step['names'][0]]['parameters']
+            if limit_playback_input:
+                row['required_input_limit_dbfs'] = row['input_limit_dbfs']
+                row['input_limit_dbfs'] = parameters['clip_limit'] = common
+                row['predicted_peak_bound_dbfs'] = float(20*np.log10(
+                    row['impulse_l1_bound']*min(sum(abs(v) for v in row['route']),10**(common/20))))
+            else:
+                row['required_headroom_gain_db'] = row['headroom_gain_db']
+                row['predicted_peak_bound_dbfs'] += common-row['headroom_gain_db']
+                row['headroom_gain_db'] = parameters['gain'] = common
+        manifest['common_safety_db'] = common
+    if measurement_output is not None:
+        # Physics and headroom are compiled once across the entire system.
+        # Only the selected output survives in the isolated native route.
+        selected = next(row for row in enabled if row['id'] == measurement_output)
+        index = selected['physical_channel']-1
+        step = next(step for step in result['pipeline'] if step.get('channels') == [index])
+        result['pipeline'] = [result['pipeline'][0], step]
+        result['filters'] = {name: result['filters'][name] for name in step['names']}
+        for row in enabled:
+            if row is not selected:
+                physical = row['physical_channel']
+                mapping[physical-1] = dict(dest=physical-1,mute=True,sources=[])
+                manifest['outputs'][physical-1] = dict(physical_channel=physical,id=row['id'],muted=True)
     manifest['configuration_hash'] = fingerprint(result)
     return result, manifest
 

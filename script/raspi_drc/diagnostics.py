@@ -13,7 +13,7 @@ from scipy.signal import butter, sosfiltfilt
 
 from . import acoustics
 from .camilla import protected_preview, check_configuration
-from .level_search import search_level
+from .level_search import search_level, measurement_limits
 from .measurement import measure_repeats
 from .model import atomic_json, number
 from .numerics import core
@@ -142,12 +142,12 @@ def probe_settings(config,row,d,loopback=False):
     return dict(measurement_hz=row['measurement_hz'],duration_s=d['sweep_seconds'],
         output_limit_dbfs=row['measurement_max_dbfs'],capture_device=hw['playback_device'] if loopback else hw['microphone_device'],
         playback_device=hw['measurement_playback_device'],signal_seconds=hw['signal_seconds'],
-        level_search=config['measurement']['level_search'],snr_mode=config['quality']['snr_mode'],
+        level_search=measurement_limits(config,[row]),snr_mode=config['quality']['snr_mode'],
         band_snr_target_db=config['quality']['band_snr_db'],allow_partial_band=True)
 
 
 def confirm_level(probe,row,config,spend,progress):
-    hw=config['hat_workflow']; limits=config['measurement']['level_search']
+    hw=config['hat_workflow']; limits=measurement_limits(config,[row])
     maximum=probe.max_input()
     initial=min(maximum,maximum+row['initial_dbfs']-row['measurement_max_dbfs'])
     def status(event):
@@ -188,6 +188,73 @@ def aligned_tone(recorded,marker,p1,p2,d,quality):
     return core.sinc_sample(recorded,indices)
 
 
+def classify_tone(result, d):
+    """Classify numerical quality separately from acoustic qualification."""
+    reason = result.get('reason','')
+    if result.get('measured') is False:
+        status, label = 'not_measured', '未測定'
+    elif not result.get('valid'):
+        if any(word in reason for word in ('同期','マーカー','ドリフト','相関','到達')):
+            status, label = 'sync_failed', '同期失敗'
+        else:
+            status, label = 'signal_quality', '信号品質不足'
+    else:
+        thd = result.get('thd_percent')
+        noise = result.get('noise_floor_percent')
+        thdn = result.get('thdn_percent',thd)
+        if not all(isinstance(v,(int,float)) and np.isfinite(v) and v>=0 for v in (thd,noise,thdn)):
+            status, label = 'signal_quality', '信号品質不足'
+        elif max(thd,noise,thdn) <= d['maximum_thd_percent']:
+            status, label = 'qualified', '合格'
+        elif thd-noise > d['maximum_thd_percent']:
+            status, label = 'high_distortion', '高歪み確認'
+        else:
+            status, label = 'noise_limited', '雑音優勢・歪み未確定'
+    return dict(status=status,status_label=label,diagnostic_qualified=status=='qualified',
+                next_measurement='基準と同じ条件で同期・SNR・反復を再確認' if status in
+                ('signal_quality','sync_failed','noise_limited','not_measured') else
+                ('出力レベルとスピーカーの非線形を確認' if status=='high_distortion' else None))
+
+
+def check_diagnostic_gain(filters, fir, allowed):
+    """Check the realized composite correction on a dense grid, including tails."""
+    from scipy.signal import freqz
+    from .filters import peak_coefficients
+    allowed=np.asarray(allowed,dtype=bool)
+    require(allowed.shape==core.GRID.shape,'増幅許可帯域の形状不正')
+    f=np.linspace(0,FS/2,32769)
+    response=np.ones(len(f),complex)
+    for peak in filters:
+        response*=freqz(*peak_coefficients(peak,FS),worN=f,fs=FS)[1]
+    if fir is not None:
+        response*=np.fft.rfft(np.asarray(fir),65536)
+    upper=np.searchsorted(core.GRID,f)
+    inside=(upper>0)&(upper<len(core.GRID))
+    permit=np.zeros(len(f),bool)
+    permit[inside]=allowed[upper[inside]-1]&allowed[upper[inside]]
+    gain=core.db(response)
+    denied=float(np.max(gain[~permit],initial=0.))
+    return dict(accepted=denied<=1e-5,maximum_denied_gain_db=denied,
+                denied_positive_bins=int(np.count_nonzero((gain>1e-5)&~permit)))
+
+
+def diagnostic_coverage(thd,levels,d):
+    from collections import Counter
+    from .measurement import ranges
+    classified=[dict(row,**classify_tone(row,d)) for row in thd]
+    mask=diagnostic_mask(classified,levels,d)
+    categories=Counter(row['status'] for row in classified)
+    return dict(tone_counts=dict(categories),tone_total=len(classified),
+                diagnostic_bins=int(mask.sum()),grid_bins=len(core.GRID),
+                diagnosed_frequency_hz=core.GRID[mask].tolist(),
+                diagnostic_ranges_hz=ranges(mask),
+                # Positive correction remains disabled in the current application.
+                boost_allowed_frequency_hz=[],
+                excluded_tones=[dict(frequency_hz=row['frequency_hz'],status=row['status'],
+                    reason=row.get('reason',row['status_label']),
+                    excluded_range_hz=[float(row['frequency_hz']/2**.5),float(row['frequency_hz']*2**.5)],
+                    next_measurement=row['next_measurement']) for row in classified if not row['diagnostic_qualified']])
+
 def tone_result(probe,row,frequency,level,d,config,cal,stem,spend,progress):
     waveform,marker,p1,p2=tone_signal(row,frequency,level,d)
     peak=probe.predicted_peak(waveform)
@@ -197,6 +264,7 @@ def tone_result(probe,row,frequency,level,d,config,cal,stem,spend,progress):
     recorded,peaks,predicted,noise,trigger=probe.capture_signal(waveform,stem,*row['measurement_hz'])
     mono=recorded[:,0]
     path_confirmed=False
+    result={}
     try:
         steady=aligned_tone(mono[trigger:],marker,p1,p2,d,config['quality'])
         path_confirmed=True
@@ -205,12 +273,14 @@ def tone_result(probe,row,frequency,level,d,config,cal,stem,spend,progress):
         noise_rms=core.rms(sosfiltfilt(fundamental,noise_samples))
         signal_rms=core.rms(sosfiltfilt(fundamental,steady))
         snr=core.noise_subtracted_snr(noise_rms,signal_rms)
+        result.update(snr_db=snr, fundamental_snr_db=snr, local_noise_rms_dbfs=float(core.db(noise_rms)),
+                      broadband_noise_rms_dbfs=float(core.db(core.rms(noise_samples))))
         require(snr>=d['minimum_tone_snr_db'],'歪み測定の基本波SNR不足')
         # Limit measured harmonics to the ADC Nyquist and calibration range.
         maximum_frequency=min(FS/2-1,float(cal[0][-1])) if cal is not None else FS/2-1
         harmonics=min(d['harmonics'],int(maximum_frequency//frequency))
         require(harmonics>=2,'測定可能な高調波帯域不足')
-        result=acoustics.sine_thd(steady,frequency,FS,harmonics,calibration=cal)
+        result.update(acoustics.sine_thd(steady,frequency,FS,harmonics,calibration=cal))
         result['harmonics']=harmonics
         if len(steady)>=FS//2:
             repeats=[acoustics.sine_thd(part,frequency,FS,harmonics,calibration=cal)['thd_percent'] for part in np.array_split(steady,2)]
@@ -221,8 +291,9 @@ def tone_result(probe,row,frequency,level,d,config,cal,stem,spend,progress):
         result.update(valid=True,snr_db=snr,recorded_rms_dbfs=float(core.db(core.rms(steady-np.mean(steady)))),noise_floor_percent=noise_percent,
                       thd_resolved=result['thd_percent']>noise_percent,thdn_basis='recorded')
     except (ValueError,core.QualityError) as error:
-        result=dict(valid=False,reason=str(error))
-    result.update(path_confirmed=path_confirmed,frequency_hz=frequency,input_dbfs=level,output_peak_dbfs=peaks[probe.channel],predicted_peak_dbfs=predicted)
+        result.update(valid=False,reason=str(error))
+    result.update(measured=True,path_confirmed=path_confirmed,frequency_hz=frequency,input_dbfs=level,output_peak_dbfs=peaks[probe.channel],predicted_peak_dbfs=predicted)
+    result.update(classify_tone(result,d))
     atomic_json(stem.with_suffix('.json'),result)
     return result
 
@@ -242,6 +313,12 @@ def thd_measurement(probe,row,level,d,config,cal,destination,spend,progress):
         results.append(result)
         if not result.get('path_confirmed'):
             break
+    measured={r['frequency_hz'] for r in results}
+    for frequency in candidate_frequencies(row,d):
+        if frequency not in measured:
+            row_result=dict(frequency_hz=frequency,valid=False,measured=False,reason='測定中断により未測定')
+            row_result.update(classify_tone(row_result,d))
+            results.append(row_result)
     return results
 
 
@@ -249,7 +326,7 @@ def compare_levels(probe,row,level,d,config,cal,destination,spend,progress,*,ini
     """Measure response at successive small, independently corroborated levels."""
     results=[]; previous=None
     max_input=probe.max_input()
-    limit=config['measurement']['level_search']
+    limit=measurement_limits(config,[row])
     for index in range(d['levels']):
         current=min(max_input,level+index*min(d['level_step_db'],limit['step_db']))
         if previous and current-previous['input_dbfs']<.1:
@@ -434,6 +511,8 @@ def run(config,request_data,destination,client,transition,monitor,spend,progress
         result['levels']=levels
         result['thd']=thd_measurement(probe,row,level,d,config,None,destination,spend,progress)
         result['reference']='既知DSP振幅応答を差し引いたDAC→ADCの相対電気特性'
+    if 'thd' in result:
+        result['quality_coverage']=diagnostic_coverage(result['thd'],result.get('levels',[]),d)
     return result
 
 
@@ -474,6 +553,13 @@ def optimizer_diagnostics(probe,row,level,d,config,cal,destination,spend,progres
                         valid_frequency_hz=core.GRID[mask].tolist(),reason='歪み・音量別応答の有効帯域を確認' if mask.any() else '歪み・音量別応答の共通品質不足')
     if baseline is not None and result['accepted']:
         result.update(compare_diagnostic_results(baseline,result,d))
+    planned=candidate_frequencies(row,d)
+    existing={r['frequency_hz'] for r in result.get('thd',[])}
+    result.setdefault('thd',[]).extend(dict(frequency_hz=f,valid=False,measured=False,
+                                          reason='診断条件未成立または未測定') for f in planned if f not in existing)
+    result['thd']=sorted((dict(r,**classify_tone(r,d)) for r in result['thd']),key=lambda r:r['frequency_hz'])
+    result['quality_coverage']=diagnostic_coverage(result['thd'],result.get('levels',[]),d)
+    result['valid_frequency_hz']=result['quality_coverage']['diagnosed_frequency_hz']
     atomic_json(destination/'diagnostic.json',result)
     return result
 

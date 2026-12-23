@@ -95,7 +95,10 @@ def sine_thd(samples, frequency, rate, harmonics=5, *, calibration=None):
         corrected=amplitudes*10**(-gains/20)
     else:
         corrected=amplitudes
-    return dict(thd_percent=float(100*np.linalg.norm(corrected[1:])/corrected[0]),
+    return dict(fundamental_rms_dbfs=float(20*np.log10(amplitudes[0]/np.sqrt(2))),
+                residual_noise_rms_dbfs=float(20*np.log10(max(np.sqrt(np.mean(residual**2)),1e-15))),
+                harmonic_amplitudes=corrected.tolist(),
+                thd_percent=float(100*np.linalg.norm(corrected[1:])/corrected[0]),
                 thdn_percent=float(100*np.hypot(np.linalg.norm(amplitudes[1:]),np.sqrt(2*np.mean(residual**2)))/amplitudes[0]))
 
 

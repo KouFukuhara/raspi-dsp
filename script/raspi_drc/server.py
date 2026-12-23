@@ -356,7 +356,7 @@ def recover_hat(server, job, destination):
         report_path = destination/'report.json'
         if job is not None and job.returncode == 0 and report_path.exists():
             report=json.loads(report_path.read_text())
-            if report.get('complete') is True and not report.get('diagnostic_only'):
+            if report.get('complete') is True and not report.get('diagnostic_only') and not report.get('measurement_only'):
                 return
         for attempt in range(12):
             try:
@@ -989,14 +989,23 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError('ターゲット設定が変更されました。再確認してください')
                     target = hat_target_selection(options.get('targets', [options.get('target', 'standard')]), available)
                     mode = options.get('snr_mode',config['quality']['snr_mode'])
-                    if mode not in ('quiet','engine_running') or any(type(options.get(key,False)) is not bool for key in ('fir','fir_only','timing','crossover','compare_filters','diagnostic_optimization','electrical_diagnostics','virtual_design')) or options.get('fir_only') and not options.get('fir'):
+                    if mode not in ('quiet','engine_running') or any(type(options.get(key,False)) is not bool for key in ('fir','fir_only','timing','crossover','compare_filters','diagnostic_optimization','electrical_diagnostics','virtual_design','measurement_only')) or options.get('fir_only') and not options.get('fir'):
                         raise ValueError('測定・高度補正条件不正')
                     if (options.get('fir') or options.get('timing')) and not available['advanced']:
                         raise ValueError('高度補正設定がありません')
                     layout = options.get('layout', 'single')
-                    positions = selected_positions(config, layout)
+                    positions = selected_positions(config, layout, options.get('position'))
                     if options.get('timing') and (len(active_outputs(config))<2 or not config['hat_workflow'].get('combined_measurement_groups')):
                         raise ValueError('時間補正には複数出力の合成測定が必要です')
+                    fixed_crossover_plan = None
+                    fixed_trial = options.get('fixed_crossover_trial')
+                    if fixed_trial is not None:
+                        from . import crossover
+                        if options.get('crossover') or body.get('resume_from') is not None or not available['crossover']:
+                            raise ValueError('固定クロスオーバーは新規基準測定で実行してください')
+                        fixed_crossover_plan = deepcopy(available['crossover'])
+                        fixed_crossover_plan['trials'] = [fixed_trial]
+                        crossover.fixed_config(config, fixed_crossover_plan)
                     crossover_plan = None
                     crossover_trial = options.get('crossover_trial')
                     manual_delays = options.get('manual_delays')
@@ -1027,6 +1036,20 @@ class Handler(BaseHTTPRequestHandler):
                                    fir=options.get('fir',False),fir_only=options.get('fir_only',False),timing=options.get('timing',False),
                                    crossover=options.get('crossover',False),crossover_plan=crossover_plan,
                                    compare_filters=options.get('compare_filters',False))
+                    if fixed_crossover_plan is not None:
+                        options['fixed_crossover_plan'] = fixed_crossover_plan
+                    if raw_options.get('microphone_orientation_deg') is not None:
+                        from .model import number
+                        angle=raw_options['microphone_orientation_deg']
+                        number(angle,0,180,'マイクの向き')
+                        options['microphone_orientation_deg']=angle
+
+                    if raw_options.get('position') is not None:
+                        options['position']=raw_options['position']
+                    if raw_options.get('measurement_only'):
+                        if not raw_options.get('virtual_design') or not options['timing'] or diagnostic_request is not None:
+                            raise ValueError('基準測定専用モードの条件不正')
+                        options['measurement_only']=True
                     if raw_options.get('virtual_design'):
                         if diagnostic_request is not None or not options['compare_filters'] or requested_manual_filters is not None or manual_delays is not None or manual_adjustments is not None or crossover_trial is not None:
                             raise ValueError('仮想自動補正は個別手動指定と併用できません')
@@ -1067,6 +1090,33 @@ class Handler(BaseHTTPRequestHandler):
                             raise ValueError('電気診断条件の重複')
                         saved_electrical_diagnostics(config,raw_options['electrical_source_run'])
                         options['electrical_source_run']=raw_options['electrical_source_run']
+                    if raw_options.get('reference_output') is not None:
+                        if not raw_options.get('measurement_only') or raw_options.get('retry_from') is None or raw_options['reference_output'] not in {r['id'] for r in active_outputs(config)}:
+                            raise ValueError('固定基準出力の指定条件不正')
+                        options['reference_output']=raw_options['reference_output']
+                    if raw_options.get('reference_band') is not None:
+                        from .model import band
+                        if not options.get('reference_output'):
+                            raise ValueError('基準マーカー帯域の指定条件不正')
+                        row=next(r for r in active_outputs(config) if r['id']==options['reference_output'])
+                        low,high=band(raw_options['reference_band'],max(row['measurement_hz'][0]*1.1,1000),
+                                      min(row['measurement_hz'][1]/1.1,8000),'基準マーカー帯域')
+                        if high/low<2:
+                            raise ValueError('基準マーカー帯域が狭すぎます')
+                        options['reference_band']=[low,high]
+                    if raw_options.get('reference_target_bands') is not None:
+                        from .model import band
+                        requested=raw_options['reference_target_bands']
+                        active={r['id']:r for r in active_outputs(config)}
+                        if not options.get('reference_output') or not isinstance(requested,dict) or set(requested)-set(active):
+                            raise ValueError('補足基準スイープ指定不正')
+                        checked={}
+                        for output,values in requested.items():
+                            low,high=band(values,*active[output]['measurement_hz'],'補足基準スイープ帯域')
+                            if high/low<2.5:
+                                raise ValueError('補足基準スイープ帯域が狭すぎます')
+                            checked[output]=[low,high]
+                        options['reference_target_bands']=checked
                     if raw_options.get('retry_from') is not None:
                         from .hat_workflow import measurement_budget
                         options['retry_from'] = raw_options['retry_from']

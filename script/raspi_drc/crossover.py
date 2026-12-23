@@ -105,6 +105,18 @@ def candidate_config(config, trial, options):
     return result
 
 
+def fixed_config(config, plan=None):
+    """Apply an explicitly selected crossover to the measurement baseline."""
+    if plan is None:
+        return deepcopy(config)
+    from .backend import active_outputs
+    from .model import validate
+    plan = search_options(config, active_outputs(config), plan)
+    if len(plan['trials']) != 1:
+        raise ValueError('固定クロスオーバーには指定値が1件必要です')
+    return validate(candidate_config(config, plan['trials'][0], plan))
+
+
 def selected_sections(config):
     return {row['id']:row['crossover'] for row in config['outputs'] if row.get('crossover')}
 

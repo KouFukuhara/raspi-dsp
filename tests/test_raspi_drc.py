@@ -799,6 +799,25 @@ class RaspiDrcTest(unittest.TestCase):
                     search_level(probe, -40, -30, -30, 25, limits, .45)
                 self.assertEqual(len(levels), expected)
 
+    def test_level_search_rechecks_noise_at_same_level(self):
+        from script.raspi_drc.level_search import search_level
+        limits = dict(self.config['measurement']['level_search'], step_db=5)
+        for stable in (True,False):
+            levels=[]
+            def probe(level):
+                levels.append(level)
+                noise = [-78.,-84.,-84. if stable else -78.][len(levels)-1]
+                return dict(output_peak_dbfs=level-2,peak_dbfs=level-20,response_dbfs=level-25,
+                            noise_rms_dbfs=noise,snr_db=20. if len(levels)==1 else 30.,
+                            response_confirmed=True)
+            if stable:
+                self.assertEqual(search_level(probe,-40,-20,-5,28,limits,1,
+                                              allow_noise_recheck=True),-35)
+            else:
+                with self.assertRaisesRegex(ValueError,'暗騒音'):
+                    search_level(probe,-40,-20,-5,28,limits,1,allow_noise_recheck=True)
+            self.assertEqual(levels,[-40,-35,-35])
+
     def test_level_search_stops_at_approved_limit(self):
         from script.raspi_drc.level_search import search_level
         levels = []

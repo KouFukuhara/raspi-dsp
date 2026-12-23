@@ -1,6 +1,6 @@
 """Independent wideband acoustic reference and protected target sweep processing."""
 import numpy as np
-from scipy.signal import fftconvolve, find_peaks
+from scipy.signal import fftconvolve, find_peaks, butter, sosfiltfilt
 from .numerics import core
 
 
@@ -21,7 +21,7 @@ def reference_frames(reference_band, target_band, duration, reference_level, tar
     return frames,target,marker,p1,p2
 
 
-def alignment(recorded, marker, p1,p2, options, quality):
+def alignment(recorded, marker, p1,p2, options, quality, *, reference_band=None):
     """Two wideband reference arrivals locate the DAC time axis, without target alignment."""
     y=np.asarray(recorded,dtype=float); m=np.asarray(marker,dtype=float)
     if y.ndim!=1 or not np.isfinite(y).all() or not np.isfinite(m).all() or not np.any(m):
@@ -37,7 +37,7 @@ def alignment(recorded, marker, p1,p2, options, quality):
         energy=fftconvolve(segment**2,np.ones(len(m)),mode='valid')
         norm=abs(corr)/np.sqrt(np.maximum(energy,1e-30)*np.dot(m,m))
         index=int(np.argmax(norm))
-        if index in (0,len(norm)-1) or norm[index]<options['timing_correlation']:
+        if index in (0,len(norm)-1) or norm[index]<.12:
             raise core.QualityError('共通基準マーカー相関不足')
         peaks,_=find_peaks(norm)
         alternatives=norm[peaks[abs(peaks-index)>round(.001*core.FS)]]
@@ -55,20 +55,56 @@ def alignment(recorded, marker, p1,p2, options, quality):
         raise core.QualityError('共通基準ドリフトまたは極性不一致')
     # Re-match the recorded reference to itself to reject unstable reference
     # paths. The source/recorded waveform match remains required above.
+    match_mode='source'
+    diagnostic=None
     try:
         rematched,_,similarity=core.rematch_marker(y,m,p1,p2,positions[0],signs[0],quality['drift_ppm'])
     except ValueError as error:
-        raise core.QualityError('共通基準の再照合不足') from error
+        if reference_band is None:
+            raise core.QualityError('共通基準の再照合不足') from error
+        # Reject out-of-band cabin noise in the recorded-to-recorded match only.
+        # rematch_marker still verifies the original raw marker at the proposed
+        # arrival and checks polarity, clock drift and correlation.
+        diagnostic=sosfiltfilt(butter(4,reference_band,btype='bandpass',fs=core.FS,output='sos'),y)
+        try:
+            rematched,_,similarity=core.rematch_marker(y,m,p1,p2,positions[0],signs[0],
+                quality['drift_ppm'],match_signal=diagnostic)
+        except ValueError as retry_error:
+            raise core.QualityError('共通基準の再照合不足') from retry_error
+        match_mode='band_limited_rematch'
     residual=abs(rematched-positions[1])
     if residual>options['timing_repeat_ms']*core.FS/1000:
         raise core.QualityError('共通基準の再照合時刻不一致')
+    # A loudspeaker and the cabin alter the digital marker waveform. The
+    # existing raw-marker detection floor still identifies both distinct peaks;
+    # when the source correlation is below the acoustic timing threshold,
+    # additionally require a strong recorded-to-recorded match and marker SNR.
+    marker_snr=[]
+    if min(correlations)<options['timing_correlation'] or match_mode=='band_limited_rematch':
+        first=round(positions[0])
+        # SNR must be measured in the actual reference-signal band. Use this
+        # filtered copy only for the quality diagnostic, never for alignment or H.
+        if diagnostic is None:
+            diagnostic=y if reference_band is None else sosfiltfilt(butter(4,reference_band,btype='bandpass',fs=core.FS,output='sos'),y)
+        noise=diagnostic[first-core.FS:first-core.FS//2]
+        if len(noise)!=core.FS//2 or similarity<max(.6,options['timing_correlation']):
+            raise core.QualityError('共通基準の録音波形再照合不足')
+        noise_rms=core.rms(noise)
+        marker_snr=[core.noise_subtracted_snr(noise_rms,core.rms(diagnostic[round(pos):round(pos)+len(m)]))
+                    for pos in positions]
+        if min(marker_snr)<quality['snr_db']:
+            raise core.QualityError('共通基準マーカーのSNR不足',marker_snr_db=marker_snr)
+        if match_mode=='source':
+            match_mode='recorded_reference'
     return dict(reference_arrivals=positions,reference_correlations=correlations,
         reference_polarity=signs[0],clock_scale=scale,drift_ppm=drift,
-        reference_rematch_correlation=similarity,timing_uncertainty_samples=max(.5,residual))
+        reference_rematch_correlation=similarity,timing_uncertainty_samples=max(.5,residual),
+        reference_match_mode=match_mode,reference_marker_snr_db=marker_snr,
+        reference_marker_snr_band_hz=list(reference_band) if reference_band is not None else None)
 
 
-def analyze(recorded,target,marker,p1,p2,target_band,duration,calibration,quality,options):
-    sync=alignment(recorded,marker,p1,p2,options,quality)
+def analyze(recorded,target,marker,p1,p2,target_band,duration,calibration,quality,options, *, reference_band=None):
+    sync=alignment(recorded,marker,p1,p2,options,quality,reference_band=reference_band)
     timing={}
     magnitude,valid,info=core.analyze(target,recorded,marker,p1,p2,*target_band,duration,
         calibration,quality,timing=timing,alignment=sync)
@@ -77,4 +113,6 @@ def analyze(recorded,target,marker,p1,p2,target_band,duration,calibration,qualit
     # Normalize the complex magnitude to the calibrated smoothed measurement
     # used for filter evaluation, preserving the common-reference phase.
     transfer=10**(magnitude/20)*np.exp(1j*np.angle(transfer))
+    sync.update(phase_tolerance_degrees=15,phase_maximum_hz=float(15*core.FS/(360*sync['timing_uncertainty_samples'])),
+                phase_valid_bins=int(np.count_nonzero(phase_valid)), phase_excluded_bins=int(np.count_nonzero(valid&~phase_valid)))
     return magnitude,valid,transfer,phase_valid,dict(info,**{'common_reference':sync})

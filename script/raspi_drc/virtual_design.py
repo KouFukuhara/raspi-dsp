@@ -1,5 +1,6 @@
 """Bounded offline candidate search. No audio devices or DSP clients are opened."""
 from copy import deepcopy
+import json
 from pathlib import Path
 from datetime import date
 import uuid
@@ -15,6 +16,41 @@ from .measurement_model import load_model, save_model, validate_coherent_model
 from .model import atomic_json, fingerprint
 from .numerics import core
 from .paths import RUNS_DIR
+
+
+# Virtual comparison policy. The measurement/adoption quality gates are separate.
+MAX_POSITION_DEGRADATION_DB = 0.5
+TARGET_RMS_GOAL_DB = 4.0
+
+
+def position_quality(observations):
+    """Score locations equally from fixed-band, fixed-anchor RMS pairs.
+
+    For each position, average available observations within each category,
+    then average categories. An absent category never creates a synthetic score.
+    Also bound each available observation so averaging cannot hide degradation.
+    """
+    locations = {}
+    worst_degradation = 0.
+    for position, categories in observations.items():
+        means = []
+        for pairs in categories.values():
+            values = np.asarray(pairs, dtype=float)
+            if values.ndim != 2 or values.shape[1] != 2 or not len(values) or not np.isfinite(values).all():
+                raise ValueError('位置別RMS評価データ不正')
+            means.append(values.mean(axis=0))
+            worst_degradation = max(worst_degradation, float(np.max(values[:,1]-values[:,0])))
+        if not means:
+            raise ValueError('位置別RMS評価データ不足')
+        before, after = np.mean(means, axis=0)
+        locations[position] = dict(before_db=float(before), after_db=float(after),
+            improvement_db=float(before-after), target_goal_achieved=bool(after<=TARGET_RMS_GOAL_DB),
+            target_goal_excess_db=float(max(0.,after-TARGET_RMS_GOAL_DB)))
+    if not locations:
+        raise ValueError('位置別RMS評価データ不足')
+    return dict(positions=locations, mean_improvement_db=float(np.mean([v['improvement_db'] for v in locations.values()])),
+        maximum_observed_degradation_db=worst_degradation, allowed_degradation_db=MAX_POSITION_DEGRADATION_DB,
+        target_rms_goal_db=TARGET_RMS_GOAL_DB, within_degradation_limit=worst_degradation<=MAX_POSITION_DEGRADATION_DB+1e-9)
 
 
 def _fit_output(config, row, model, index, constraint):
@@ -56,8 +92,8 @@ def _fit_output(config, row, model, index, constraint):
         test_before = np.sqrt(np.mean(test_error[:,band]**2,axis=1))
         train_after = np.sqrt(np.mean((error[:,band]+correction[band])**2,axis=1))
         test_after = np.sqrt(np.mean((test_error[:,band]+correction[band])**2,axis=1))
-        independently_improved = bool(np.min(train_before-train_after)>=-1e-8
-            and np.min(test_before-test_after)>=-1e-8
+        independently_improved = bool(np.min(train_before-train_after)>=-MAX_POSITION_DEGRADATION_DB-1e-8
+            and np.min(test_before-test_after)>=-MAX_POSITION_DEGRADATION_DB-1e-8
             and np.mean(test_before-test_after)>=config['quality']['improvement_db'])
         result[kind] = dict(filters=filters,fir=fir,valid_ranges_hz=ranges(band),
             frequency_hz=core.GRID[band].tolist(),target=target[band].tolist(),
@@ -66,6 +102,8 @@ def _fit_output(config, row, model, index, constraint):
             training_before_db=train_before.tolist(),training_after_db=train_after.tolist(),
             validation_before_db=test_before.tolist(),validation_after_db=test_after.tolist(),
             validation_improvement_db=float(np.mean(test_before-test_after)),
+            target_rms_goal_db=TARGET_RMS_GOAL_DB,
+            target_goal_achieved=[bool(value<=TARGET_RMS_GOAL_DB) for value in test_after],
             eligible=independently_improved and bool(filters or fir))
     return result
 
@@ -109,13 +147,22 @@ def design(config, model, *, constraints=None):
         else:
             configuration_hash=None
         score=float(sum(gains)/len(rows)) if gains else 0.
+        observations = {}
+        for i, position in enumerate(model.positions):
+            pairs = [(value['validation_before_db'][i],
+                      value['validation_after_db'][i] if output in filters else value['validation_before_db'][i])
+                     for output,value in output_results.items()]
+            if pairs:
+                observations[position] = {'individual': pairs}
+        quality = position_quality(observations) if observations else None
         modes[kind]=dict(eligible=eligible,reason=reason,score_db=score,outputs=output_results,
-            filters=filters,firs=firs,configuration_hash=configuration_hash)
+            filters=filters,firs=firs,configuration_hash=configuration_hash,position_quality=quality)
     ranked=sorted((kind for kind in modes if modes[kind]['eligible']), key=lambda kind:-modes[kind]['score_db'])
     return dict(schema_version=1, predicted=True, measured=False, settings_hash=model.settings_hash,
         design_settings_hash=fingerprint(config),positions=model.positions,outputs=model.outputs,
         phase_reference='individual_marker',crossover_status='共通基準と合成実測の検証後に探索',
         diagnostic_constraints=bool(constraints),ranked=ranked,modes=modes,
+        virtual_quality_policy=dict(max_position_degradation_db=MAX_POSITION_DEGRADATION_DB,target_rms_goal_db=TARGET_RMS_GOAL_DB),
         selected=ranked[0] if ranked else None)
 
 
@@ -168,7 +215,7 @@ def coherent_search(config, models):
         correction=np.divide(native,baseline,out=np.ones_like(native),where=abs(baseline)>1e-8)
         for index,row in enumerate(rows):
             correction[index]*=np.exp(-2j*np.pi*core.GRID*delays.get(row['id'],0)/rate)
-        scores=[];train=[];details=[]
+        scores=[];train=[];details=[];training_observations={};validation_observations={}
         for key in required:
             model=models[key];active=model['active'];band=model['valid'].copy()
             if 'crossover' in label:
@@ -186,12 +233,18 @@ def coherent_search(config, models):
             a=np.sqrt(np.mean((before[:,band]-anchor-target[band])**2,axis=1))
             b=np.sqrt(np.mean((after[:,band]-anchor-target[band])**2,axis=1))
             train.append(float(np.mean(a[:-1]-b[:-1])));scores.append(float(a[-1]-b[-1]))
+            training_observations.setdefault(key[0],{}).setdefault('combined',[]).append((float(a[:-1].mean()),float(b[:-1].mean())))
+            validation_observations.setdefault(key[0],{}).setdefault('combined',[]).append((float(a[-1]),float(b[-1])))
             details.append(dict(position=key[0],group=key[1],validation_improvement_db=scores[-1],
                 validation_rms_db=model['validation_rms_db'],valid_ranges_hz=ranges(band)))
         if len(scores)!=len(required):
             continue
-        eligible=bool(min(scores)>=0 and min(train)>=0 and np.mean(scores)>=config['quality']['improvement_db'])
-        results.append(dict(label,delays=delays,eligible=eligible,score_db=float(np.mean(scores)),groups=details,
+        training_quality=position_quality(training_observations)
+        validation_quality=position_quality(validation_observations)
+        eligible=bool(training_quality['within_degradation_limit'] and validation_quality['within_degradation_limit']
+                      and validation_quality['mean_improvement_db']>=config['quality']['improvement_db'])
+        results.append(dict(label,delays=delays,eligible=eligible,score_db=validation_quality['mean_improvement_db'],groups=details,
+            training_position_quality=training_quality,validation_position_quality=validation_quality,
             configuration_hash=manifest['configuration_hash'],crossovers=crossover.selected_sections(candidate),
             trims_db={row['id']:row.get('trim_db',0) for row in candidate_rows},
             polarities={row['id']:row.get('polarity',1) for row in candidate_rows}))
@@ -200,15 +253,31 @@ def coherent_search(config, models):
                 selected=ranked[0] if ranked else None,candidates=results)
 
 
-def from_run(source, config, *, positions=None, settings_hash=None, constraints=None, destination=None):
+def from_run(source, config, *, positions=None, settings_hash=None, constraints=None, destination=None, coherent_source=None):
     model=load_model(source,config,positions=positions,settings_hash=settings_hash)
+    from .measurement_model import excitation_compatibility
+    from .diagnostics import settings as diagnostic_settings
+    report=json.loads((Path(source)/'report.json').read_text())
+    output_records={item['position']:{row['id']:row for row in item.get('outputs',[])}
+                    for item in report.get('initial_positions',[])}
+    compatible,excitation=excitation_compatibility(model,output_records,diagnostic_settings()['maximum_level_deviation_db'])
+    if len(model.positions)>1:
+        if constraints is None:
+            constraints = compatible
+        else:
+            constraints = {output:np.asarray(constraints.get(output,np.zeros(len(core.GRID),bool)))&compatible[output]
+                           &np.logical_and.reduce([np.isin(core.GRID,output_records.get(pos,{}).get(output,{}).get('diagnostics',{}).get('A',{}).get('valid_frequency_hz',[])) for pos in model.positions])
+                           for output in model.outputs}
     result=design(config,model,constraints=constraints)
-    coherent=validate_coherent_model(source,config,model.positions)
+    result['excitation_compatibility']=excitation
+    coherent=validate_coherent_model(source if coherent_source is None else coherent_source,config,model.positions)
     if coherent:
         result['phase_reference']='verified_common_reference'
         result['coherent_groups']=[dict(position=key[0],group=key[1],validation_rms_db=value['validation_rms_db'],
             valid_ranges_hz=value['valid_ranges_hz']) for key,value in coherent.items()]
-    result['coherent_search']=coherent_search(config,coherent)
+    result['coherent_search']=(coherent_search(config,coherent)
+        if report.get('options',{}).get('crossover') and not report.get('options',{}).get('fixed_crossover_plan')
+        else dict(eligible=False,reason='固定クロス・保護設定を維持',candidates=[]))
     destination=Path(destination) if destination else RUNS_DIR/'offline_design'/uuid.uuid4().hex
     save_model(model,destination)
     if coherent:
@@ -224,7 +293,9 @@ def from_run(source, config, *, positions=None, settings_hash=None, constraints=
             electrical_real=electrical.real,electrical_imag=electrical.imag,
             mask_phase=np.asarray([item['valid'] for _,item in entries]),
             validation_rms_db=np.asarray([item['validation_rms_db'] for _,item in entries]))
-    result.update(id=destination.name,source_run=Path(source).name,created_date=date.today().isoformat())
+    result.update(id=destination.name,source_run=Path(source).name,
+                  coherent_source_run=Path(source if coherent_source is None else coherent_source).name,
+                  created_date=date.today().isoformat())
     atomic_json(destination/'report.json',result)
     return result
 

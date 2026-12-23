@@ -424,6 +424,21 @@ class HatWorkflowTest(unittest.TestCase):
                     self.assertTrue((destination/'positions'/position/'combined-all'/f'{label}-1.npz').exists())
             self.assertTrue(self.client.muted)
 
+    def test_virtual_position_quality_weights_locations_and_absolute_goal(self):
+        from script.raspi_drc.virtual_design import position_quality
+        observations = {
+            'center': {'individual': [(5.,4.), (3.,3.)], 'combined': [(4.,3.), (4.,3.)]},
+            'left': {'individual': [(4.,4.5)]},
+            'right': {'combined': [(5.,4.)]},
+        }
+        result = position_quality(observations)
+        self.assertTrue(result['within_degradation_limit'])
+        self.assertAlmostEqual(result['mean_improvement_db'], (0.75 - 0.5 + 1.) / 3)
+        self.assertTrue(result['positions']['right']['target_goal_achieved'])
+        self.assertFalse(result['positions']['left']['target_goal_achieved'])
+        observations['left']['individual'] = [(4.,4.51)]
+        self.assertFalse(position_quality(observations)['within_degradation_limit'])
+
     def test_virtual_design_expands_to_tweeters_and_distinct_crossover_domains(self):
         from script.raspi_drc import crossover, virtual_design
         from script.raspi_drc.measurement_model import MeasurementModel
@@ -457,6 +472,93 @@ class HatWorkflowTest(unittest.TestCase):
                 config['hat_workflow']['crossover_searches']=[low,low]
                 with self.assertRaises(ValueError):
                     crossover.search_plans(config,rows)
+
+    def test_fixed_left_reference_measurement_restores_without_candidate(self):
+        self.config['measurement']['positions']=['driver_center','driver_left','driver_right']
+        self.config['outputs'][2].update(enabled=False,muted=True)
+        with tempfile.TemporaryDirectory() as folder, patch.object(hat,'measure_virtual_reference',
+                return_value=dict(accepted=False,outputs=[],reason='mock reference')) as reference:
+            # One logical output cannot request the multi-output reference, but
+            # the position and measurement-only restore path must still work.
+            destination=self.run_worker(Path(folder),lambda:None,
+                lambda probe,*args:self.capture(probe,*args),
+                options=dict(layout='single',position='driver_left',fir=True,timing=True,
+                             compare_filters=True,virtual_design=True,measurement_only=True))
+            report=hat_profile.read(destination/'report.json')
+            self.assertEqual(report['positions'],['driver_left'])
+            self.assertTrue(report['complete'])
+            self.assertTrue(report['measurement_only'])
+            self.assertTrue((destination/'initial-positions'/'driver_left'/'ch1'/'A-1.npz').exists())
+            self.assertFalse((destination/'candidate.json').exists())
+            self.assertEqual(fingerprint(self.client.config),fingerprint(self.original))
+            self.assertTrue(self.client.muted)
+            reference.assert_not_called()
+        with self.assertRaises(ValueError):
+            hat.selected_positions(self.config,'single','invalid')
+
+    def test_virtual_reference_precedes_optional_candidate_budget(self):
+        self.hw['max_iterations'] = 1
+        self.hw['max_total_signal_seconds'] = 100
+        with tempfile.TemporaryDirectory() as folder, patch.object(hat, 'measure_virtual_reference',
+                side_effect=ValueError('reference priority reached')) as reference:
+            with self.assertRaisesRegex(ValueError, 'reference priority reached'):
+                self.run_worker(Path(folder), lambda: None, lambda probe,*args:self.capture(probe,*args),
+                    options=dict(layout='single', fir=True, timing=True, compare_filters=True, virtual_design=True))
+            reference.assert_called_once()
+            self.assertTrue(self.client.muted)
+            self.assertEqual(fingerprint(self.client.config), fingerprint(self.original))
+
+    def test_virtual_design_accepts_new_reference_for_saved_baseline(self):
+        from types import SimpleNamespace
+        from script.raspi_drc import virtual_design
+        model=SimpleNamespace(positions=['driver_center'], outputs=['out1','out3'], records=[])
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            (root/'old-baseline').mkdir()
+            atomic_json(root/'old-baseline'/'report.json',dict(initial_positions=[],options={}))
+            with patch.object(virtual_design,'load_model',return_value=model) as load_data, \
+                    patch.object(virtual_design,'design',return_value={}), \
+                    patch.object(virtual_design,'validate_coherent_model',return_value={}) as validate, \
+                    patch.object(virtual_design,'save_model'), patch.object(virtual_design,'atomic_json'):
+                result=virtual_design.from_run(root/'old-baseline',self.config,destination=root/'prediction',
+                                               coherent_source=root/'new-reference')
+            self.assertEqual(load_data.call_args.args[0],root/'old-baseline')
+            validate.assert_called_once_with(root/'new-reference',self.config,model.positions)
+            self.assertEqual(result['source_run'],'old-baseline')
+            self.assertEqual(result['coherent_source_run'],'new-reference')
+
+    def test_virtual_reference_reuses_matching_recordings(self):
+        self.config['outputs'][2].update(enabled=False, muted=True)
+        rows=hat.output_plan(self.config)
+        route,_=hat.protected_preview(self.config,self.hw['measurement_capture_device'],self.hw['playback_device'],measurement_output='out1')
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            baseline=root/'baseline';(baseline/'ch1').mkdir(parents=True)
+            atomic_json(baseline/'ch1'/'A-configuration.json',route)
+            atomic_json(baseline/'ch1'/'level.json',dict(input_dbfs=-20))
+            previous=root/'prior-reference';(previous/'out1').mkdir(parents=True)
+            low=max(rows[0]['measurement_hz'][0]*1.1,1000)
+            high=min(rows[0]['measurement_hz'][1]/1.1,8000)
+            atomic_json(previous/'report.json',dict(reference='out1',band_hz=[low,high]))
+            for step in route['pipeline'][1:]:
+                route['filters'][step['names'][-1]]['parameters']['clip_limit']=float(rows[0]['measurement_max_dbfs'])
+            atomic_json(previous/'out1'/'configuration.json',route)
+            mask=np.ones(len(hat.core.GRID),dtype=bool)
+            for repeat in (1,2):
+                stem=previous/'out1'/f'A-{repeat}'
+                atomic_json(stem.with_suffix('.json'),dict(common_reference=dict(reference_rematch_correlation=.95,drift_ppm=0)))
+                np.savez_compressed(stem.with_suffix('.npz'),frequency=hat.core.GRID,valid=mask,phase_valid=mask,
+                    phase_reference='common_reference',reference_id='out1',transfer_real=mask.astype(float),transfer_imag=np.zeros(len(mask)))
+            with patch.object(hat,'RUNS_DIR',root), patch.object(hat,'check_configuration'), patch.object(hat,'check_microphone'), \
+                    patch.object(hat,'HatProbe') as probe:
+                from unittest.mock import Mock
+                transition=Mock();spend=Mock();destination=root/'new-reference'
+                result=hat.measure_virtual_reference(self.config,rows,{'out1':-20},destination,None,transition,lambda:None,
+                    None,spend,lambda *a,**k:None,baseline_root=baseline,reuse_roots=[previous])
+            probe.assert_not_called();transition.switch.assert_not_called();spend.assert_not_called()
+            self.assertEqual(len(result['outputs'][0]['trials']),2)
+            self.assertTrue(all('reused_from' in trial for trial in result['outputs'][0]['trials']))
+            self.assertTrue((destination/'out1'/'A-2.npz').is_file())
 
     def test_virtual_design_measures_only_ranked_family(self):
         self.config['outputs'][2].update(enabled=False, muted=True)

@@ -89,6 +89,28 @@ class AdvancedHatTest(unittest.TestCase):
         with self.assertRaises(core.QualityError):
             ref.alignment(np.zeros_like(recorded),marker,p1,p2,options,quality)
 
+    def test_wideband_reference_matches_recorded_reflections(self):
+        from scipy.signal import fftconvolve
+        from script.raspi_drc import reference_measurement as ref
+        frames,target,marker,p1,p2=ref.reference_frames((1000,8000),(30,160),4,-25,-25)
+        impulse=np.zeros(2000)
+        impulse[np.arange(12)*100]=np.r_[1.,np.full(11,.6)]
+        colored=fftconvolve(frames[:,0],impulse)
+        recorded=np.pad(colored,(2400,3000))+np.pad(frames[:,1],(2592,2808+len(impulse)-1))
+        result=ref.alignment(recorded,marker,p1,p2,self.hw['advanced'],self.config['quality'])
+        self.assertEqual(result['reference_match_mode'],'recorded_reference')
+        self.assertLess(max(result['reference_correlations']),self.hw['advanced']['timing_correlation'])
+        self.assertGreater(result['reference_rematch_correlation'],.95)
+        self.assertAlmostEqual(result['reference_arrivals'][0],p1*core.FS+2400,delta=1)
+        # A missing second marker and a recording dominated by noise must still fail.
+        missing=recorded.copy();start=round(p2*core.FS+2400);missing[start:start+len(marker)+len(impulse)]=0
+        with self.assertRaises(core.QualityError):
+            ref.alignment(missing,marker,p1,p2,self.hw['advanced'],self.config['quality'])
+        noisy=recorded.copy();noise=np.random.default_rng(42).normal(0,.2,core.FS//2)
+        noisy[(p1-1)*core.FS+2400: (p1-1)*core.FS+2400+len(noise)]+=noise
+        with self.assertRaises(core.QualityError):
+            ref.alignment(noisy,marker,p1,p2,self.hw['advanced'],self.config['quality'])
+
     def test_acoustic_reference_with_independent_clock(self):
         marker=core.sweep(500,6000,.45,-30,.025)
         positions=[2,4,6,8,10]
