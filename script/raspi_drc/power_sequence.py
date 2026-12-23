@@ -55,9 +55,11 @@ def start(client, pause=time.sleep, *, expected_hash=None, caps=(0, 0)):
 
 def stop(client, pause=time.sleep):
     client.set_mute(True)
+    channels = len(client.command('GetPlaybackSignalPeak'))
+    require(channels > 0, '停止時のDSP出力チャンネル取得失敗')
     pause(.5)
     for _ in range(20):
-        if quiet(client):
+        if quiet(client, channels):
             return
         pause(.1)
     raise ValueError('停止前のミュートを確認できません')

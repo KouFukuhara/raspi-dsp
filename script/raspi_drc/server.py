@@ -7,6 +7,7 @@ import json
 import math
 import os
 import socket
+import signal
 import struct
 import subprocess
 import sys
@@ -1153,6 +1154,18 @@ def main():
     parser.add_argument('--port', type=int, default=8765)
     parser.add_argument('--host', choices=('0.0.0.0', '127.0.0.1'), default='0.0.0.0')
     args = parser.parse_args()
+    def stop_service(_signum, _frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, stop_service)
+    if os.environ.get('INVOCATION_ID'):
+        # The server already imports the numerical/audio modules. Keep the
+        # existing verified boot sequence in this process to avoid importing
+        # the same stack twice, and publish the Web endpoint only afterwards.
+        from .power_sequence import hat_boot
+        try:
+            hat_boot()
+        except Exception as error:
+            print(f'DSP起動確認に失敗しました。Webで状態を確認してください。: {error}', file=sys.stderr, flush=True)
     server = Server(args.port, args.host)
     print(f'このコンピューター: http://127.0.0.1:{server.server_port}', flush=True)
     if args.host == '0.0.0.0':

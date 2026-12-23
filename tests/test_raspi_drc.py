@@ -1073,6 +1073,12 @@ class RaspiDrcTest(unittest.TestCase):
         self.assertEqual([event[1] for event in client.events[1:]], list(range(-55, 1, 5)))
         stop(client, pause=lambda _: None)
         self.assertTrue(client.muted)
+        class EightChannelClient(FakeClient):
+            def command(self, name):
+                return [-1000.] * 8 if name == 'GetPlaybackSignalPeak' else super().command(name)
+        client8 = EightChannelClient()
+        stop(client8, pause=lambda _: None)
+        self.assertTrue(client8.muted)
         for fail_at in (-60, -40):
             client = FakeClient(fail_at)
             with self.assertRaisesRegex(ValueError, '起動時'):
