@@ -238,9 +238,14 @@ class HatWorkflowTest(unittest.TestCase):
     def capture(self, probe, waveform, stem, lo, hi):
         probe.check_unchanged()
         mapping = self.client.config['mixers']['routing']['mapping']
-        self.assertEqual([entry['dest'] for entry in mapping if not entry['mute']], probe.channels)
+        active = [entry['dest'] for entry in mapping if not entry['mute']]
+        self.assertEqual(active, sorted(probe.channels) if waveform.ndim==2 else probe.channels)
         for channel in probe.channels:
-            self.assertEqual(mapping[channel]['sources'][0]['channel'], 0)
+            source = mapping[channel]['sources'][0]['channel']
+            if waveform.ndim == 2:
+                self.assertIn(source, range(waveform.shape[1]))
+            else:
+                self.assertEqual(source, 0)
         predicted = probe.predicted_peak(waveform)
         self.assertLessEqual(predicted, probe.cap-3)
         probe.begin_playback()
@@ -497,7 +502,14 @@ class HatWorkflowTest(unittest.TestCase):
             self.assertFalse((destination/'initial-positions/driver_center/shared-reference/groups/combined-all').exists())
             self.assertFalse(report['virtual_references']['driver_center']['group_baseline_measured'])
             self.assertTrue(report['virtual_references']['driver_right']['group_baseline_measured'])
-            self.assertFalse(any((destination/'initial-positions').glob('*/shared-reference/out*/A-*.npz')))
+            evidence = report['combined_evidence']['driver_right']
+            self.assertTrue(evidence['paths']['all']['recorded'])
+            self.assertIsNotNone(evidence['left_minus_right'])
+            self.assertFalse(evidence['phase_verified'])
+            self.assertTrue(report['virtual_references']['driver_right']['outputs'])
+            self.assertFalse(report['virtual_references']['driver_right']['accepted'])
+            for pos in ('driver_center','driver_left'):
+                self.assertNotIn('outputs',report['virtual_references'][pos])
             self.assertFalse(report['complete'])
             self.assertFalse(report['partial_design']['application_allowed'])
             self.assertTrue((destination/'initial-positions'/'driver_right'/'ch3'/'A-2.npz').exists())
@@ -508,7 +520,8 @@ class HatWorkflowTest(unittest.TestCase):
         def groups(*args,**kwargs):
             self.assertTrue(kwargs.get('baseline_only'))
             name=kwargs['paths'][0][0]
-            kwargs['captured_groups'][name]=(['mock'],dict(cap_dbfs=-45))
+            zero=np.zeros_like(hat.core.GRID)
+            kwargs['captured_groups'][name]=([(zero,zero==0,zero,[])],dict(cap_dbfs=-45))
             events.append('group')
         def reference(*args,**kwargs):
             events.append('phase')

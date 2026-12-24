@@ -187,12 +187,19 @@ def analyze(x,y,marker,p1,p2,lo,hi,duration,cal,q,*, timing=None, alignment=None
     yy=sinc_sample(y,a-scale*p1*FS+scale*(np.arange(start,end)-.15*FS))
     xx=x[start:end]; noise=yy[:FS//2]; sig=yy[round(1.3*FS):round((duration+.8)*FS)]
     noise_rms, active_rms = rms(noise), rms(sig)
+    # Quiet window 1.2–1.7 s after excitation, before the trailing marker.
+    after=sinc_sample(y,a-scale*p1*FS+scale*(round((p2-.8)*FS)+np.arange(FS//2)))
+    info.update(noise_before_dbfs=float(db(noise_rms)),noise_after_dbfs=float(db(rms(after))))
+    if q.get('check_post_noise'):
+        noise_rms=max(noise_rms,rms(after))
     if q.get('snr_band_hz') is not None:
         # Only the SNR diagnostic uses the requested measurement bandwidth.
         # Response calculation and per-band noise estimation still use the original recording.
         info['wideband_snr_db'] = noise_subtracted_snr(noise_rms, active_rms)
         diagnostic = sosfiltfilt(butter(4, q['snr_band_hz'], btype='bandpass', fs=FS, output='sos'), yy)
         noise_rms = rms(diagnostic[:FS//2])
+        if q.get('check_post_noise'):
+            noise_rms=max(noise_rms,rms(sosfiltfilt(butter(4,q['snr_band_hz'],btype='bandpass',fs=FS,output='sos'),after)))
         active_rms = rms(diagnostic[round(1.3*FS):round((duration+.8)*FS)])
         info['snr_band_hz'] = q['snr_band_hz']
     # Remove the estimated noise power, as in the per-band quality check.
@@ -222,6 +229,8 @@ def analyze(x,y,marker,p1,p2,lo,hi,duration,cal,q,*, timing=None, alignment=None
         for quiet in (y[FS//2:FS], yy[-FS//2:]):
             spectrum = rfft(quiet*w,n)
             noise_power = np.maximum(noise_power, abs(spectrum)**2*len(yy)/np.sum(w*w))
+    if q.get('check_post_noise'):
+        noise_power=np.maximum(noise_power,abs(rfft(after*w,n))**2*len(yy)/np.sum(w*w))
     quality=np.full(len(GRID),-300.)
     for i in np.flatnonzero(valid):
         g=GRID[i]; l,r=np.searchsorted(f,[g/2**(1/12),g*2**(1/12)]); band=slice(l,r)
@@ -238,14 +247,16 @@ def analyze(x,y,marker,p1,p2,lo,hi,duration,cal,q,*, timing=None, alignment=None
                               smoothed_valid_bins=int(np.count_nonzero(valid)),
                               snr_threshold_db=threshold,smoothing_octaves=1/6)
     info['analysis_window']=dict(sweep_samples=len(xx),recording_samples=len(yy),fft_samples=n)
-    if archive is not None and alignment is not None:
+    if archive is not None:
         # Keep the measured pre-roll. No peak alignment, smoothing or gate here.
         from scipy.fft import irfft
         archive.update(raw_ir=irfft(H,n)[:FS].astype(np.float32), origin_samples=round(.15*FS),
             sample_rate=FS, calibration_hz=cf, calibration_db=cg, fft_samples=n,
             reference_arrivals=[a,b], reference_times_s=[p1,p2], drift_ppm=ppm,
-            timing_uncertainty_samples=alignment['timing_uncertainty_samples'],
+            band_snr_db=quality, band_snr_threshold_db=threshold, post_noise_checked=bool(q.get('check_post_noise')),
             window_samples=[start,end], sweep_hz=[lo,hi], reference_delay_samples=a-scale*p1*FS)
+        if alignment is not None:
+            archive['timing_uncertainty_samples']=alignment['timing_uncertainty_samples']
     if engine_running:
         # Require a continuous usable range; downstream extraction still checks every bin
         # and repeat across all captures.

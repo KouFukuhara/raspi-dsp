@@ -216,6 +216,8 @@ def from_run(source, config, *, positions=None, settings_hash=None, constraints=
     output_records={item['position']:{row['id']:row for row in item.get('outputs',[])}
                     for item in report.get('initial_positions',[])}
     compatible,excitation=excitation_compatibility(model,output_records,diagnostic_settings()['maximum_level_deviation_db'])
+    if report.get('collection') and constraints is None:
+        constraints={output:np.ones(len(core.GRID),bool) for output in model.outputs}
     if len(model.positions)>1:
         if constraints is None:
             constraints = compatible
@@ -227,7 +229,8 @@ def from_run(source, config, *, positions=None, settings_hash=None, constraints=
     result['excitation_compatibility']=excitation
     coherent=validate_coherent_model(source if coherent_source is None else coherent_source,config,model.positions)
     if coherent:
-        result['phase_reference']='verified_common_reference'
+        if any(value.get('independent_phase_verified') for value in coherent.values()):
+            result['phase_reference']='verified_common_reference'
         result['coherent_groups']=[dict(position=key[0],group=key[1],validation_rms_db=value['validation_rms_db'],
             valid_ranges_hz=value['valid_ranges_hz'],
             independent_phase_verified=value.get('independent_phase_verified',False),

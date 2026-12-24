@@ -16,7 +16,7 @@ from .paths import RUNS_DIR, CONFIG_DIR
 from .usb_level_check import require
 
 
-def prepare(folder, summary, cfg, row):
+def prepare(folder, summary, cfg, row, observations=None):
     k=row['id']
     records=[item for item in summary['records'] if item['output']==k and 'derived' in item]
     if not records:
@@ -35,6 +35,8 @@ def prepare(folder, summary, cfg, row):
                     and valid.dtype==bool and np.isfinite(raw).all(),'再解析の周波数・反復不正')
             measurements.append((raw.mean(0),valid.all(0),np.ptp(raw,axis=0)))
             values.append(raw)
+            if observations is not None:
+                observations.setdefault(k,{})[entry['position']] = (raw,valid,summary['baseline_gain_db'])
     lo,hi=row['correction_hz']
     mask=partial.common_reliable_band((core.GRID>=lo)&(core.GRID<=hi),measurements,cfg)
     if not mask.any():
@@ -184,7 +186,7 @@ def select_by_improvement(assessment, groups, start, policy):
                 final_threshold_db=threshold, steps=trace, application_allowed=False)
 
 
-def build(key, *, adaptive=False):
+def build(key, *, adaptive=False, compare_registered=False):
     require(re.fullmatch('[a-f0-9]{32}',key) and not (RUNS_DIR/'hat_measurement/active.json').exists(),
             '再解析ID不正または測定中')
     path=RUNS_DIR/'acoustic_replay'/key
@@ -202,7 +204,9 @@ def build(key, *, adaptive=False):
                         ('max_cut_db',0,1),('max_unpaired_cut_db',0,.5)]:
         number(plan[field],lo,hi,field)
     rows=output_plan(cfg)
-    data={r['id']:prepare(path,summary,cfg,r) for r in rows}
+    from . import replay_review
+    observations={}
+    data={r['id']:prepare(path,summary,cfg,r,observations) for r in rows}
     groups=plan['shared_output_groups']
     require(all(isinstance(g,list) and 2<=len(g)<=8 for g in groups),'共有出力設定不正')
     shared=[k for g in groups for k in g]
@@ -211,6 +215,9 @@ def build(key, *, adaptive=False):
     assessment={}
     for ids in groups+[[k] for k in data if k not in shared]:
         candidate,reason=search(cfg,data,ids,plan)
+        missing=[k for k in ids if data[k] is None]
+        if missing:
+            reason='・'.join(k+(' の全地点共通帯域不足' if observations.get(k) else ' の反復不足') for k in missing)
         for k in ids:
             peq[k]=filters.validate_filters(cfg,k,candidate)
             value=dict(reason=reason,peq=peq[k])
@@ -236,22 +243,34 @@ def build(key, *, adaptive=False):
         selection = select_by_improvement(assessment,groups,cfg['quality']['improvement_db'],plan['selection'])
         if selection['selected']:
             variants['selected'] = {k:peq[k] if k in selection['selected'] else [] for k in data}
+    a=camilla.protected_preview(cfg,capture,playback)
+    actual,profile=None,None
+    if compare_registered:
+        (reference,_),=combined.match_playback_paths([a],fixed_gain=summary['baseline_gain_db'])
+        actual,profile=replay_review.registered(cfg,rows,reference,summary['baseline_gain_db'])
+    proposal=variants.get('selected',dict.fromkeys(data,[])) if adaptive else peq
+    review=replay_review.compare(rows,cfg,data,observations,proposal,actual)
+    review.update(registered=profile,combined_evidence=summary.get('combined_evidence',{}),
+                  timing_allowed=False, independent_validation=False)
+    replay_review.screen_stereo(review,selection)
+    if review['stereo_hold'] and 'selected' in variants:
+        variants['amplitude_only']=variants.pop('selected')
     for name,filters_by_output in variants.items():
-        a=camilla.protected_preview(cfg,capture,playback)
         b=camilla.protected_preview(cfg,capture,playback,filters=filters_by_output)
         (base,_),(native,manifest)=combined.match_playback_paths([a,b],fixed_gain=summary['baseline_gain_db'])
         native['description']='OFFLINE REVIEW ONLY / '+name+' / '+key
         manifest.update(configuration_hash=fingerprint(native),replay_id=key,application_allowed=False,
                         provisional=True,source_runs=summary['source_runs'])
-        if name == 'selected':
-            manifest.update(design_selection=selection,adopted_for_design=True)
+        if name in ('selected','amplitude_only'):
+            manifest.update(design_selection=selection,adopted_for_design=name=='selected')
         manifest['checked_with']=verify(native,manifest,base,filters_by_output)
         atomic_json(preview/(name+'.yml'),native)
         atomic_json(preview/(name+'.manifest.json'),manifest)
-    report=dict(schema_version=1,source_runs=summary['source_runs'],replay_id=key,
+    report=dict(schema_version=1,source_runs=summary['source_runs'],replay_id=key,review=review,
                 replay_sha256=_digest(path/'report.json'),applied=False,application_allowed=False,
                 method='cut_only_prediction',provisional=True,plan=plan,outputs=assessment,
-                threshold_db=cfg['quality']['improvement_db'],recovery_policy=summary['policy'])
+                threshold_db=cfg['quality']['improvement_db'],recovery_policy=summary['policy'],
+                checks={name:read(preview/(name+'.manifest.json'))['checked_with'] for name in variants})
     if selection is not None:
         report['selection'] = selection
         if selection['selected']:
@@ -277,8 +296,9 @@ if __name__=='__main__':
     cli=argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--replay',required=True)
     cli.add_argument('--adaptive',action='store_true',help='改善幅だけを段階的に緩和して設計を選定')
+    cli.add_argument('--compare-registered',action='store_true',help='Piの現用登録と固定ゲインで比較')
     args=cli.parse_args()
-    dest,assessment=build(args.replay,adaptive=args.adaptive)
+    dest,assessment=build(args.replay,adaptive=args.adaptive,compare_registered=args.compare_registered)
     if args.adaptive:
         result=read(dest/'report.json')['selection']
         print('選定結果',result['final_threshold_db'],result['selected'])

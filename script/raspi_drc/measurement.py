@@ -33,7 +33,7 @@ def measure_repeats(destination, prefix, reference, marker, p1, p2, measurement_
     final-output meter metadata. Its caller owns playback, protection and mute.
     """
     lo, hi = measurement_hz
-    partial_retries = quality_limits.get('partial_band_retries')
+    partial_retries = None if quality_limits.get('check_post_noise') else quality_limits.get('partial_band_retries')
     magnitudes, masks, qualities = [], [], []
     for repeat in range(1, repeats+1):
         attempt = 1
@@ -42,11 +42,11 @@ def measure_repeats(destination, prefix, reference, marker, p1, p2, measurement_
             stem = Path(destination)/f'{prefix}-{repeat}{suffix}'
             recorded, meters = capture(repeat, stem)
             partial = partial_retries is not None and attempt > partial_retries
-            timing = {}
+            timing, archive = {}, {}
             try:
                 magnitude, valid, quality = core.analyze(reference, recorded, marker, p1, p2,
                                                             lo, hi, duration, calibration,
-                                                            dict(quality_limits, allow_partial_band=partial), timing=timing)
+                                                            dict(quality_limits, allow_partial_band=partial), timing=timing, archive=archive)
                 if required_band is not None:
                     if not partial and not np.all(valid[required_band]):
                         raise core.QualityError('比較測定の有効帯域不足', **quality)
@@ -70,7 +70,7 @@ def measure_repeats(destination, prefix, reference, marker, p1, p2, measurement_
         if 'transfer' in timing:
             extra = dict(transfer_real=timing['transfer'].real, transfer_imag=timing['transfer'].imag,
                          group_delay_ms=timing['group_delay_ms'], phase_reference='individual_marker')
-        np.savez_compressed(stem.with_suffix('.npz'), frequency=core.GRID, magnitude=magnitude, valid=valid, **extra)
+        np.savez_compressed(stem.with_suffix('.npz'), frequency=core.GRID, magnitude=magnitude, valid=valid, **extra, **archive)
         magnitudes.append(magnitude)
         masks.append(valid)
         qualities.append(quality)

@@ -6,7 +6,7 @@ import uuid
 import wave
 import numpy as np
 
-from . import diagnostics, recovery, partial_run_design as partial
+from . import diagnostics, recovery, partial_run_design as partial, baseline_review
 from .model import atomic_json, fingerprint
 from .measurement import ranges, output_plan
 from .measurement_model import _digest, _load_repeat, _repeat
@@ -65,6 +65,8 @@ def replay_failed(folder, stem, row, config, saved, policy):
         raise ValueError('記録された元相関・ドリフトを再現できません')
     options=dict(config['quality'],snr_mode=saved['snr_mode'],snr_band_hz=[lo,hi],
                  full_band_measurement=bool(saved['options'].get('compare_filters')),allow_partial_band=True)
+    if saved['options'].get('development') or saved.get('collection'):
+        options['check_post_noise']=True
     if recovery.marker_band([lo,hi],policy):
         options['marker_recovery']=policy
     cal=core.cal_read(CALIBRATION_DIR/config['hat_workflow']['calibration_file'])
@@ -128,12 +130,13 @@ def run(paths):
                 'recovery_policy')), '実測診断条件不一致')
         for key in positions:
             loc=p/'initial-positions'/key
-            if loc.is_dir():
+            if loc.is_dir() and prior['position_sources'][key]==p.name:
                 require(key not in sources,'位置重複')
                 sources[key]=loc
     out=RUNS_DIR/'acoustic_replay'/uuid.uuid4().hex
     out.mkdir(parents=True)
     summary=dict(schema_version=1,provisional=True,application_allowed=False,
+                 combined_evidence=prior['combined_evidence'],
                  policy=policy,source_runs=prior['source_runs'],settings_hash=digest,
                  calibration_sha256=saved['calibration_sha256'],target_points=cfg['target_points'],
                  electrical_source_run=saved.get('electrical_source_run'),
@@ -147,7 +150,8 @@ def run(paths):
             if not folder.is_dir():
                 continue
             gains.add(partial.check_route(folder,cfg,row))
-            item=dict(position=pos,output=k,repeats=[],diagnostics=tone_reviews(folder,saved,cfg,policy))
+            item=dict(position=pos,source_run=prior['position_sources'][pos],output=k,
+                      repeats=[],diagnostics=tone_reviews(folder,saved,cfg,policy))
             summary['records'].append(item)
             takes=[]
             for index in (1,2):
@@ -170,8 +174,12 @@ def run(paths):
                 item['repeats'].append(rec)
                 if take is not None:
                     takes.append(take)
+            item.update(recorded_repeats=sum(x['status']!='missing' for x in item['repeats']),
+                        verified_repeats=sum(x['status']=='verified_archive' for x in item['repeats']),
+                        phase_verified=False, common_ranges_hz=[])
             if len(takes)==2:
                 values,masks=map(np.asarray,zip(*takes))
+                item.update(baseline_review.coverage(baseline_review.repeat_mask(values,masks,cfg)))
                 observations[pos]=(values,masks)
                 # Private derived files never use the original A-*.npz naming scheme.
                 name=f"{pos}-ch{row['physical_channel']}.npz"

@@ -140,7 +140,7 @@ def read_group_measurements(directory, config, positions, coherent):
                 continue
             meta=json.loads(path.read_text())
             records=meta.get('path_records',[])
-            if not records or not np.isfinite(meta.get('attenuation_db',np.nan)):
+            if not records or meta.get('group_name',group)!=group or not np.isfinite(meta.get('attenuation_db',np.nan)):
                 continue
             path_native=folder/'A-configuration.json'
             if not path_native.is_file():
@@ -156,8 +156,11 @@ def read_group_measurements(directory, config, positions, coherent):
             except ValueError:
                 continue
             data=np.array([r[0] for r in repeats])-meta['attenuation_db']
-            valid=np.logical_and.reduce([r[1] for r in repeats])
-            valid &= np.ptp(data,axis=0)<=min(config['quality']['repeat_p95_db'],config['quality']['repeat_rms_db'])
+            from .baseline_review import repeat_mask
+            valid=repeat_mask(data,[r[1] for r in repeats],config)
+            if 'measurement_hz' in meta:
+                lo,hi=meta['measurement_hz']
+                valid &= (core.GRID>=lo)&(core.GRID<=hi)
             item=dict(coherent.get((position,group),{}))
             item.update(response_db=data,measured_band=valid,normal_hash=records[0]['normal_configuration_hash'],
                         attenuation_db=meta['attenuation_db'], group=group)
@@ -191,11 +194,13 @@ def design_input_eq(config, groups, positions, *, branches=None, diagnostic_mask
     from .camilla import protected_preview
     rows=output_plan(config)
     plan=measurement_plan(len(rows),len(positions),config['measurement']['repeats'])
-    if len(positions)!=3 or any((p,g) not in groups for p in positions for g in (*SIDES,'all')):
+    if len(positions)!=3 or len(set(positions))!=3 or config['measurement']['repeats']<2 or any((p,g) not in groups for p in positions for g in (*SIDES,'all')):
         return dict(eligible=False,application_allowed=False,reason='初回の3地点×L/R/同時の独立測定が必要',measurement_plan=plan)
     required=[groups[p,g] for p in positions for g in (*SIDES,'all')]
     if len({item.get('normal_hash') for item in required})!=1 or not required[0].get('normal_hash'):
         return dict(eligible=False,application_allowed=False,reason='出力固定構成のハッシュ不一致',measurement_plan=plan)
+    if any(np.shape(g['response_db'])!=(config['measurement']['repeats'],len(core.GRID)) for g in required):
+        return dict(eligible=False,application_allowed=False,reason='学習・検証反復不足',measurement_plan=plan)
     target=core.target(config)
     lr=np.asarray([[groups[p,g]['response_db'] for g in SIDES] for p in positions])
     masks=np.asarray([[groups[p,g]['measured_band'] for g in SIDES] for p in positions])
@@ -240,16 +245,22 @@ def design_input_eq(config, groups, positions, *, branches=None, diagnostic_mask
     centers=np.array([np.exp(np.mean(np.log(f[ix]))) for ix in bins])
     level_band=(centers>=500)&(centers<=2000)
     base=bin_average(errors,bins)
+    # Seat variance is invariant under common EQ. Penalize the worst seat instead.
+    primary=np.array([.5 if p in ('driver_center','center') else .25 for p in positions])
+    primary/=primary.sum()
+    policy.update(positions=list(positions),primary_position_reference=primary.tolist(),spatial_metric='worst_position_target_loss')
     # Phase is only consumed if independent group A also verified it on the fixed band.
     def evaluate(corrections, repeat, complexity=0.):
         corrected=base[:,:,repeat]+bin_average(core.db(corrections),bins)[None,:,:]
         difference=corrected[:,0]-corrected[:,1]
         level=difference[:,level_band].mean(axis=-1)
         shape=difference-difference.mean(axis=-1)[:,None]
+        point_rms=np.sqrt(np.mean(corrected**2,axis=(1,2)))
+        lr_rms=np.sqrt(np.mean(difference**2,axis=-1))
         terms=dict(target=float(np.mean(robust_loss(corrected,scales['target']))),
                    level=float(np.mean(robust_loss(level,scales['level']))),
                    shape=float(np.mean(robust_loss(shape,scales['shape']))),
-                   spatial=float(np.mean(robust_loss(np.std(corrected,axis=0),scales['spatial']))))
+                   spatial=float(np.max(np.mean(robust_loss(corrected,scales['spatial']),axis=(1,2)))))
         response_db=bin_average(core.db(corrections),bins)
         curvature=np.diff(response_db,n=2,axis=-1)
         terms['regularization']=float((np.mean(robust_loss(response_db,6.))+
@@ -289,6 +300,10 @@ def design_input_eq(config, groups, positions, *, branches=None, diagnostic_mask
                                   .5*np.mean(robust_loss(delays,scales['group_delay_ms'])))
         return dict(score=float(sum(weights[name]*terms[name] for name in weights)),terms=terms,
                     target_rms_db=float(np.sqrt(np.mean(corrected**2))),
+                    lr_rms_db=lr_rms.tolist(),position_rms_db=point_rms.tolist(),
+                    worst_position_rms_db=float(point_rms.max()),
+                    center_weighted_rms_db=float(np.sqrt(primary @ (point_rms**2))),
+                    center_weighted_lr_db=float(np.sqrt(primary @ (lr_rms**2))),
                     path_rms_db=np.sqrt(np.mean(corrected**2,axis=-1)).tolist(),
                     level_db=level.tolist(),shape_rms_db=np.sqrt(np.mean(shape**2,axis=-1)).tolist())
     training_repeat=0;validate_repeat=lr.shape[2]-1
@@ -306,6 +321,12 @@ def design_input_eq(config, groups, positions, *, branches=None, diagnostic_mask
         peq,_=core.fit_peq(err,band,config)
         peq=validate_peq(peq,config['sample_rate'],limits(config,row))
         variants=[('bypass',{},None),('iir',dict(peq=peq),None)]
+        # Cut only a repeatable surplus above both target and opposite side.
+        surplus=err-errors[:,1-j,:-1].mean(axis=1)
+        if np.any(np.min(np.minimum(err,surplus),axis=0)[band]>=1):
+            balance,_=core.fit_peq(np.minimum(err,surplus),band,config)
+            if balance:
+                variants.append(('balance_iir',dict(peq=balance),None))
         for kind,initial in (('fir',[]),('hybrid',peq)):
             eq=core.db(filter_response(initial,None,config['sample_rate']))
             residual=np.min(err+eq,axis=0)
@@ -348,7 +369,8 @@ def design_input_eq(config, groups, positions, *, branches=None, diagnostic_mask
             assessment=evaluate(response,training_repeat,complexity)
             if assessment is None:continue
             improvement=baseline['target_rms_db']-assessment['target_rms_db']
-            allowed=(np.all(np.asarray(assessment['path_rms_db'])<=np.asarray(baseline['path_rms_db'])+.5)
+            allowed=(np.all(np.asarray(assessment['lr_rms_db'])<=np.asarray(baseline['lr_rms_db'])+1e-8)
+                     and np.all(np.asarray(assessment['path_rms_db'])<=np.asarray(baseline['path_rms_db'])+.5)
                      and np.all(abs(np.asarray(assessment['level_db']))<=abs(np.asarray(baseline['level_db']))+.5))
             record=dict(methods=[left['kind'],right['kind']],input_eq=eq,training=assessment,
                         eligible=bool(eq and eq!=previous and allowed and improvement>=max(.35,config['quality']['improvement_db'])),
@@ -369,10 +391,11 @@ def design_input_eq(config, groups, positions, *, branches=None, diagnostic_mask
                     candidates=candidates,policy=policy,measurement_plan=plan)
     selected,response=best
     validation=evaluate(response,validate_repeat,selected['complexity'])
-    pass_validation=bool(validation and reference['target_rms_db']-validation['target_rms_db']>=config['quality']['improvement_db']
+    pass_validation=bool(validation and np.all(np.asarray(validation['lr_rms_db'])<=np.asarray(reference['lr_rms_db'])+1e-8)
+                         and reference['target_rms_db']-validation['target_rms_db']>=config['quality']['improvement_db']
                          and np.all(np.asarray(validation['path_rms_db'])<=np.asarray(reference['path_rms_db'])+.5)
                          and np.all(abs(np.asarray(validation['level_db']))<=abs(np.asarray(reference['level_db']))+.5))
-    selected.update(validation=validation,validation_before=reference,validation_passed=pass_validation)
+    selected.update(training_before=baseline,validation=validation,validation_before=reference,validation_passed=pass_validation)
     return dict(eligible=pass_validation,application_allowed=False,
                 reason='独立反復の改善を確認・全9経路B/A2の実測待ち' if pass_validation else '独立反復不合格・別収録で再評価',
                 selected=selected,candidates=candidates,policy=policy,measurement_plan=plan,

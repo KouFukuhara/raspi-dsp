@@ -79,8 +79,8 @@ def check_route(folder, config, row):
     return gain
 
 
-def get_repeats(folder, config, row):
-    check_route(folder, config, row)
+def get_repeats(folder, config, row, *, include_gain=False):
+    gain = check_route(folder, config, row)
     values, masks = [], []
     for index in range(1, config['measurement']['repeats'] + 1):
         path, quality = _repeat(folder, index)
@@ -95,7 +95,8 @@ def get_repeats(folder, config, row):
             raise ValueError('有効なSNR帯域がありません')
         values.append(magnitude)
         masks.append(valid)
-    return np.asarray(values), np.asarray(masks)
+    result = np.asarray(values), np.asarray(masks)
+    return (*result, gain) if include_gain else result
 
 
 def load_source(source):
@@ -116,6 +117,11 @@ def load_source(source):
     if saved.get('baseline_crossovers') != crossover.selected_sections(config):
         raise ValueError('固定クロスオーバーが測定時と一致しません')
     config['target_points'] = options['target_points']
+    if saved.get('snr_mode') != options.get('snr_mode',config['quality']['snr_mode']):
+        raise ValueError('保存された測定環境が一致しません')
+    config['quality']['snr_mode'] = saved['snr_mode']
+    if 'measurement_duration_s' in saved:
+        config['measurement']['duration_s'] = saved['measurement_duration_s']
     if config['target_points'] != saved.get('target_points'):
         raise ValueError('保存されたターゲットが一致しません')
     positions = saved['positions']
@@ -144,11 +150,21 @@ def design(source: Path, additional=()):
             if not folder.is_dir():
                 raise ValueError(f'追加測定位置の記録なし: {position}')
             if position in destinations and destinations[position].is_dir():
-                raise ValueError(f'測定データのある位置が重複: {position}')
+                # Only a restored, explicitly linked supplement may replace a
+                # position, and only as a whole (never splice single takes).
+                retry=info.get('options',{})
+                if not (destinations[position].parents[1]==source and info.get('complete') is True
+                        and retry.get('retry_from')==source.name and retry.get('same_conditions_confirmed') is True
+                        and other_positions==[position] and not info.get('skipped_baselines')
+                        and any(e['position']==position for e in saved.get('skipped_baselines',[]))):
+                    raise ValueError(f'測定データのある位置が重複: {position}')
             destinations[position] = folder
         ids.append(other.name)
-    outputs = {}
-    for row in output_plan(config):
+    from . import baseline_review, filters
+    outputs, observations = {}, {}
+    rows = output_plan(config)
+    for row in rows:
+        observations[row['id']] = {}
         observed, missing = {}, {}
         for position, directory in destinations.items():
             folder = directory / f"ch{row['physical_channel']}"
@@ -156,7 +172,9 @@ def design(source: Path, additional=()):
                 missing[position] = '未測定'
                 continue
             try:
-                observed[position] = get_repeats(folder, config, row)
+                values,masks,gain = get_repeats(folder,config,row,include_gain=True)
+                observed[position] = values,masks
+                observations[row['id']][position] = values,masks,gain
             except FileNotFoundError:
                 missing[position] = '基準Aの設定または反復が不足'
             except (ValueError, KeyError, StopIteration) as error:
@@ -164,7 +182,19 @@ def design(source: Path, additional=()):
         result = fit(config, row, observed) if observed else dict(status='unmeasured', filters=[])
         outputs[row['id']] = dict(name=row['name'], measured_positions=list(observed), unavailable=missing,
                                   **result)
+    groups = {p:baseline_review.read_position(directory.parents[1],config,p) for p,directory in destinations.items()}
+    curves = {k:filters.equalizer_response(o.get('filters',[]),core.FS,core.GRID)[1] for k,o in outputs.items()}
+    stereo = baseline_review.branch_review(rows, observations, config, {'baseline':dict.fromkeys(outputs,0.),'prediction':curves})
+    for pair in stereo:
+        metrics = pair['metrics']
+        if metrics['prediction']['total_rms_db'] > metrics['baseline']['total_rms_db'] + 1e-8:
+            for k in (pair['left'], pair['right']):
+                if outputs[k].get('filters'):
+                    outputs[k].update(status='no_candidate',reason='同一地点の個別左右差が悪化',
+                                      exploratory_filters=outputs[k]['filters'],filters=[])
     return dict(schema_version=1, source_run=source.name, source_runs=ids, settings_hash=digest,
+                position_sources={p:d.parents[1].name for p,d in destinations.items()},
+                combined_evidence=groups, individual_stereo=stereo,
                 created_date=date.today().isoformat(), provisional=True, application_allowed=False,
                 validation='held_out_repeat_prediction', method='cut_only_iir_peq', outputs=outputs)
 

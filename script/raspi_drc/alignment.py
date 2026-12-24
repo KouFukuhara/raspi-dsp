@@ -194,7 +194,7 @@ def search_fixed(config, models, *, positions=None, comparison_band=None, initia
                   training_score=score(best_value),validation_improvement_db=improved,
                   peak_bounds_dbfs={r['id']:r['predicted_peak_bound_dbfs'] for r in manifest['outputs'] if not r['muted']},
                   configuration_hash=manifest['configuration_hash'])
-    eligible=improved>=config['quality']['improvement_db'] and np.all(best_value[:,-1]<=baseline[:,-1]+.5)
+    eligible=phase_verified and improved>=config['quality']['improvement_db'] and np.all(best_value[:,-1]<=baseline[:,-1]+.5)
     return dict(eligible=bool(eligible),application_allowed=False,selected=selected,candidates=[selected],
                 candidates_evaluated=count,missing_groups=[list(k) for k in required if k not in available],
                 amplitude_verification_ready=amplitude_verified,phase_verification_ready=phase_verified,

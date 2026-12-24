@@ -51,8 +51,16 @@ def hat_design_options(config):
         crossover_plan = None
     diagnostic_options=diagnostics.settings()
     from .hat_workflow import multipoint_comparison_settings
+    from .level_review import approval
     multi_budget = multipoint_comparison_settings()
-    return dict(dirac_limits_hz=CURTAINS, multipoint_budget=multi_budget,targets=targets, target_limits=limits, revision=fingerprint([targets,limits,crossover_plan,diagnostic_options,multi_budget]), diagnostics=diagnostic_options,
+    from . import development_baseline
+    try:
+        development=development_baseline.plan(config)
+        unavailable=None
+    except (OSError,KeyError,TypeError,ValueError) as exc:
+        development=None
+        unavailable=str(exc)
+    return dict(development=development,development_unavailable=unavailable,approved_levels=approval(config,active_outputs(config)), dirac_limits_hz=CURTAINS, multipoint_budget=multi_budget,targets=targets, target_limits=limits, revision=fingerprint([targets,limits,crossover_plan,diagnostic_options,multi_budget,development,approval(config,active_outputs(config))]), diagnostics=diagnostic_options,
                 spl_reference_registered=diagnostics.spl_reference_path().is_file(), snr_mode=config['quality']['snr_mode'],
                 crossover=crossover_plan,
                 advanced=config['hat_workflow'].get('advanced'), positions=measurement_positions(config))
@@ -199,10 +207,13 @@ def live_dsp():
                     filter_application=dict(mode='protected')
         except (OSError,ValueError,KeyError,TypeError):
             pass
+        from .level_review import input_limiter
+        volume, muted = client.command('GetVolume'), client.command('GetMute')
+        peaks = client.command('GetCaptureSignalPeak')
         return dict(available=True, title=config['title'], state=client.command('GetState'),
-                    volume_db=client.command('GetVolume'), muted=client.command('GetMute'),
+                    volume_db=volume, muted=muted, input_limiter=input_limiter(config,peaks,volume,muted),
                     clipped_samples=client.command('GetClippedSamples'),
-                    input_peak_dbfs=client.command('GetCaptureSignalPeak'),
+                    input_peak_dbfs=peaks,
                     active_input_channels=active_inputs,
                     output_peak_dbfs=client.command('GetPlaybackSignalPeak'),
                     sample_rate=devices['samplerate'], capture=devices['capture']['device'],
@@ -988,8 +999,10 @@ class Handler(BaseHTTPRequestHandler):
                     if body.get('target_revision')!=available['revision']:
                         raise ValueError('ターゲット設定が変更されました')
                     target=hat_target_selection(body.get('targets',['standard']),available)
-                    config['target_points']=target['target_points']
+                    from . import development_baseline
                     source=hat_profile.directory(body['id'])
+                    config=development_baseline.offline_config(config,source)
+                    config['target_points']=target['target_points']
                     prediction=from_run(source,config,settings_hash=settings_hash)
                     self.json(prediction)
                     return
@@ -1165,11 +1178,16 @@ class Handler(BaseHTTPRequestHandler):
                     if raw_options.get('retry_from') is not None:
                         from .hat_workflow import measurement_budget
                         options['retry_from'] = raw_options['retry_from']
+                        options['same_conditions_confirmed'] = raw_options.get('same_conditions_confirmed') is True
                         measurement_budget(config, options)
                     if raw_options.get('multipoint_budget') is not None:
                         from .hat_workflow import measurement_budget
                         options['multipoint_budget'] = raw_options['multipoint_budget']
                         measurement_budget(config, options)
+                    if 'development' in raw_options:
+                        from . import development_baseline
+                        options['development']=raw_options['development']
+                        development_baseline.verify(config,options,RUNS_DIR.parent)
                     if not options['crossover']:
                         options.pop('crossover'); options.pop('crossover_plan',None)
                     if not options['compare_filters']:

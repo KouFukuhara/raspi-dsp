@@ -112,6 +112,7 @@ def history():
                 continue
             summary=read(path)
             entries.append(dict(id=destination.name,created_date=summary['created_date'],outputs=summary['outputs'],
+                                partial=summary.get('partial',False),retry_positions=summary.get('retry_positions',[]),
                                 rejected=not summary.get('measurement_only',False),virtual=True,measurement_only=summary.get('measurement_only',False),created_at=path.stat().st_mtime))
         except (OSError,ValueError,KeyError,TypeError):
             continue
@@ -120,6 +121,27 @@ def history():
             summary=read(path)
             entries.append(dict(id=directory(path.parent.name).name,created_date=summary['created_date'],outputs=1,
                                 diagnostic=summary['mode'],created_at=path.stat().st_mtime))
+        except (OSError,ValueError,KeyError,TypeError):
+            continue
+    # Older partial jobs have only small per-position checkpoints. Do not index
+    # large response arrays or modify those archives when opening history.
+    indexed = {entry['id'] for entry in entries}
+    for path in (RUNS_DIR/'hat_measurement').glob('*/initial-positions'):
+        if path.parent.name in indexed:
+            continue
+        try:
+            root = directory(path.parent.name)
+            if not (root/'report.json').is_file() or read(root/'resolution.json')['state']!='restored':
+                continue
+            points = [read(p) for p in path.glob('*/checkpoint.json')]
+            missing = [p['position'] for p in points if p.get('skipped')]
+            if not missing:
+                continue
+            conditions = read(root/'conditions.json')
+            only = conditions['options'].get('measurement_only') is True
+            entries.append(dict(id=root.name, outputs=len(active_outputs(conditions['config'])),
+                partial=True, measurement_only=only, retry_positions=missing if only else [],
+                created_at=(root/'report.json').stat().st_mtime))
         except (OSError,ValueError,KeyError,TypeError):
             continue
     return sorted(entries, key=lambda row: row['created_at'], reverse=True)

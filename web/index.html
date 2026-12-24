@@ -18,6 +18,7 @@
 <div class="notice" id="pending-notice" hidden><a href="#results">候補の試聴・採用・復元へ</a></div>
 <div id="playback" class="view">
 <section id="source-control"><div class="section-heading"><h2>入力音源・運用モード</h2></div><div class="controls"><select id="source" aria-label="入力音源" disabled><option value="rca">RCA アナログ入力</option><option value="airplay">AirPlay 受信</option></select><button class="secondary" id="source-save" disabled>入力音源を切替</button></div><p id="source-status" role="status">音源設定を読込中</p><div id="hat-mode"><div class="controls"><button id="hat-mode-play" disabled>音楽を再生</button><button class="secondary" id="hat-mode-measure" disabled>測定モードへ</button></div><p id="hat-mode-guide" role="status">DSP状態を読み込んでいます。</p></div></section>
+<div id="limiter-review"></div>
 <div class="cards"><article><small>DSP状態</small><strong id="dsp-state">—</strong></article><article><small>出力</small><strong id="dsp-channels">—</strong></article><article><small>クリップ</small><strong id="dsp-clips">—</strong></article></div>
 <section id="hat-filter-application"><div class="section-heading"><h2>フィルター適用状態</h2><span id="hat-filter-application-badge" class="filter-state-badge">確認中</span></div><p id="hat-filter-application-guide" role="status">DSP構成を読み込んでいます。</p><div id="hat-filter-application-channels" class="hat-filter-channels"></div><a class="more" href="#results">測定履歴・フィルターの詳細へ →</a></section>
 <section id="hat-preset-slots"><h2>フィルタースロット</h2>
@@ -35,6 +36,7 @@
 <label class="purpose">目的 <select id="hat-purpose">
 <option value="auto">自動補正・実測フィードバック</option>
 <option value="baseline">基準 A の測定のみ</option>
+<option value="development">開発用の基準 A・3地点一括収録</option>
 <option value="input">左右入力 EQ の共同設計・3点検証</option>
 </select></label>
 <p id="hat-purpose-guide"></p>
@@ -69,6 +71,7 @@
 <label id="hat-engine-confirm-row" class="confirmation" hidden><input id="hat-engine-confirm" type="checkbox"> 停車し安全な換気環境で、エンジン回転数・送風・アンプ音量を一定に保ちます。</label>
 <h3>測定帯域と測定時の出力上限</h3>
 <p id="hat-measure-conditions"></p>
+<label id="hat-retry-box" hidden>欠測地点の補足 <select id="hat-retry"><option value="">新規測定</option></select></label>
 <label class="confirmation" hidden><input id="hat-confirm" type="checkbox"> 配線・アンプ音量・UMIK-1 本体ラベルの番号 7129322（90°校正）・測定位置・測定時の出力上限を確認しました。音源を停止し、現場で監視します。</label>
 <label id="hat-combined-confirm-row" class="confirmation" hidden><input id="hat-combined-confirm" type="checkbox"> 複数出力の同時測定を承認します。各出力の承認済み測定上限から同時出力数に応じて共通上限を設定し、低レベルから音響反応と出力を確認して段階的に試験します。</label>
 <p id="hat-ready" role="status"></p>

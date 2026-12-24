@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "fixed_crossover_trial": {"frequency_hz": 80, "family": "linkwitz_riley", "order": 4},
+  "snr_mode": "quiet",
+  "retries_per_repeat": 1,
+  "min_free_mib": 4096
+}
