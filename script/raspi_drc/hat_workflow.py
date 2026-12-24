@@ -22,7 +22,7 @@ from scipy.io import wavfile
 
 from .camilla import protected_preview, check_configuration, output_step, input_steps
 from .feedback import optimize, InsufficientBand
-from . import combined, advanced, crossover, diagnostics, recovery, baseline_review, baseline_retry, development_baseline
+from . import combined, advanced, crossover, diagnostics, recovery, baseline_review, baseline_retry, development_baseline, collection_quality
 from .measurement import measure_repeats, output_plan
 from .model import atomic_json, fingerprint, load, number
 from .numerics import core
@@ -814,6 +814,22 @@ def preserve_failed_reference(stem):
             path.rename(failed)
 
 
+def supplement_phase(config,stem,archive,phase,retry,label,output,repeat):
+    if (not retry or not config['quality'].get('check_post_noise')
+            or not collection_quality.phase_noise_gap(config,phase,archive)):
+        return False
+    if not retry(label,output,repeat,core.QualityError('SNR不足: クロス候補の位相帯域')):
+        return False
+    # Keep the entire original repeat, including its quality and raw recording.
+    saved=stem.parent/'low-snr'/stem.name
+    saved.mkdir(parents=True)
+    for suffix in ('.json','.npz','-signal.wav','-recording.wav'):
+        path=stem.with_name(stem.name+suffix)
+        if path.exists():
+            path.rename(saved/path.name)
+    return True
+
+
 def measure_virtual_reference(config, rows, confirmed_peaks, destination, client, transition,
                               monitor, calibration, spend, progress, *, baseline_root=None, reuse_roots=(), reference_output=None, reference_band=None, target_bands=None,group_phase_reference=False,retry_measurement=None):
     """Record independent reference markers and target sweeps in one DAC clock."""
@@ -973,6 +989,8 @@ def measure_virtual_reference(config, rows, confirmed_peaks, destination, client
                     phase_reference='common_reference',reference_verified=False,reference_id=reference['id'],**archive)
                 info.update(trigger_sample=int(trigger),output_peak_dbfs=peaks,predicted_peak_dbfs=predicted)
                 atomic_json(stem.with_suffix('.json'),info)
+                if supplement_phase(config,stem,archive,phase,retry_measurement,'共通基準',row['id'],repeat+1):
+                    continue
                 trials.append(dict(phase_bins=int(np.count_nonzero(phase)),sync=info['common_reference']))
             except core.QualityError as error:
                 atomic_json(stem.with_suffix('.json'),dict(passed=False,reason=str(error),**error.info))
@@ -1074,6 +1092,8 @@ def measure_group_reference_phase(config,rows,confirmed_peaks,root,baseline_root
                     group_configuration_hash=fingerprint(original),**archive)
                 quality.update(trigger_sample=int(trigger),output_peak_dbfs=peaks,predicted_peak_dbfs=predicted)
                 atomic_json(stem.with_suffix('.json'),quality)
+                if supplement_phase(config,stem,archive,phase,retry_measurement,'独立位相',name,repeat+1):
+                    continue
                 trials.append(dict(phase_bins=int(phase.sum())))
             except core.QualityError as error:
                 atomic_json(stem.with_suffix('.json'),dict(passed=False,reason=str(error),**error.info))
@@ -1610,7 +1630,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                         and hashlib.sha256(calibration_path.read_bytes()).hexdigest() == report['calibration_sha256'],
                         '再開待機中にマイクまたは校正ファイルが変わりました')
 
-            def retry_measurement(label, output, repeat, error):
+            def retry_measurement(label, output, repeat, error, *, cost=None):
                 if development:
                     log=report['collection']['retries']
                     key=dict(position=position,stage=label,output=output,repeat=repeat)
@@ -1621,7 +1641,8 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                             sum(all(item[k]==v for k,v in key.items()) for item in log)>=limit):
                         return False
                     signal,wall=future_reserve(len(positions)-positions.index(position)-1)
-                    if remaining<signal+development['duration_s']+.9 or wall_remaining()<wall+development['duration_s']+15:
+                    costs=cost or (development['duration_s']+.9,development['duration_s']+15)
+                    if not collection_quality.retry_room(development,remaining,wall_remaining(),(signal,wall),*costs):
                         return False
                     transition.quiet_mute()
                     monitor()
@@ -2087,6 +2108,11 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                 reserve_wall = future*(len(rows)*(final_sweep_wall+8)+reference_group_wall+reference_wall)
                 if development:
                     reserve_signal,reserve_wall=future_reserve(future)
+                if development:
+                    reserve_wall+=future*development['move_reserve_seconds']
+                    # Fit shorter diagnostics first when time is tight, after all baseline paths.
+                    if wall_remaining()-reserve_wall<sum(diagnostic_wall_costs.values()):
+                        pending_diagnostics.sort(key=lambda entry:diagnostic_wall_costs[entry[0]['id']])
                 for row,route,settings,level,folder,initial,data in pending_diagnostics:
                     key=row['id']
                     if (remaining<reserve_signal+diagnostic_costs[key] or
@@ -2106,8 +2132,13 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                             '診断時のマイク条件不一致')
                         progress(stage,**extra)
                     diagnostic_progress('基準Aの音量別・歪み診断',output=key)
+                    def retry_tone(hz,failed):
+                        seconds=optimizer_diagnostic_options['tone_seconds']
+                        return retry_measurement('歪み診断',key,hz,core.QualityError('SNR不足: '+failed['reason']),
+                            cost=(seconds+.9,seconds+10))
                     data['A']=diagnostics.optimizer_diagnostics(probe,row,level,optimizer_diagnostic_options,
-                        config,calibration,folder,spend,diagnostic_progress,initial_measurement=initial)
+                        config,calibration,folder,spend,diagnostic_progress,initial_measurement=initial,
+                        retry_tone=retry_tone if development else None)
                     if spl_reference is not None:
                         cf,cg=calibration
                         ref=np.interp(np.log(spl_reference['reference_frequency_hz']),np.log(cf),cg)
@@ -2359,7 +2390,8 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                         atomic_json(folder/'collection.json',audit)
                         collection=report['collection']
                         collection['positions'][position]=dict(
-                            {k:v for k,v in audit.items() if k not in ('records','excluded','repeat_ranges_hz')},
+                            {k:v for k,v in audit.items() if k not in ('records','excluded','repeat_ranges_hz','metadata','raw_sizes')},
+                            forecast=collection_quality.forecast(development,len(report['initial_positions']),wall_remaining(),remaining),
                             saved=len(audit['records']),inventory_hash=fingerprint(audit))
                         collection['complete']=(len(collection['positions'])==len(positions) and not skipped_baselines and
                             all(not point['missing'] and not point['warnings'] for point in collection['positions'].values()))

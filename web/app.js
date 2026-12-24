@@ -1091,7 +1091,12 @@ let beforeDevelopment=null;
 function developmentSummary(plan){
     if(!plan)return hatOptions?.development_unavailable||'開発用の測定条件を確認できません。';
     const paths=plan.outputs.length+plan.groups.length;
-    return plan.positions.map(hatPositionName).join(' → ')+'。各地点で個別 '+plan.outputs.length+' 出力と左・右・同相全体の '+paths+' 経路を通常と共通時間基準で各 '+plan.repeats+' 回、計 '+plan.sweeps+' スイープ（各 '+plan.duration_s+' 秒）。歪み診断 '+plan.diagnostic_paths+' 経路。SNR不足・一部の同期不良は同じ音量で各反復 '+plan.retries_per_repeat+' 回まで再試行。移動・再試行を除く目安 '+Math.ceil(plan.estimated_seconds/60)+' 分。マイク移動時はミュートして確認を待ちます。';
+    const band=(plan.joint_ranges_hz||[]).map(([lo,hi])=>lo.toFixed(1)+'〜'+hi.toFixed(1)+' Hz').join('、');
+    const short=Object.keys(plan.unsupported_ranges_hz||{});
+    return plan.positions.map(hatPositionName).join(' → ')+'。各地点で個別 '+plan.outputs.length+' 出力と左・右・同相全体の '+paths+' 経路を通常と共通時間基準で各 '+plan.repeats+' 回、計 '+plan.sweeps+' スイープ（各 '+plan.duration_s+' 秒）。歪み診断 '+plan.diagnostic_paths+' 経路。SNR不足・一部の同期不良は同じ音量で各反復 '+plan.retries_per_repeat+' 回まで再試行。移動・再試行を除く目安 '+Math.ceil(plan.estimated_seconds/60)+' 分。マイク移動時はミュートして確認を待ちます。'+
+        (band?' クロスの比較には振幅・独立位相 '+band+' が必要です。':'')+
+        (short.length?' 測定帯域の端で比較できない出力 '+short.join('、')+'。保護帯域は維持します。':'')+
+        (plan.estimated_with_moves_seconds?' 移動見込みを含め約'+Math.ceil(plan.estimated_with_moves_seconds/60)+'分。位相の帯域内SNR不足と経路確認済みの歪み診断の基本波SNR不足も同じレベルで各1回まで補足。':'');
 }
 function updatePurpose(){
     const purpose=$('hat-purpose').value, input=purpose==='input';
@@ -1723,6 +1728,14 @@ function renderHatResults(report){
             const card=node('article');
             card.append(node('strong',hatPositionName(p)+' · '+a.saved+' / '+a.expected+' 回'));
             for(const message of [...a.missing.map(x=>'不足 '+x),...a.warnings])card.append(node('p',message));
+            for(const [path,gaps] of Object.entries(a.missing_ranges_hz||{})){
+                for(const [kind,ranges] of Object.entries(gaps)){
+                    if(ranges.length)card.append(node('p',({left:'左',right:'右',all:'同相全体'}[path]||path)+
+                        (kind==='phase'?' 位相':' 振幅')+'不足 '+ranges.map(([x,y])=>x.toFixed(1)+'–'+y.toFixed(1)+' Hz').join('、')));
+                }
+            }
+            if(a.forecast?.remaining_positions)card.append(node('p','地点終了時の残り '+Math.floor(a.forecast.remaining_seconds/60)+
+                ' 分 ／ 必要な目安 '+Math.ceil(a.forecast.estimated_required_seconds/60)+' 分'+(a.forecast.at_risk?' · 時間不足の見込み。後続の基準を優先します。':'')));
             for(const [path,bands] of Object.entries(a.phase_verified_ranges_hz)){
                 const hz=bands.map(([x,y])=>x.toFixed(1)+'–'+y.toFixed(1)+' Hz').join('、');
                 card.append(node('p',({left:'左',right:'右',all:'同相全体'}[path])+' 独立検証済み位相　'+(hz||'なし')));
@@ -2013,6 +2026,7 @@ async function hatPoll(){
             const latest=Object.entries(state.report.collection.positions).at(-1);
             if(latest){
                 const [p,a]=latest;
+                if(a.forecast?.at_risk)$('hat-position-guide').textContent+=' 残り時間が見積もりを下回っています。';
                 $('hat-position-guide').textContent+=' '+hatPositionName(p)+' 保存 '+a.saved+'/'+a.expected+' 回。'+[...a.missing,...a.warnings].join('、');
             }
         }

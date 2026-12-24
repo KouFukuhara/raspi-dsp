@@ -321,10 +321,15 @@ def candidate_frequencies(row,d):
     return values
 
 
-def thd_measurement(probe,row,level,d,config,cal,destination,spend,progress):
+def thd_measurement(probe,row,level,d,config,cal,destination,spend,progress,*,retry_tone=None):
     results=[]
     for frequency in candidate_frequencies(row,d):
         result=tone_result(probe,row,frequency,level,d,config,cal,destination/f'thd-{frequency}',spend,progress)
+        if (retry_tone and result.get('path_confirmed') is True and not result.get('valid')
+                and result.get('reason')=='歪み測定の基本波SNR不足'
+                and retry_tone(frequency,result)):
+            result=tone_result(probe,row,frequency,level,d,config,cal,destination/f'thd-{frequency}-retry-1',spend,progress)
+            result['retried']=True
         results.append(result)
         if not result.get('path_confirmed'):
             break
@@ -532,7 +537,7 @@ def run(config,request_data,destination,client,transition,monitor,spend,progress
     return result
 
 
-def optimizer_diagnostics(probe,row,level,d,config,cal,destination,spend,progress,*,baseline=None,initial_measurement=None):
+def optimizer_diagnostics(probe,row,level,d,config,cal,destination,spend,progress,*,baseline=None,initial_measurement=None,retry_tone=None):
     """Collect level responses and harmonic distortion using the matched route."""
     destination.mkdir(exist_ok=True)
     original_folder,original_attempt=probe.destination,probe.attempt
@@ -557,7 +562,8 @@ def optimizer_diagnostics(probe,row,level,d,config,cal,destination,spend,progres
             elif initial_measurement is not None:
                 valid=np.asarray(initial_measurement[1],dtype=bool)
                 tone_options['frequencies_hz']=[f for f in d['frequencies_hz'] if valid[np.argmin(abs(core.GRID-f))]]
-            thd=thd_measurement(probe,row,high,tone_options,config,cal,destination,spend,progress)
+            thd=thd_measurement(probe,row,high,tone_options,config,cal,destination,spend,progress,
+                                **({'retry_tone':retry_tone} if retry_tone else {}))
             if baseline is not None:
                 # Unusable baseline tones must stay excluded; they need not be
                 # emitted again to compare a candidate against the accepted mask.

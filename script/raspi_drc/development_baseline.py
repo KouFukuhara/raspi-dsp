@@ -5,7 +5,7 @@ import shutil
 
 import numpy as np
 
-from . import crossover, diagnostics
+from . import crossover, diagnostics, collection_quality
 from .measurement import output_plan, ranges
 from .model import fingerprint
 from .numerics import core
@@ -21,6 +21,7 @@ def plan(config):
     count=config['measurement']['repeats']
     if (spec['schema_version']!=1 or spec['snr_mode']!='quiet'
             or type(spec['retries_per_repeat']) is not int or not 0<=spec['retries_per_repeat']<=1
+            or type(spec['move_reserve_seconds']) is not int or not 0<=spec['move_reserve_seconds']<=300
             or type(spec['min_free_mib']) is not int or spec['min_free_mib']<=0
             or len(positions)!=3 or len(set(positions))!=3 or count<2
             or set(groups)!={'left','right','all'} or not config['hat_workflow'].get('advanced')):
@@ -41,9 +42,11 @@ def plan(config):
     limits=multipoint_comparison_settings()
     if signal>limits['max_total_signal_seconds'] or wall>limits['max_job_seconds']:
         raise ValueError('開発用基準の見積もりが承認可能な時間を超えます')
-    return dict(**spec,outputs=[r['id'] for r in rows],positions=positions,groups=groups,
+    return dict(**spec,**collection_quality.requirements(config),outputs=[r['id'] for r in rows],positions=positions,groups=groups,
                 repeats=count,duration_s=duration,sweeps=sweeps,diagnostic_paths=n*len(rows),
                 estimated_seconds=round(wall),estimated_signal_seconds=round(signal,2),
+                estimated_with_moves_seconds=round(wall+(n-1)*spec['move_reserve_seconds']),
+                diagnostic_hash=fingerprint(diag),search_hash=fingerprint(crossover.search_plans(config,rows)),
                 fixed_plan_hash=fingerprint(fixed),budget=limits)
 
 
@@ -93,6 +96,7 @@ def audit(directory,config,position,outputs,evidence):
     warnings=[]
     usable={}
     excluded=[]
+    raw_sizes={}
     def check(folder,key,phase=False,independent=False):
         masks=[]
         values=[]
@@ -118,8 +122,11 @@ def audit(directory,config,position,outputs,evidence):
                 records.append(dict(path=str(file.relative_to(directory)),quality_hash=fingerprint(info),
                                     sha256=hashlib.sha256(file.read_bytes()).hexdigest()))
                 for suffix in ('-signal.wav','-recording.wav'):
-                    if not file.with_name(file.stem+suffix).is_file():
+                    raw=file.with_name(file.stem+suffix)
+                    if not raw.is_file() or not raw.stat().st_size:
                         missing.append(f'{key} #{i} {suffix}')
+                    else:
+                        raw_sizes[str(raw.relative_to(directory))]=raw.stat().st_size
             except (KeyError,ValueError,OSError):
                 if file is not None and info is not None and file.is_file():
                     excluded.append(dict(path=str(file.relative_to(directory)),quality_hash=fingerprint(info),
@@ -137,7 +144,7 @@ def audit(directory,config,position,outputs,evidence):
         check(root/f"ch{row['physical_channel']}",key)
         check(shared/key,'共通基準 '+key,True)
         diagnostic=results.get(key,{}).get('diagnostics',{}).get('A',{})
-        if not diagnostic.get('valid_frequency_hz'):
+        if diagnostic.get('accepted') is not True or not diagnostic.get('valid_frequency_hz'):
             warnings.append(key+' 歪み診断の有効帯域なし')
     verified={}
     try:
@@ -145,13 +152,11 @@ def audit(directory,config,position,outputs,evidence):
     except (OSError,KeyError,ValueError):
         coherent={}
         warnings.append('共通基準の独立検証不可')
-    from .crossover import selected_sections
-    cross=np.zeros(core.GRID.size,bool)
-    for sections in selected_sections(config).values():
-        for section in sections:
-            freq=section['frequency_hz']
-            cross |= (core.GRID>=freq/2**.25)&(core.GRID<=freq*2**.25)
-    for name,item in evidence['paths'].items():
+    readiness=collection_quality.gaps(config,coherent,evidence,position)
+    if readiness['anchor_bins']<24:
+        warnings.append('500–2000 Hzの左右・同相共通基準不足')
+    for name,gaps in readiness['missing_ranges_hz'].items():
+        item=evidence['paths'].get(name,{})
         group=shared/'groups'/('combined-'+name)
         check(group,'合成 '+name)
         check(group,'独立位相 '+name,True,True)
@@ -162,10 +167,23 @@ def audit(directory,config,position,outputs,evidence):
         verified[name]=coherent.get((position,name),{}).get('phase_verified_ranges_hz',[])
         if not verified[name]:
             warnings.append(name+' 独立検証済み位相なし')
-        elif not coherent[position,name]['phase_verified'][cross].all():
-            warnings.append(name+' クロス付近の位相に未確認帯域あり')
-    return dict(records=records,excluded=excluded,expected=2*repeats*(len(output_plan(config))+len(evidence['paths'])),
+        elif gaps['phase']:
+            warnings.append(name+' クロス候補の比較帯域に独立位相の不足あり')
+        if gaps['amplitude']:
+            warnings.append(name+' クロス候補の比較帯域に振幅の不足あり')
+    return dict(readiness,records=records,raw_sizes=raw_sizes,metadata=metadata(directory,root),
+                outputs_hash=fingerprint(outputs),excluded=excluded,expected=2*repeats*(len(output_plan(config))+len(evidence['paths'])),
                 repeat_ranges_hz=usable,missing=missing,warnings=warnings,phase_verified_ranges_hz=verified,application_allowed=False)
+
+
+def metadata(source,root):
+    patterns=('ch*/A-configuration.json','ch*/A-manifest.json','ch*/level.json',
+              'ch*/diagnostic-A/*.json','shared-reference/report.json',
+              'shared-reference/*/configuration.json','shared-reference/groups/*/*configuration.json',
+              'shared-reference/groups/*/measurement-manifest.json','shared-reference/groups/*/level.json')
+    from .measurement_model import _digest
+    return {str(p.relative_to(source)):_digest(p)
+            for pattern in patterns for p in root.glob(pattern)}
 
 
 def verify_inventory(source,report):
@@ -181,6 +199,15 @@ def verify_inventory(source,report):
         inventory=json.loads((root/'collection.json').read_text())
         if fingerprint(inventory)!=summary.get('inventory_hash'):
             raise ValueError('収録一覧の変更を検出しました')
+        if 'metadata' in inventory:
+            outputs=[p['outputs'] for p in report.get('initial_positions',[]) if p['position']==position]
+            if (len(outputs)!=1 or fingerprint(outputs[0])!=inventory['outputs_hash']
+                    or metadata(source,root)!=inventory['metadata']):
+                raise ValueError('経路・マイクレベル・診断記録の変更を検出しました')
+            for key,size in inventory['raw_sizes'].items():
+                raw=(source/key).resolve()
+                if not raw.is_relative_to(root.resolve()) or not raw.is_file() or raw.stat().st_size!=size:
+                    raise ValueError('保存波形の欠落またはサイズ変更を検出しました')
         records=inventory['records']+inventory['excluded']
         expected={entry['path'] for entry in records}
         actual={str(path.relative_to(source)) for pattern in ('ch*/A-*.npz','shared-reference/*/A-*.npz',

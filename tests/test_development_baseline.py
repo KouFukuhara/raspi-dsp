@@ -77,10 +77,16 @@ class DevelopmentTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(dev.shutil,'disk_usage',return_value=SimpleNamespace(free=2**35)), \
                 patch.object(hat.diagnostics,'mic_signature',return_value={}), \
                 patch.object(hat.diagnostics,'read_spl_reference',side_effect=ValueError('mock')), \
-                patch.object(hat.diagnostics,'optimizer_diagnostics',return_value=dict(accepted=True,valid_frequency_hz=[80.])), \
+                patch.object(hat.diagnostics,'optimizer_diagnostics',return_value=dict(accepted=True,valid_frequency_hz=core.GRID.tolist())), \
                 patch.object(core,'analyze',new=analyze):
             dest=Path(tmp)/'job'
-            worker.run_worker(Path(tmp),lambda:None,capture,options=options,wait_monitor=confirm)
+            approved=hat.prepared_config(config)
+            conditions=dict(settings_hash=fingerprint(approved),options=options)
+            dest.mkdir()
+            atomic_json(dest/'conditions.json',conditions)
+            with patch.object(hat,'RUNS_DIR',Path(tmp)),patch.object(hat,'check_microphone',return_value={}), \
+                    patch.object(hat.HatProbe,'capture_signal',capture):
+                hat.run(config,dest,lambda:None,lambda:worker.client,options=options,wait_monitor=confirm)
             report=json.loads((dest/'report.json').read_text())
             self.assertEqual(visited,config['measurement']['positions'][1:])
             self.assertTrue(worker.client.muted)
@@ -101,6 +107,19 @@ class DevelopmentTest(unittest.TestCase):
                 self.assertEqual(data['band_snr_db'].shape,core.GRID.shape)
             self.assertFalse(_load_repeat(first)[3].any())
             dev.verify_inventory(dest,report)
+            from script.raspi_drc import virtual_design
+            restored=dev.offline_config(approved,dest)
+            prediction=virtual_design.from_run(dest,restored,settings_hash=fingerprint(approved),
+                                               destination=Path(tmp)/'offline',joint_study=True)
+            self.assertIn('hybrid',prediction['modes'])
+            self.assertIn('input_eq_design',prediction)
+            self.assertFalse(prediction['joint_studies'][0]['application_allowed'])
+            self.assertTrue((Path(tmp)/'offline'/'report.json').is_file())
+            raw=first.with_name(first.stem+'-recording.wav')
+            raw.write_bytes(b'')
+            with self.assertRaisesRegex(ValueError,'保存波形'):
+                dev.verify_inventory(dest,report)
+            raw.write_bytes(b'mock')
             first.with_suffix('.json').write_text('{}')
             with self.assertRaises(ValueError):
                 dev.verify_inventory(dest,report)
