@@ -131,7 +131,60 @@ def verify(native,manifest,base,peq):
     return ver
 
 
-def build(key):
+def select_by_improvement(assessment, groups, start, policy):
+    """Freeze all PEQs before relaxing only the prediction threshold."""
+    from decimal import Decimal
+    floor = number(policy['floor_db'], .01, start, '予測改善下限')
+    step = number(policy['step_db'], .01, start, '予測改善刻み')
+    count = policy['minimum_positions']
+    require(type(count) is int and 2 <= count <= 8, '評価地点数不正')
+    shared = [k for group in groups for k in group]
+    require(len(shared) == len(set(shared)) and set(shared) <= set(assessment), '共有グループ不一致')
+    units = groups + [[k] for k in assessment if k not in shared]
+    scores = {}
+    reasons = {}
+    for ids in units:
+        for k in ids:
+            row = assessment[k]
+            locations = row.get('positions', [])
+            gains = row.get('improvement_db', [])
+            if not row['peq']:
+                reasons[k] = row['reason']
+                break
+            if len(set(locations)) < count or len(gains) != len(set(locations)) or not np.isfinite(gains).all():
+                reasons[k] = '反復済み地点不足または評価値不正'
+                break
+            if min(gains) <= 0:
+                reasons[k] = '評価地点で悪化または変化なし'
+                break
+        else:
+            if all(assessment[k]['peq'] == assessment[ids[0]]['peq'] for k in ids):
+                scores.update({k:float(min(assessment[k]['improvement_db'])) for k in ids})
+                continue
+            reasons[ids[0]] = '共有補正不一致'
+        for k in ids:
+            reasons.setdefault(k,'共有グループで条件未達')
+    required = Decimal(str(start))
+    lower = Decimal(str(floor))
+    decrement = Decimal(str(step))
+    trace = []
+    while True:
+        threshold = float(required)
+        selected = [k for ids in units if all(k in scores and scores[k] >= threshold for k in ids)
+                    for k in ids]
+        trace.append(dict(threshold_db=threshold, selected=selected))
+        if selected or required == lower:
+            break
+        required = max(lower, required-decrement)
+    for key in scores:
+        if key not in selected:
+            reasons[key] = '最初に候補が成立した段階の基準未達'
+    return dict(stage='offline_design', selected=selected, excluded=reasons,
+                minimum_improvement_db=scores, initial_threshold_db=start, policy=policy,
+                final_threshold_db=threshold, steps=trace, application_allowed=False)
+
+
+def build(key, *, adaptive=False):
     require(re.fullmatch('[a-f0-9]{32}',key) and not (RUNS_DIR/'hat_measurement/active.json').exists(),
             '再解析ID不正または測定中')
     path=RUNS_DIR/'acoustic_replay'/key
@@ -178,6 +231,11 @@ def build(key):
     preview=RUNS_DIR/'replay_design'/uuid.uuid4().hex
     preview.mkdir(parents=True)
     variants={'shared':{k:peq[k] if k in shared else [] for k in data},'individual':peq}
+    selection = None
+    if adaptive:
+        selection = select_by_improvement(assessment,groups,cfg['quality']['improvement_db'],plan['selection'])
+        if selection['selected']:
+            variants['selected'] = {k:peq[k] if k in selection['selected'] else [] for k in data}
     for name,filters_by_output in variants.items():
         a=camilla.protected_preview(cfg,capture,playback)
         b=camilla.protected_preview(cfg,capture,playback,filters=filters_by_output)
@@ -185,6 +243,8 @@ def build(key):
         native['description']='OFFLINE REVIEW ONLY / '+name+' / '+key
         manifest.update(configuration_hash=fingerprint(native),replay_id=key,application_allowed=False,
                         provisional=True,source_runs=summary['source_runs'])
+        if name == 'selected':
+            manifest.update(design_selection=selection,adopted_for_design=True)
         manifest['checked_with']=verify(native,manifest,base,filters_by_output)
         atomic_json(preview/(name+'.yml'),native)
         atomic_json(preview/(name+'.manifest.json'),manifest)
@@ -192,9 +252,13 @@ def build(key):
                 replay_sha256=_digest(path/'report.json'),applied=False,application_allowed=False,
                 method='cut_only_prediction',provisional=True,plan=plan,outputs=assessment,
                 threshold_db=cfg['quality']['improvement_db'],recovery_policy=summary['policy'])
+    if selection is not None:
+        report['selection'] = selection
+        if selection['selected']:
+            report['selected_configuration_hash'] = read(preview/'selected.manifest.json')['configuration_hash']
     with (preview/'response.csv').open('x',newline='') as f:
         writer=csv.writer(f)
-        writer.writerow(['output','position','Hz','target_db','A_repeat2_db','shared_prediction_db','individual_prediction_db'])
+        writer.writerow(['output','position','Hz','target_db','A_repeat2_db',*[name+'_prediction_db' for name in variants]])
         for k,entry in data.items():
             if entry is None:
                 continue
@@ -212,7 +276,12 @@ def build(key):
 if __name__=='__main__':
     cli=argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--replay',required=True)
-    dest,assessment=build(cli.parse_args().replay)
+    cli.add_argument('--adaptive',action='store_true',help='改善幅だけを段階的に緩和して設計を選定')
+    args=cli.parse_args()
+    dest,assessment=build(args.replay,adaptive=args.adaptive)
+    if args.adaptive:
+        result=read(dest/'report.json')['selection']
+        print('選定結果',result['final_threshold_db'],result['selected'])
     print(dest)
     for k,v in assessment.items():
         print(k,v['peq'],np.round(v.get('improvement_db',[]),4))

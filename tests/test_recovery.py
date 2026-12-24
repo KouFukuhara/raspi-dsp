@@ -85,3 +85,51 @@ class RecoveryTest(unittest.TestCase):
         self.assertTrue(candidate and candidate[0]['gain_db']<0)
         data['right']['scores'][1]*=-1
         self.assertFalse(search(cfg,data,list(data),plan)[0])
+
+
+class AdaptiveSelectionTest(unittest.TestCase):
+    def setUp(self):
+        self.policy=dict(floor_db=.01,step_db=.01,minimum_positions=2)
+
+    def decide(self,outputs,groups=None):
+        from script.raspi_drc.replay_design import select_by_improvement
+        return select_by_improvement(outputs,groups or [],.35,self.policy)
+
+    def row(self, *values):
+        return dict(peq=[dict(type='PK',gain_db=-.5,q=1,frequency_hz=100)],
+                    improvement_db=list(values),positions=['p'+str(n) for n in range(len(values))])
+
+    def test_first_pass_uses_worst_location_without_rounding(self):
+        outputs={'L':self.row(.0348,.0314),'R':self.row(.1001,.07259)}
+        result=self.decide(outputs)
+        self.assertEqual(result['selected'],['R'])
+        self.assertEqual(result['final_threshold_db'],.07)
+        self.assertEqual(len(result['steps']),29)
+        self.assertTrue(all(not x['selected'] for x in result['steps'][:-1]))
+        self.assertFalse(result['application_allowed'])
+        self.assertEqual(self.decide({'L':self.row(.35,.36)})['final_threshold_db'],.35)
+        self.assertEqual(self.decide({'L':self.row(.06999,.07)})['final_threshold_db'],.06)
+
+    def test_missing_repeats_and_worsening_never_qualify(self):
+        result=self.decide(dict(a=self.row(.4),b=self.row(.6,-.01),c=self.row(.009,.3),
+                                d=dict(peq=[],reason='欠測'),e=self.row(.9,np.nan)))
+        self.assertEqual(result['selected'],[])
+        self.assertEqual(result['final_threshold_db'],.01)
+        self.assertEqual(len(result['excluded']),5)
+        self.policy['step_db']=0
+        with self.assertRaises(ValueError):
+            self.decide({})
+
+    def test_vehicle_profile_uses_tenth_db_steps(self):
+        from script.raspi_drc.paths import CONFIG_DIR
+        from script.raspi_drc.multi_run_design import read
+        self.policy=read(CONFIG_DIR/'replay_design.json')['selection']
+        result=self.decide({'L':self.row(.0348,.0314),'R':self.row(.1001,.07259)})
+        self.assertEqual([step['threshold_db'] for step in result['steps']],[.35,.25,.15,.05])
+        self.assertEqual(result['selected'],['R'])
+        self.assertEqual(self.decide({'L':self.row(.03,.04)})['selected'],[])
+
+    def test_shared_outputs_move_together(self):
+        pair=[['L','R']]
+        self.assertEqual(self.decide(dict(L=self.row(.4,.6),R=self.row(.2,.3)),pair)['final_threshold_db'],.2)
+        self.assertFalse(self.decide(dict(L=self.row(.4,.6),R=self.row(.2)),pair)['selected'])

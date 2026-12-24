@@ -11,5 +11,10 @@
   "cut_step_db": 0.25,
   "spill_db": 0.5,
   "dip_db": -2,
-  "search_step_bins": 3
+  "search_step_bins": 3,
+  "selection": {
+    "floor_db": 0.05,
+    "step_db": 0.1,
+    "minimum_positions": 2
+  }
 }
