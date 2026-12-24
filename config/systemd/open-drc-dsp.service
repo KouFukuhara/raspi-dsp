@@ -1,0 +1,23 @@
+[Unit]
+Description=Protected RASPIAUDIO CamillaDSP (restore muted)
+After=systemd-modules-load.service sound.target
+StartLimitIntervalSec=90
+StartLimitBurst=4
+
+[Service]
+Type=simple
+User=user
+SupplementaryGroups=audio
+WorkingDirectory=/home/user/raspi-dsp
+ExecStartPre=/usr/local/bin/camilladsp --check /home/user/raspi-dsp/config/raspiaudio_muted.yml
+ExecStart=/usr/local/bin/camilladsp -a 127.0.0.1 -p 1234 --gain=-60 --mute /home/user/raspi-dsp/config/raspiaudio_muted.yml
+ExecStop=/bin/sh /home/user/raspi-dsp/script/power-sequence.sh stop
+Restart=on-failure
+RestartSec=10
+LimitRTPRIO=95
+LimitMEMLOCK=infinity
+NoNewPrivileges=true
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

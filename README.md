@@ -3,6 +3,10 @@
 Raspberry Pi 5 + RASPIAUDIO 8xIN+8xOUT 向け車載DSP・音響補正の開発プロジェクト。
 Raspberry Pi上で直接開発・検証する模擬DSP開発版です。
 
+## 故障・SDカード交換からの復旧
+
+[復旧ランブック](docs/RECOVERY_RUNBOOK.md) に、正常時の退避、HAT・ALSA・CamillaDSP・AirPlay・Webの再構築、全出力無音での起動、採用データの復元、切り戻しをまとめました。交換時は自動再生の設定より先にランブックを確認してください。
+
 ## Raspberry Piで開発を開始
 
 Piのプロジェクトディレクトリで実行します。
