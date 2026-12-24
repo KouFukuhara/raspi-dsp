@@ -585,6 +585,25 @@ class Handler(BaseHTTPRequestHandler):
                 self.json({'error': '保存した設計の項目が不足しているか、形式が不正です'}, 400)
             else:
                 self.send_bytes(payload, mime, attachment=filename)
+        elif urlsplit(self.path).path == '/api/hat/offline-report':
+            try:
+                import re
+                from .hat_report import render_offline
+                params=parse_qs(urlsplit(self.path).query,max_num_fields=1)
+                job=params['id'][0]
+                root=(RUNS_DIR/'offline_design').resolve()
+                path=root/job/'report.json'
+                if (not re.fullmatch('[a-f0-9]{32}',job) or path.resolve()!=path
+                        or not path.is_file()):
+                    raise ValueError('保存した仮想設計がありません')
+                prediction=hat_profile.read(path)
+                if prediction['id']!=job or prediction.get('predicted') is not True:
+                    raise ValueError('仮想設計のIDまたは種類が一致しません')
+                payload=render_offline(prediction)
+                self.send_bytes(payload.encode('utf-8'),'text/html; charset=utf-8',
+                                attachment='offline-'+job+'.html')
+            except (OSError,ValueError,KeyError,TypeError,IndexError):
+                self.json({'error':'仮想比較レポートを生成できません'},400)
         elif urlsplit(self.path).path == '/api/hat/report-html':
             try:
                 from .hat_report import render

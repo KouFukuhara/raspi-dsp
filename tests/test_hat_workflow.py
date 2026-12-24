@@ -253,7 +253,7 @@ class HatWorkflowTest(unittest.TestCase):
             self.captures.extend((channel, stem.name, predicted) for channel in probe.channels)
             # A reproducible acoustic peak is corrected using the actual PEQ
             # compiled into the active route. Record at an independent time origin.
-            b, a = peak_coefficients(dict(frequency_hz=self.acoustic_peak_hz, q=1.4, gain_db=9), hat.FS)
+            b, a = peak_coefficients(dict(frequency_hz=self.acoustic_peak_hz, q=1.4, gain_db=getattr(self,'acoustic_peak_gain_db',9)), hat.FS)
             response = lfilter(b, a, probe.electrical_response(waveform))
             recorded = np.pad(response, (hat.FS, 3*hat.FS))
             recorded += self.rng.normal(0, 1e-9, len(recorded))
@@ -698,6 +698,32 @@ class HatWorkflowTest(unittest.TestCase):
             self.assertEqual(measured[0],report['virtual_design']['selected'])
             self.assertTrue(self.client.muted)
             self.assertTrue((destination/'virtual-design'/'model.npz').is_file())
+
+    def test_two_virtual_candidates_through_real_comparison(self):
+        from script.raspi_drc import virtual_design
+        self.config['outputs'][2].update(enabled=False,muted=True)
+        self.hw['max_iterations']=2
+        self.config['target_points']=[[f,0.] for f,_ in self.config['target_points']]
+        self.acoustic_peak_gain_db=15
+        def proposed(gain):
+            peak=dict(type='PK',frequency_hz=800,q=1.,gain_db=gain)
+            return dict(selected='iir',modes={'iir':dict(filters={'out1':[peak]},firs={})})
+        def residual(*args,**kwargs):
+            args[5].mkdir()
+            return proposed(-2.2)
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(virtual_design,'from_run',return_value=proposed(-1.2)), \
+             patch.object(virtual_design,'residual_feedback',side_effect=residual):
+            dest=self.run_worker(Path(folder),lambda:None,lambda probe,*args:self.capture(probe,*args),
+                options=dict(layout='single',fir=True,compare_filters=True,virtual_design=True))
+            report=hat_profile.read(dest/'report.json')
+            event=report['multipoint_feedback'][-1]
+            self.assertEqual(event['iteration'],2)
+            self.assertTrue(event['accepted'],event.get('decision',event['reason']))
+            self.assertEqual(report['feedback_transaction']['best_iteration'],2)
+            self.assertEqual(report['selected_filters'],proposed(-2.2)['modes']['iir']['filters'])
+            hat_profile.measured_candidate(dest,self.config)
+            self.assertTrue(self.client.muted)
 
     def test_virtual_feedback_keeps_best_on_convergence(self):
         self.config['outputs'][2].update(enabled=False,muted=True)

@@ -24,6 +24,7 @@ def settings():
             raise ValueError('探索順不正')
     for options in (fir,joint):
         number(options['worst_position_weight'],0,1,'最悪地点の重み')
+    number(joint['relative_time_stress_ms'],.01,1.,'相対時間の感度試験幅')
     for term in ('phase_weight','cancellation_weight','stereo_weight'):
         number(joint[term],0,1,term)
     number(fir['max_pre_energy_db'],-150,-30,'先行エネルギー上限')

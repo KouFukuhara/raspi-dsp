@@ -189,6 +189,16 @@ def _domain(config,rows,groups,positions,plan,policy,mode,eq):
                 and new['phase_rms_deg'].mean()<=old['phase_rms_deg'].mean()+1e-8
                 and new['cancellation_db'].mean()<=old['cancellation_db'].mean()+1e-8)
     delay,sign,trim=param
+    stress=policy['relative_time_stress_ms']
+    perturbations=np.array([-stress,stress])*rate/1000
+    # Use the same low-branch timing error in A and B at each offset.
+    perturbed_a=metrics(branches,[(d,1,0) for d in perturbations],held)
+    perturbed_b=metrics(changed,[(delay+d,sign,trim) for d in perturbations],held)
+    bounds=perturbed_a['target_rms_db']-perturbed_b['target_rms_db']
+    sensitivity=[dict(relative_time_ms=delta,mean_improvement_db=float(bounds[i].mean()),
+                      worst_improvement_db=float(bounds[i].min()),
+                      worst_lr_change_db=float((perturbed_b['lr_rms_db'][i]-perturbed_a['lr_rms_db'][i]).max()))
+                 for i,delta in enumerate((-stress,stress))]
     delays={}
     for r in output_plan(candidate):
         sub=r['id'] in plan['low_outputs']
@@ -207,7 +217,7 @@ def _domain(config,rows,groups,positions,plan,policy,mode,eq):
             raise ValueError('予測とネイティブ出力経路が不一致')
     version=check_configuration(b[0])
     changed_cross=crossover.selected_sections(config)!=crossover.selected_sections(candidate)
-    out.update(selected=dict(row,delays=delays,configuration_hash=b[1]['configuration_hash'],parser=version,
+    out.update(selected=dict(row,delays=delays,time_sensitivity=sensitivity,configuration_hash=b[1]['configuration_hash'],parser=version,
                 validation_before=_record(old,0),validation=_record(new,0),validation_passed=passed,
                 improvement_db=float(gain.mean()),requires_new_baseline=changed_cross),
                 reason=('独立反復の予測改善・基準再取得と実測が必要' if changed_cross else '独立反復の予測改善・実測待ち')

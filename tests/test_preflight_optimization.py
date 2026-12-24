@@ -66,6 +66,8 @@ class JointTest(unittest.TestCase):
         self.assertEqual(best['delays']['out3'],0)
         self.assertTrue(best['parser'].startswith('CamillaDSP 4.1.3'))
         self.assertFalse(best['requires_new_baseline'])
+        self.assertEqual([v['relative_time_ms'] for v in best['time_sensitivity']],[-.1,.1])
+        self.assertTrue(all(v['mean_improvement_db']>0 for v in best['time_sensitivity']))
         self.assertEqual(original,fingerprint(c))
         # Change only the last measured repetition. No re-selection is permitted.
         for g in groups.values():

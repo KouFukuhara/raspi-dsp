@@ -1203,3 +1203,7 @@
 - 開始時点 9af6380。共同設計に必要な可変クロスの評価域と固定クロス収録判定の差を確認。測定条件と上限を保持し、同じ地点での補足、時間配分、保存データ照合、設計評価の追加と隔離試験を行う。実機・既存データとローカル固有ファイルを変更しない。
 - collection_quality.py、development_baseline.py、config/development_baseline.json で全クロス候補の必要域、左右・同相の振幅と独立位相、固定基準と保存ファイルを確認。hat_workflow.py、diagnostics.py で同じ地点の低SNR反復と確認済みのTHD単音だけを上限内で補足し、移動予算を確保。web/app.js、docs/OPERATION.md に不足と時間の見込みを追加。
 - 隔離環境の tests/test_collection_quality.py・診断・設計レビュー計23件と tests/test_development_baseline.py 5件成功。84回模擬収録から保存・オフライン設計・改変検知まで通過。tests/browser_preflight.py は初回に模擬APIの手動プロファイル不足で失敗、応答形式修正後に Chromium 161 で390/1280 pxとも開始・再読込・確認・停止成功。Playwrightは試験用の/tmpに限定。全HTTPを模擬し実機への設定送信なし。
+- 726a21d を GitHub の master に送信し照合。続いて offline_review.py、input_design.py、joint_study.py、optimization.py、config/optimization.json、virtual_design.py に左右差の重み・各反復・相対時間の感度評価と独立位相に基づく時間波形の予測を追加。再設計時の改善量は直前の入力EQと比較するよう修正。hat_report.py、server.py、web/app.js に予測グラフとHTML保存を追加し、操作手順と次回引き継ぎを更新。
+- offline_benchmark.py の初回構成チェックは入力ファイル作成前で失敗。作成順を修正しメモリはプロセス自身のVmHWMを観測。Pi 5上でCamillaDSP 4.1.3のRAMファイル入出力36条件を確認。docs/PI_OFFLINE_BENCHMARK_2026-12-24.md に保存。実時間の連続運転と遅延は未確認。
+- tests/test_hat_workflow.py の模擬2候補試験は初回にフォルダー不足、次に模擬ピーク9 dBで改善0.34428 dBが基準0.35 dBを下回り不採用。採否基準を維持し、15 dBの模擬ピークで2番目の候補の選択・復元を確認。tests/test_offline_review.py、test_preflight_optimization.py、browser_preflight.py を拡充。HTML追加後の重点34件、Chromium 161の390・1280 pxで周波数・時間表示と保存リンクを含む模擬確認が成功。
+- 送信対象の隔離コピーで unittest の全226件を検出し3プロセスに分割、466.4秒で失敗・スキップなし。並行して加えたレポートの変更と再設計時の改善基準の修正後に関連44件を再実行し全件成功。実機操作と測定データの変更なし。次は監視下で新しいRCA基準Aの取得、保存データの評価、候補Bと復元A2の実測照合を行う。

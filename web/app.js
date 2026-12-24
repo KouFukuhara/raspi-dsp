@@ -1288,6 +1288,9 @@ function renderOptimizationDetails(report,container){
             if(!best)continue;
             container.append(node('p','独立反復で検証した候補 '+describe(best.trial)+' · 目標誤差の平均改善量 '+fixed(best.improvement_db)+
                 ' dB · '+(best.validation_passed?'実測待ち':'保留')+(best.requires_new_baseline?' · 新しい基準測定が必要':'')));
+            for(const s of best.time_sensitivity||[])container.append(node('p','相対時間のずれ '+fixed(s.relative_time_ms)+
+                ' ms を仮定 · 最悪経路の目標誤差改善 '+fixed(s.worst_improvement_db)+' dB · 左右差の最大変化 '+
+                fixed(s.worst_lr_change_db)+' dB（正値は左右差の悪化）'));
             const detail=tableFor(['測定点','経路','目標誤差 (dB)','位相差 RMS (°)','打ち消し (dB)']);
             const change=(metric,i)=>fixed(best.validation_before[metric][i])+' → '+fixed(best.validation[metric][i]);
             domain.positions.forEach((pos,p)=>domain.groups.forEach((group,g)=>{
@@ -1295,6 +1298,62 @@ function renderOptimizationDetails(report,container){
                 detail([hatPositionName(pos),{left:'左',right:'右',all:'同相全体'}[group]||group,
                     change('target_rms_db',i),change('phase_rms_deg',i),change('cancellation_db',i)]);
             }));
+        }
+    }
+    const input=report.input_eq_design;
+    if(input?.weight_sensitivity?.length){
+        container.append(node('h4','左右差と目標誤差の重み比較（学習用反復）'),
+            node('p','左右のレベル差と形状差の重みだけを変えた参考値です。候補の採否は変えません。'));
+        const append=tableFor(['左右差の重み','左 / 右','目標誤差 (dB)','最大地点の左右差 (dB)']);
+        for(const r of input.weight_sensitivity)append([r.balance_multiplier+' 倍',r.methods.join(' / '),
+            fixed(r.target_rms_db),fixed(r.worst_lr_db)]);
+    }
+    if(input?.repeat_sensitivity){
+        const check=input.repeat_sensitivity;
+        container.append(node('h4','反復間の変動に対する予測の安定性'),
+            node('p',check.all_non_degraded?'観測した変動幅の範囲で全地点の非悪化を確認。':'反復間の変動で評価が逆転し得ます。実測比較で確認してください。'),
+            node('p','最終反復の各帯域を観測した最大差だけ上下させた場合の二乗誤差の改善下限です。負値は悪化の可能性を示します。'));
+        const append=tableFor(['地点','反復別の左右差改善 (dB)','変動 RMS (dB)','目標改善下限 (dB²)','左右差改善下限 (dB²)']);
+        for(const p of check.points)append([hatPositionName(p.position),p.lr_improvement_db.map(fixed).join(' / '),
+            fixed(p.repeat_spread_rms_db),fixed(p.min_target_reduction_db2),fixed(p.min_lr_reduction_db2)]);
+    }
+    if(report.time_review?.rows?.length){
+        const review=report.time_review;
+        container.append(node('h4','共通時間基準のインパルス応答 · 左右入力EQ'),
+            node('p','最終反復の校正前波形から計算。地点ごとに同じ時間原点を使用します。'+
+                (review.validation_passed?'入力EQの予測は実測確認待ちです。':'入力EQの採用は保留です。')));
+        for(const r of review.rows){
+            const details=node('details');
+            details.append(node('summary',hatPositionName(r.position)+' · '+(r.side==='left'?'左':'右')+
+                (r.reason?' · '+r.reason:r.corrected?' · 予測と比較':' · 基準Aのみ')));
+            container.append(details);
+            if(r.reason)continue;
+            const append=tableFor(['応答','ピーク (ms)','初期反射 (ms)','先行 (dB)','低域後期 (dB)','群遅延 P10〜P90 (ms)'],details);
+            const metrics=[['基準A',r.before]];
+            if(r.corrected)metrics.push(['入力EQ予測',r.predicted]);
+            for(const [name,m] of metrics)append([name,fixed(m.peak_ms),fixed(m.reflection_ms),fixed(m.pre_energy_db),
+                fixed(m.late_low_energy_db),fixed(m.delay_p10_ms)+' 〜 '+fixed(m.delay_p90_ms)]);
+            const env=r.envelope,canvas=node('canvas');
+            canvas.width=830;canvas.height=166;canvas.style.width='100%';canvas.style.height='auto';
+            canvas.setAttribute('aria-label','共通時間原点からのピーク包絡。実線は基準A、破線は入力EQ予測');
+            const ctx=canvas.getContext('2d');
+            ctx.fillStyle='#fcfcfa';ctx.fillRect(0,0,830,166);ctx.font='13px sans-serif';
+            ctx.fillStyle='#344855';
+            for(const ms of [-25,0,25,50]){
+                const x=40+(ms-env.start_ms)*10;
+                ctx.fillText(ms+' ms',x-14,158);ctx.fillRect(x,15,1,124);
+            }
+            for(const [i,line] of (r.corrected?[env.before,env.predicted]:[env.before]).entries()){
+                ctx.strokeStyle=i?'#a43814':'#126588';ctx.lineWidth=2;ctx.setLineDash(i?[5,3]:[]);
+                ctx.beginPath();
+                line.forEach((v,j)=>ctx.lineTo(40+j*env.step_ms*10,139-122*v));
+                ctx.stroke();
+            }
+            details.append(canvas,node('p','共通最大値を1とした絶対ピーク包絡（0.125 ms刻み）。実線は基準A。'+(r.corrected?'破線は入力EQ予測。':'')),
+                node('p','群遅延の比較帯域 '+r.phase_ranges_hz.map(([a,b])=>fixed(a)+'–'+fixed(b)+' Hz').join('、')));
+            const windowRow=tableFor(['応答','時間窓 (ms)','有効点数','全長との差 RMS (°)','全長との差 RMS (dB)'],details);
+            for(const [name,m] of metrics)for(const w of m.window_sensitivity)windowRow([name,w.window_ms,w.bins,
+                fixed(w.phase_change_rms_deg),fixed(w.magnitude_change_rms_db)]);
         }
     }
     const rows=[];
@@ -1386,7 +1445,20 @@ function renderOfflinePrediction(report,container=$('hat-offline-results')){
         }
         container.append(table);
     }
+    const curves=Object.entries(selected?.outputs||{}).filter(([id,row])=>
+        row.frequency_hz?.length&&(selected.filters?.[id]?.length||selected.firs?.[id]?.length))
+        .map(([id,row])=>({...row,name:id+' · '+hatPositionName(report.positions[0])+' · 独立反復'}));
+    if(curves.length){
+        const values=curves.flatMap(r=>[...r.before,...r.predicted_after,...r.target]).filter(Number.isFinite);
+        container.append(hatResponseChart(curves,[Math.min(-5,...values)-1,Math.max(5,...values)+1]));
+    }
     if(!report.id)return;
+    if(report.joint_studies&&/^[a-f0-9]{32}$/.test(report.id)){
+        const html=node('a','比較レポートを保存（HTML）');
+        html.href='/api/hat/offline-report?id='+report.id;
+        html.download='offline-'+report.created_date+'-'+report.id.slice(0,8)+'.html';
+        container.append(html);
+    }
     const download=node('button','予測結果を保存');download.className='secondary';
     download.onclick=()=>downloadHatJson(report,'virtual-design-'+report.created_date+'-'+report.id.slice(0,8)+'.json');
     container.append(download);

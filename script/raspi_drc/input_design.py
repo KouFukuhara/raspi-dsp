@@ -388,7 +388,11 @@ def design_input_eq(config, groups, positions, *, branches=None, diagnostic_mask
     if best is None:
         return dict(eligible=False,application_allowed=False,reason='学習で改善する安全な入力EQ候補なし',
                     candidates=candidates,policy=policy,measurement_plan=plan)
+    from .offline_review import weight_sensitivity,repeat_sensitivity
     selected,response=best
+    sensitivity=weight_sensitivity(candidates,policy)
+    robustness=repeat_sensitivity(base,bin_average(core.db(response),bins),positions,
+                                  previous=bin_average(core.db(previous_response),bins))
     validation=evaluate(response,validate_repeat,selected['complexity'])
     pass_validation=bool(validation and np.all(np.asarray(validation['lr_rms_db'])<=np.asarray(reference['lr_rms_db'])+1e-8)
                          and reference['target_rms_db']-validation['target_rms_db']>=config['quality']['improvement_db']
@@ -398,6 +402,7 @@ def design_input_eq(config, groups, positions, *, branches=None, diagnostic_mask
     return dict(eligible=pass_validation,application_allowed=False,
                 reason='独立反復の改善を確認・全9経路B/A2の実測待ち' if pass_validation else '独立反復不合格・別収録で再評価',
                 selected=selected,candidates=candidates,policy=policy,measurement_plan=plan,
+                weight_sensitivity=sensitivity,repeat_sensitivity=robustness,
                 fixed_branch_hash=branch_fingerprint(config,branches.get('filters'),branches.get('firs'),branches.get('delays')),
                 valid_ranges_hz=ranges(band),selection_repeat='training',normal_configuration_hash=required[0]['normal_hash'],fixed_anchor_db=anchor.tolist())
 

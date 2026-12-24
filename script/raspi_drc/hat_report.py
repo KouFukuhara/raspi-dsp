@@ -104,7 +104,8 @@ def render(report, run_id, created_date=''):
     curves = []
     predicted_mode=(prediction or {}).get('modes',{}).get((prediction or {}).get('selected'),{})
     for output,row in predicted_mode.get('outputs',{}).items():
-        if row.get('frequency_hz'):
+        if row.get('frequency_hz') and (row.get('training_eligible',True) or
+                predicted_mode.get('filters',{}).get(output) or predicted_mode.get('firs',{}).get(output)):
             curves.append((output+' 独立反復予測',row))
     for name,row in rows:
         if not row.get('frequency_hz'):
@@ -178,3 +179,75 @@ def render(report, run_id, created_date=''):
                '<details><summary>系列一覧</summary><ul>'+''.join(legend)+'</ul></details>' if legend else '')
             + '<h2>音響・電気測定</h2><p>'+escape(report.get('spl_reference_status',''))+'</p><ul>'+''.join('<li>'+escape(line)+'</li>' for line in diagnostics)+'</ul>'
             '<h2>測定・採否結果</h2><table><tr><th>位置・出力・候補</th><th>誤差</th><th>理由</th></tr>'+''.join(summaries)+'</table></html>')
+
+
+def render_offline(prediction):
+    """Local HTML for a saved prediction, without any candidate/application controls."""
+    mode=prediction.get('selected')
+    selected=prediction.get('modes',{}).get(mode,{})
+    base=dict(virtual_design=prediction,filter_comparison={'selected':mode or '候補なし'},
+              selected_filters=selected.get('filters',{}),selected_firs=selected.get('firs',{}))
+    html=render(base,prediction['id'],prediction['created_date'])
+    body=['<h2>保存済み基準Aのオフライン検討</h2><p>基準 '+escape(prediction['source_run'])+
+          '。予測の比較専用。補正後の実測はありません。出力別予測と左右入力EQは別々の候補です。</p>']
+    def table(labels,rows):
+        if not rows:
+            return
+        body.append('<table><tr>'+''.join('<th>'+escape(x)+'</th>' for x in labels)+'</tr>')
+        for row in rows:
+            body.append('<tr>'+''.join('<td>'+escape(str(x))+'</td>' for x in row)+'</tr>')
+        body.append('</table>')
+    def number(x):
+        return f'{x:.2f}' if _number(x) else '—'
+    eq=prediction.get('input_eq_design',{})
+    body.append('<h3>左右差の重みと反復間の感度</h3>')
+    table(['左右差の倍率','左右の方式','目標誤差 dB','最大左右差 dB'],[
+        [x['balance_multiplier'],' / '.join(x['methods']),number(x['target_rms_db']),number(x['worst_lr_db'])]
+        for x in eq.get('weight_sensitivity',[])])
+    table(['地点','反復別の左右差改善 dB','目標改善下限 dB²','左右差改善下限 dB²'],[
+        [x['position'],' / '.join(map(number,x['lr_improvement_db'])),number(x['min_target_reduction_db2']),
+         number(x['min_lr_reduction_db2'])] for x in eq.get('repeat_sensitivity',{}).get('points',[])])
+    for study in prediction.get('joint_studies',[]):
+        for domain in study.get('domains',[]):
+            body.append('<h3>クロスと時間差の共同予測 · '+escape(domain['mode'])+'</h3><p>'+escape(domain['reason'])+'</p>')
+            choice=domain.get('selected')
+            if not choice:
+                continue
+            body.append('<p>'+escape(str(choice['trial']['frequency_hz']))+' Hz · 低域の相対遅延 '+
+                        escape(str(choice['relative_delay_samples']))+' 標本 · 低域ゲイン '+
+                        number(choice['low_trim_db'])+' dB · '+('反転' if choice['low_polarity_multiplier']==-1 else '極性維持')+'</p>')
+            def change(key,i):
+                return number(choice['validation_before'][key][i])+' → '+number(choice['validation'][key][i])
+            table(['低域の相対時間変動 ms','最悪経路の目標誤差改善 dB','左右差の最大変化 dB（正値は悪化）'],[
+                [number(s['relative_time_ms']),number(s['worst_improvement_db']),number(s['worst_lr_change_db'])]
+                for s in choice.get('time_sensitivity',[])])
+            paths=[p+' / '+g for p in domain['positions'] for g in domain['groups']]
+            table(['地点と経路','目標誤差 dB','位相差 RMS °','打ち消し dB'],[
+                [name,change('target_rms_db',i),change('phase_rms_deg',i),change('cancellation_db',i)]
+                for i,name in enumerate(paths)])
+    for row in prediction.get('time_review',{}).get('rows',[]):
+        body.append('<h3>共通時間基準 · '+escape(row['position']+' / '+row['side'])+'</h3>')
+        if row.get('reason'):
+            body.append('<p>'+escape(row['reason'])+'</p>')
+            continue
+        series=[('before','基準A','#126588','')]
+        if row['corrected']:
+            series.append(('predicted','入力EQ予測','#a43814',' stroke-dasharray="5 3"'))
+        table(['応答','ピーク ms','初期反射 ms','先行 dB','低域後期 dB','群遅延 P10〜P90 ms'],[
+            [label,number(m['peak_ms']),number(m['reflection_ms']),number(m['pre_energy_db']),
+             number(m['late_low_energy_db']),number(m['delay_p10_ms'])+' 〜 '+number(m['delay_p90_ms'])]
+            for key,label,_,_ in series for m in [row[key]]])
+        body.append('<p>校正前のピーク包絡、共通最大値を1とする。実線は基準A、破線は入力EQ予測。</p>'
+                    '<svg viewBox="0 0 830 165">')
+        for ms in (-25,0,25,50):
+            px=40+(ms+25)*10
+            body.append(f'<path d="M{px} 15V138" stroke="#ccc"/><text x="{px}" y="160" text-anchor="middle">{ms} ms</text>')
+        for key,_,color,dash in series:
+            env=row['envelope']
+            coords=' '.join(f'{40+i*env["step_ms"]*10:.2f},{138-122*v:.2f}' for i,v in enumerate(env[key]))
+            body.append(f'<polyline points="{coords}" fill="none" stroke="{color}" stroke-width="2"{dash}/>')
+        body.append('</svg>')
+        table(['応答','窓 ms','位相変化 RMS °','振幅変化 RMS dB'],[
+            [label,w['window_ms'],number(w['phase_change_rms_deg']),number(w['magnitude_change_rms_db'])]
+            for key,label,_,_ in series for w in row[key]['window_sensitivity']])
+    return html.removesuffix('</html>')+''.join(body)+'</html>'

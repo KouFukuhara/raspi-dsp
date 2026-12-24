@@ -11,6 +11,7 @@
   "joint": {
     "trim_db": [0, -0.5, -1, -2, -3, -4, -6],
     "worst_position_weight": 0.5,
+    "relative_time_stress_ms": 0.1,
     "phase_weight": 0.25,
     "cancellation_weight": 0.25,
     "stereo_weight": 0.25

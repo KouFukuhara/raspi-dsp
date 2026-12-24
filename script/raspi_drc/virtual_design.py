@@ -277,6 +277,9 @@ def from_run(source, config, *, positions=None, settings_hash=None, constraints=
                                   config,model.positions,coherent)
     result['input_eq_design']=design_input_eq(config,direct,model.positions,diagnostic_masks=constraints)
     if joint_study:
+        from .offline_review import time_review
+        result['time_review']=time_review(source if coherent_source is None else coherent_source,config,
+                                          direct,model.positions,result['input_eq_design'])
         from .joint_study import compare
         studies=[compare(config,direct,model.positions)]
         mode=result.get('selected')
