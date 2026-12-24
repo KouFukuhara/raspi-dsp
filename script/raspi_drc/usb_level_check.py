@@ -129,6 +129,9 @@ class UsbProbe:
             waves = [np.pad(tone, (FS//4, FS//4))]
             if 'duration_s' in self.config:
                 waves.append(core.make_signal(lo, hi, self.config['duration_s'], 0)[0])
+                if self.config.get('marker_hz'):
+                    waves.append(core.make_signal(lo, hi, self.config['duration_s'], 0,
+                                                  marker_hz=self.config['marker_hz'])[0])
             peaks = [self.predicted_peak(self.guard(waveform)) for waveform in waves]
             require(np.isfinite(peaks).all(), '予測出力が不正')
             self._maximum_input = min(0., self.cap-3-max(peaks))

@@ -36,9 +36,12 @@ def cal_read(path):
     if len(a)<2 or not np.all(np.diff(a[:,0])>0): raise ValueError('校正データ不正')
     return a.T
 
-def make_signal(lo, hi, duration, level):
+def make_signal(lo, hi, duration, level, *, marker_hz=None):
     # Same active path for both markers and sweep; no fixed R routing required.
-    marker=sweep(lo*1.1,hi/1.1,.45,level,.025)
+    if marker_hz is not None and not lo*1.1 <= marker_hz[0] < marker_hz[1] <= hi/1.1:
+        raise ValueError('同期マーカーが測定帯域外')
+    low, high = marker_hz if marker_hz is not None else (lo*1.1,hi/1.1)
+    marker=sweep(low,high,.45,level,.025)
     p1,p2=2, 5+duration+2
     x=np.zeros(round((p2+2)*FS),np.float32)
     for p in (p1,p2): x[round(p*FS):round(p*FS)+len(marker)]=marker
@@ -144,6 +147,21 @@ def analyze(x,y,marker,p1,p2,lo,hi,duration,cal,q,*, timing=None, alignment=None
         raise QualityError(str(e), **info) from e
     scale=(b-a)/((p2-p1)*FS); ppm=(scale-1)*1e6
     info.update(marker_correlations=[c1,c2], drift_ppm=float(ppm))
+    if alignment is None and min(c1,c2)<.12 and q.get('marker_recovery'):
+        from ..recovery import audit_markers, confirm_original
+        # No conditioned sample may enter the response or replace a raw score.
+        try:
+            review = audit_markers(y, marker, (p1,p2), q['marker_recovery'])
+            info['marker_review'] = review
+            first, last = confirm_original(y,marker,(p1,p2),review,q['drift_ppm'])
+        except ValueError as err:
+            info['marker_review_reason'] = str(err)
+        else:
+            a,c1,s1 = first
+            b,c2,s2 = last
+            scale=(b-a)/((p2-p1)*FS); ppm=(scale-1)*1e6
+            info.update(marker_correlations=[c1,c2], drift_ppm=float(ppm),
+                        raw_marker_rechecked=True)
     if min(c1,c2)<.12 or s1!=s2 or abs(ppm)>q['drift_ppm']:
         error=QualityError(f'同期不良: 相関 {c1:.2f}/{c2:.2f}, drift {ppm:.1f}ppm', **info)
         if min(c1,c2)<.12:

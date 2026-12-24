@@ -11,7 +11,7 @@ import wave
 import numpy as np
 from scipy.signal import butter, sosfiltfilt
 
-from . import acoustics
+from . import acoustics, recovery
 from .camilla import protected_preview, check_configuration
 from .level_search import search_level, measurement_limits
 from .measurement import measure_repeats
@@ -157,8 +157,16 @@ def confirm_level(probe,row,config,spend,progress):
                        limits,hw['signal_seconds'],status,allow_band_snr=True)
 
 
+def _probe_marker(probe):
+    config=getattr(probe,'config',None)
+    return config.get('marker_hz') if isinstance(config,dict) else None
+
+
 def tone_signal(row,frequency,level,d):
     lo,hi=row['measurement_hz']
+    if d.get('marker_hz'):
+        lo,hi=d['marker_hz']
+        require(row['measurement_hz'][0]<=lo<hi<=row['measurement_hz'][1],'診断マーカー帯域外')
     marker=core.sweep(lo,hi,.45,level,.1)
     p1=1.1
     tone_start=p1+1.2
@@ -256,7 +264,8 @@ def diagnostic_coverage(thd,levels,d):
                     next_measurement=row['next_measurement']) for row in classified if not row['diagnostic_qualified']])
 
 def tone_result(probe,row,frequency,level,d,config,cal,stem,spend,progress):
-    waveform,marker,p1,p2=tone_signal(row,frequency,level,d)
+    marker_hz=_probe_marker(probe)
+    waveform,marker,p1,p2=tone_signal(row,frequency,level,dict(d,marker_hz=marker_hz))
     peak=probe.predicted_peak(waveform)
     require(peak<=probe.cap-3,'単音の出力余裕不足')
     progress('THD測定',output=row['id'],frequency_hz=frequency,input_dbfs=level)
@@ -280,6 +289,9 @@ def tone_result(probe,row,frequency,level,d,config,cal,stem,spend,progress):
         maximum_frequency=min(FS/2-1,float(cal[0][-1])) if cal is not None else FS/2-1
         harmonics=min(d['harmonics'],int(maximum_frequency//frequency))
         require(harmonics>=2,'測定可能な高調波帯域不足')
+        # Retain the diagnostic even when the original full-band test rejects.
+        result['residual_review'] = recovery.residual_metrics(steady,frequency,harmonics,
+                                                             recovery.settings())
         result.update(acoustics.sine_thd(steady,frequency,FS,harmonics,calibration=cal))
         result['harmonics']=harmonics
         if len(steady)>=FS//2:
@@ -292,7 +304,10 @@ def tone_result(probe,row,frequency,level,d,config,cal,stem,spend,progress):
                       thd_resolved=result['thd_percent']>noise_percent,thdn_basis='recorded')
     except (ValueError,core.QualityError) as error:
         result.update(valid=False,reason=str(error))
-    result.update(measured=True,path_confirmed=path_confirmed,frequency_hz=frequency,input_dbfs=level,output_peak_dbfs=peaks[probe.channel],predicted_peak_dbfs=predicted)
+    result.update(measured=True,path_confirmed=path_confirmed,frequency_hz=frequency,input_dbfs=level,output_peak_dbfs=peaks[probe.channel],predicted_peak_dbfs=predicted,
+                  marker_hz=marker_hz,trigger_sample=int(trigger), noise_samples=list(map(int,noise)))
+    if result.get('residual_review',{}).get('low_frequency_dominated') and not result.get('valid'):
+        result['diagnostic_note']='低周波雑音優勢・広帯域の歪みは判定保留'
     result.update(classify_tone(result,d))
     atomic_json(stem.with_suffix('.json'),result)
     return result
@@ -359,7 +374,8 @@ def compare_levels(probe,row,level,d,config,cal,destination,spend,progress,*,ini
                 output_peak_dbfs=float(event['output_peak_dbfs']),reused_reference=True))
             continue
         lo,hi=row['measurement_hz']; duration=d['sweep_seconds']
-        x,marker,p1,p2=core.make_signal(lo,hi,duration,current)
+        x,marker,p1,p2=core.make_signal(lo,hi,duration,current,
+            marker_hz=_probe_marker(probe))
         label=f'level-response-{index+1}'
         def capture(repeat,stem):
             spend(duration+.9);progress('音量別周波数特性',output=row['id'],input_dbfs=current,repeat=repeat)
