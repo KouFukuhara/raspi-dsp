@@ -182,11 +182,21 @@ def select_fir_length(config,row,result,training_error,*,tolerance_db=None,phase
             continue
         identity=np.zeros(taps)
         identity[0 if phase=='minimum' else (taps-2)//2]=1.
+        # design_fir validated the original response. Interpolating its impulse
+        # towards unity can introduce new cancellation inside a masked gap.
+        grid=np.fft.rfftfreq(max(32768,taps*16),1/config['sample_rate'])
+        outside=np.ones(len(grid),bool)
+        for lo,hi in result.get('valid_ranges_hz',[]):
+            outside &= (grid<lo)|(grid>hi)
         strongest=None
         for strength in policy['strengths']:
             h=identity+strength*(np.asarray(coefficients)-identity)
             try:
                 validate_fir(candidate_config,row,h,result['best_filters'])
+                if strength!=1 and result.get('valid_ranges_hz'):
+                    response=core.db(np.fft.rfft(h,2*(len(grid)-1)))
+                    if np.max(abs(response[outside]),initial=0.)>candidate_config['hat_workflow']['advanced']['fir_outside_tolerance_db']:
+                        raise ValueError('FIR強度変更後の無効帯域への影響超過')
                 stats=impulse_metrics(h,result['best_filters'],frequency,config['sample_rate'])
             except ValueError as exc:
                 record['variants'].append(dict(strength=strength,eligible=False,reason=str(exc)))

@@ -1254,6 +1254,71 @@ async function refreshOfflineSources(){
         $('hat-offline-status').textContent=sources.length?'基準Aを選択できます':'現在の設定に対応する基準Aがありません';
     }catch(error){$('hat-offline-status').textContent=error.message;}
 }
+function renderOptimizationDetails(report,container){
+    const fixed=value=>Number.isFinite(value)?value.toFixed(2):'—';
+    function tableFor(labels,parent=container){
+        const table=node('table'),header=node('tr');
+        for(const label of labels)header.append(node('th',label));
+        table.append(header);
+        parent.append(table);
+        return cells=>{
+            const row=node('tr');
+            for(const cell of cells)row.append(node('td',String(cell??'—')));
+            table.append(row);
+        };
+    }
+    for(const study of report.joint_studies||[]){
+        if(study.reason)container.append(node('p','クロス・時間差の比較を保留 · '+study.reason));
+        for(const domain of study.domains||[]){
+            const mode=domain.mode==='baseline'?'基準A':String(domain.mode).toUpperCase();
+            container.append(node('h4','クロス・時間差の共同比較 · '+mode+'（予測のみ）'),node('p',domain.reason));
+            if(!domain.candidates?.length)continue;
+            const describe=t=>t.frequency_hz+' Hz '+({linkwitz_riley:'LR',butterworth:'BW'}[t.family]||t.family)+t.order;
+            container.append(node('p','低域 '+domain.low_outputs.join('・')+' ／ 高域 '+domain.high_outputs.join('・')+
+                ' · 正の標本差は低域、負の標本差は高域を遅らせます。学習スコアは小さいほど良好です。'));
+            const append=tableFor(['クロス','比較数','標本差','低域極性','低域ゲイン (dB)','学習スコア']);
+            for(const row of domain.candidates)append([describe(row.trial),row.evaluated,row.relative_delay_samples,
+                row.training?(row.low_polarity_multiplier===-1?'反転':'維持'):'—',fixed(row.low_trim_db),fixed(row.training?.score)]);
+            const best=domain.selected;
+            if(!best)continue;
+            container.append(node('p','独立反復で検証した候補 '+describe(best.trial)+' · 目標誤差の平均改善量 '+fixed(best.improvement_db)+
+                ' dB · '+(best.validation_passed?'実測待ち':'保留')+(best.requires_new_baseline?' · 新しい基準測定が必要':'')));
+            const detail=tableFor(['測定点','経路','目標誤差 (dB)','位相差 RMS (°)','打ち消し (dB)']);
+            const change=(metric,i)=>fixed(best.validation_before[metric][i])+' → '+fixed(best.validation[metric][i]);
+            domain.positions.forEach((pos,p)=>domain.groups.forEach((group,g)=>{
+                const i=p*domain.groups.length+g;
+                detail([hatPositionName(pos),{left:'左',right:'右',all:'同相全体'}[group]||group,
+                    change('target_rms_db',i),change('phase_rms_deg',i),change('cancellation_db',i)]);
+            }));
+        }
+    }
+    const rows=[];
+    function addImpulse(label,comparison){
+        const impulse=comparison?.selected_impulse;
+        if(!impulse)return;
+        const chosen=comparison.candidates?.find(item=>item.taps===comparison.selected_taps);
+        rows.push([label,comparison.selected_taps+' / '+comparison.configured_taps,fixed(chosen?.strength),fixed(comparison.peq_scale),
+            fixed(impulse.peak_ms),fixed(impulse.pre_energy_db),fixed(impulse.group_delay_min_ms)+' 〜 '+fixed(impulse.group_delay_max_ms)]);
+    }
+    for(const [kind,mode] of Object.entries(report.modes||{})){
+        for(const [output,row] of Object.entries(mode.outputs||{}))addImpulse(kind.toUpperCase()+' · '+output,row.fir_length_comparison);
+    }
+    report.input_eq_design?.selected?.length_comparison?.forEach((c,i)=>addImpulse('入力 '+(i?'R':'L'),c));
+    if(rows.length){
+        container.append(node('h4','FIR・ハイブリッド候補の予測'),node('p','補正フィルター単体の計算値です。先行エネルギーは主ピークの1 ms前までの割合です。'));
+        const append=tableFor(['方式・経路','タップ数 / 上限','FIR強度','PEQ倍率','ピーク (ms)','先行 (dB)','群遅延 (ms)']);
+        rows.forEach(append);
+    }
+    if(report.fir_comparisons?.length){
+        const details=node('details');
+        details.append(node('summary','FIR長の比較と見送り理由（学習用の反復）'));
+        const append=tableFor(['出力','方式','PEQ倍率','タップ数','改善量 (dB)','判定'],details);
+        for(const trial of report.fir_comparisons)append([trial.output,trial.mode.toUpperCase(),fixed(trial.peq_scale),
+            trial.taps,fixed(trial.training_improvement_db),trial.selected_length?'同じ方式・倍率の中で選択':trial.reason]);
+        container.append(details);
+    }
+}
+
 function renderOfflinePrediction(report,container=$('hat-offline-results')){
     container.replaceChildren();
     container.append(node('p','予測候補 · '+(report.selected||'有効候補なし')+' · 実機検証待ち'));
@@ -1263,6 +1328,7 @@ function renderOfflinePrediction(report,container=$('hat-offline-results')){
         const row=node('tr');for(const text of [kind.toUpperCase(),Number(mode.score_db).toFixed(2)+' dB',mode.reason])row.append(node('td',text));table.append(row);
     }
     container.append(table);
+    renderOptimizationDetails(report,container);
     if(report.coherent_search){
         const alignment=report.coherent_search;
         container.append(node('p','クロスオーバー・位相・遅延：'+alignment.reason));
@@ -1701,7 +1767,11 @@ function renderHatResults(report){
         const tx=report.feedback_transaction,summary=node('article');
         const labels={preflight:'開始前確認',measuring:'測定・候補検証',candidate_muted:'実測合格候補・ミュート中',restored:'開始前の構成へ復元済み',restore_failed:'復元確認失敗・停止'};
         summary.append(node('h3','自動補正の採否'),node('p',(labels[tx.state]||tx.state)+' · 最大 '+tx.max_trials+' 試行（初回を含む）'));
-        if(tx.best_measured_candidate_id)summary.append(node('p','最良実測候補 '+tx.best_measured_candidate_id.slice(0,12)));
+        if(tx.best_iteration)summary.append(node('p','最良の実測試行 '+tx.best_iteration));
+        if(tx.termination)summary.append(node('p','反復終了理由 · '+tx.termination));
+        if(tx.repeat_budget)summary.append(node('p','再試行に必要な時間の見積もり · 信号 '+Math.ceil(tx.repeat_budget.signal_seconds)+' 秒 ／ 全工程 '+Math.ceil(tx.repeat_budget.wall_seconds)+' 秒'));
+        if(tx.measured_path_id)summary.append(node('p','最良試行の測定用構成 '+tx.measured_path_id.slice(0,12)));
+        if(tx.best_measured_candidate_id)summary.append(node('p','通常再生用の候補 '+tx.best_measured_candidate_id.slice(0,12)));
 
         results.append(summary);
     }

@@ -98,8 +98,12 @@ def _index_round(result,positions,groups):
         seen.add(pos)
         for g in records:
             key=(pos,g['id'])
+            if positions is not None and (not g.get('baseline_id') or not g.get('candidate_id')
+                    or not g.get('outputs') or 'input_dbfs' not in g or 'attenuation_db' not in g
+                    or not np.isfinite(g.get('duration_s',0)) or g.get('duration_s',0)<=0):
+                return {}
             freq=np.asarray(g['frequency_hz'],float)
-            if (key in paths or freq.ndim!=1 or not freq.size or not np.all(np.diff(freq)>0)
+            if (g.get('status') in ('invalid_reference','safety_stop','remeasure') or key in paths or freq.ndim!=1 or not freq.size or not np.all(np.diff(freq)>0)
                     or not np.isfinite(freq).all() or g.get('missing_bins') or not g.get('centers_verified',True)
                     or g.get('baseline_id')!=g.get('restored_id')
                     or not np.isfinite([g['anchor_db'],g.get('attenuation_db',0.),g['baseline_drift_db'],

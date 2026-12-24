@@ -23,11 +23,17 @@ def _reference(groups,positions,rows,band,plan,config):
     if n<2:
         raise ValueError('独立反復不足')
     branches=np.zeros((len(keys),len(rows),n,int(band.sum())),complex)
+    routes=dict(combined.groups(rows,('left','right','all')))
     errors=[]
     target=core.target(config)
     for j,key in enumerate(keys):
         item=groups[key]
+        if 'active' not in item:
+            raise ValueError('/'.join(key)+' 共通時間基準の合成モデルが未検証')
         active=np.asarray(item['active'],int)
+        expected=[i for i,row in enumerate(rows) if row['id'] in routes.get(key[1],{})]
+        if not np.array_equal(active,expected):
+            raise ValueError('/'.join(key)+' 出力の割当不一致')
         if (not item.get('independent_phase_verified') or item['validation_rms_db']>config['quality']['repeat_rms_db']
                 or not np.isfinite(item['validation_rms_db']) or not item.get('reference')
                 or item['reference']!=groups[key[0],'left']['reference']):
@@ -110,8 +116,9 @@ def _domain(config,rows,groups,positions,plan,policy,mode,eq):
     low=np.array([r['id'] in plan['low_outputs'] for r in rows])
     high=np.array([r['id'] in plan['high_outputs'] for r in rows])
     base=branches.sum(axis=1)
-    if np.any(abs(base)<=1e-10):
-        raise ValueError('合成基準の分母不足')
+    if not f.size or any(np.any(abs(h)<=1e-10) for h in
+                         (base,branches[:,low].sum(axis=1),branches[:,high].sum(axis=1))):
+        raise ValueError('合成基準またはクロス両側の位相参照不足')
     limit=int(config['hat_workflow']['advanced']['timing_max_ms']*rate/1000)
     step=max(1,round(plan['phase_step_ms']*rate/1000))
     max_cut=min(12+r.get('trim_db',0) for r in rows if r['id'] in plan['low_outputs'])

@@ -52,8 +52,12 @@ def render(report, run_id, created_date=''):
     if report.get('input_eq_termination'):
         notes.append(report['input_eq_termination'])
     tx = report.get('feedback_transaction', {})
+    if tx.get('measured_path_id'):
+        notes.append('最良試行の測定用構成 '+tx['measured_path_id'])
     if tx.get('best_measured_candidate_id'):
-        notes.append('最良実測候補 '+tx['best_measured_candidate_id'])
+        notes.append('通常再生用の候補 '+tx['best_measured_candidate_id'])
+    if tx.get('termination'):
+        notes.append('反復終了理由 '+tx['termination'])
     selected = report.get('filter_comparison', {}).get('selected','—')
     selected_filters = report.get('selected_filters', {})
     target_suggestion = report.get('target_search', [])

@@ -53,7 +53,7 @@ def position_quality(observations):
         target_rms_goal_db=TARGET_RMS_GOAL_DB, within_degradation_limit=worst_degradation<=MAX_POSITION_DEGRADATION_DB+1e-9)
 
 
-def _fit_output(config, row, model, index, constraint):
+def _fit_output(config, row, model, index, constraint, *, comparisons=None):
     values = model.magnitude[:,index]
     band = np.all(model.valid[:,index],axis=(0,1))
     lo, hi = row['correction_hz']
@@ -73,12 +73,20 @@ def _fit_output(config, row, model, index, constraint):
     peq = validate_filters(config,row['id'],peq)
     candidates = {'iir': (peq,None)}
     length_reports={}
+    def summarize(kind,details):
+        if comparisons is None:
+            return
+        for trial in details['candidates']:
+            comparisons.append(dict(output=row['id'],mode=kind,peq_scale=details.get('peq_scale'),
+                taps=trial['taps'],selected_length=trial['taps']==details['selected_taps'],
+                training_improvement_db=trial.get('training_improvement_db'),reason=trial['reason']))
     for kind, initial in (('fir',[]),('hybrid',peq)):
         if kind=='hybrid' and not peq:
             continue
         choices=[]
         reports=[]
         for filters,h,details in advanced.hybrid_candidates(config,row,error,band,initial):
+            summarize(kind,details)
             reports.append(details)
             if h is None:
                 continue
@@ -98,6 +106,7 @@ def _fit_output(config, row, model, index, constraint):
     for phase in ('linear','mixed'):
         name='fir_'+phase
         h,length_reports[name]=advanced.select_fir_length(config,row,data,error[:,band],phase=phase)
+        summarize(name,length_reports[name])
         if h is not None:
             candidates[name]=([],h)
     result = {}
@@ -135,7 +144,8 @@ def design(config, model, *, constraints=None):
         raise ValueError('設計モデルの出力割当不一致')
     constraints = constraints or {}
     rows = output_plan(config)
-    by_output = {row['id']:_fit_output(config,row,model,i,constraints.get(row['id']))
+    comparisons=[]
+    by_output = {row['id']:_fit_output(config,row,model,i,constraints.get(row['id']),comparisons=comparisons)
                  for i,row in enumerate(rows)}
     modes = {}
     hw = config['hat_workflow']
@@ -196,7 +206,7 @@ def design(config, model, *, constraints=None):
     return dict(schema_version=1, predicted=True, measured=False, settings_hash=model.settings_hash,
         design_settings_hash=fingerprint(config),positions=model.positions,outputs=model.outputs,
         phase_reference='individual_marker',crossover_status='共通基準と合成実測の検証後に探索',
-        diagnostic_constraints=bool(constraints),ranked=ranked,modes=modes,
+        diagnostic_constraints=bool(constraints),ranked=ranked,modes=modes,fir_comparisons=comparisons,
         virtual_quality_policy=dict(max_position_degradation_db=MAX_POSITION_DEGRADATION_DB,target_rms_goal_db=TARGET_RMS_GOAL_DB),
         selection_repeat='training',training_selected=chosen,selected=selected,
         revalidation_required=bool(chosen and not selected))
@@ -303,10 +313,14 @@ def residual_feedback(source, config, original_model_hash, observations, candida
     report=json.loads((Path(source)/'report.json').read_text())
     constraints,_=shared_constraints(config,model,report,constraints)
     changes=[]
+    seen=set()
     for row in observations:
-        if not row.get('accepted') or row.get('baseline_drift_db',float('inf'))>config['quality']['baseline_rms_db']:
+        if not row.get('accepted') or row.get('baseline_drift_db',float('inf'))>min(1.,config['quality']['baseline_rms_db']):
             continue
         output=row['id']; index=model.outputs.index(output)
+        if output in seen:
+            raise ValueError('残差測定の出力が重複しています')
+        seen.add(output)
         frequencies=np.asarray(row['frequency_hz'])
         band=np.isin(core.GRID,frequencies)
         if (not frequencies.size or not np.array_equal(core.GRID[band],frequencies)
@@ -315,6 +329,9 @@ def residual_feedback(source, config, original_model_hash, observations, candida
         _, response=equalizer_response(candidate['filters'].get(output,[]),config['sample_rate'],core.GRID)
         if output in candidate['firs']:
             response+=advanced.fir_response(candidate['firs'][output])
+        if any(np.shape(row[k])!=frequencies.shape or not np.isfinite(row[k]).all()
+               for k in ('before','after','target')):
+            continue
         residual=np.asarray(row['after'])-np.asarray(row['before'])-response[band]
         if not np.isfinite(residual).all():
             continue

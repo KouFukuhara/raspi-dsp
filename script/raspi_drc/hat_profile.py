@@ -170,6 +170,16 @@ def measured_candidate(destination, config):
         require(transaction.get('state')=='candidate_muted' and transaction.get('accepted') is True
                 and transaction.get('candidate_id')==manifest['configuration_hash']==transaction.get('best_measured_candidate_id'),
                 '実測採用判定または候補IDが不正です')
+        if 'measured_path_id' in transaction:
+            from .combined import unity_playback
+            path=destination/'best-measured.json'
+            require(path.is_file(),'最良実測経路の記録がありません')
+            measured=read(path)
+            require(measured.get('iteration')==transaction.get('best_iteration')
+                    and fingerprint(measured['candidate'])==measured['manifest']['configuration_hash']==transaction['measured_path_id'],
+                    '最良実測経路の試行番号または構成IDが不正です')
+            playback,_=unity_playback(measured['candidate'],measured['manifest'])
+            require(playback==candidate,'最良実測経路から変換した通常再生候補と一致しません')
     if len(report['outputs']) > 1 and config['hat_workflow'].get('combined_measurement_groups'):
         require(report.get('combined', {}).get('complete') is True and report['combined'].get('accepted') is True,
                 '合成応答測定が未完了または不合格です')

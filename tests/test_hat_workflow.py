@@ -699,6 +699,34 @@ class HatWorkflowTest(unittest.TestCase):
             self.assertTrue(self.client.muted)
             self.assertTrue((destination/'virtual-design'/'model.npz').is_file())
 
+    def test_virtual_feedback_keeps_best_on_convergence(self):
+        self.config['outputs'][2].update(enabled=False,muted=True)
+        self.hw['max_iterations']=2
+        with tempfile.TemporaryDirectory() as folder:
+            destination=self.run_worker(Path(folder),lambda:None,lambda probe,*args:self.capture(probe,*args),
+                options=dict(layout='single',fir=True,compare_filters=True,virtual_design=True))
+            report=hat_profile.read(destination/'report.json')
+            tx=report['feedback_transaction']
+            best=hat_profile.read(destination/'best-measured.json')
+            event=report['multipoint_feedback'][-1]
+            self.assertTrue(report['complete'])
+            self.assertFalse(event['accepted'])
+            self.assertIn('収束',event['reason'])
+            self.assertEqual(tx['termination'],event['reason'])
+            self.assertEqual(tx['best_iteration'],1)
+            self.assertEqual(best['iteration'],1)
+            self.assertEqual(best['mode'],report['filter_comparison']['selected'])
+            self.assertEqual(best['manifest']['configuration_hash'],tx['measured_path_id'])
+            converted,_=hat.combined.unity_playback(best['candidate'],best['manifest'])
+            self.assertEqual(fingerprint(converted),tx['best_measured_candidate_id'])
+            self.assertTrue(report['virtual_design']['fir_comparisons'])
+            hat_profile.measured_candidate(destination,self.config)
+            best['iteration']=2
+            atomic_json(destination/'best-measured.json',best)
+            with self.assertRaisesRegex(ValueError,'最良実測経路'):
+                hat_profile.measured_candidate(destination,self.config)
+            self.assertTrue(self.client.muted)
+
     def test_multipoint_mode_ranking_and_legacy_grid(self):
         frequencies=hat.core.GRID[(hat.core.GRID>=200)&(hat.core.GRID<=2000)]
         def result(after):

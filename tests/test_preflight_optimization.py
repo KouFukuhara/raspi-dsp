@@ -8,7 +8,7 @@ from unittest.mock import patch
 import numpy as np
 from scipy.signal import sosfreqz
 
-from script.raspi_drc import advanced, crossover, feedback, joint_study, virtual_design
+from script.raspi_drc import advanced, combined, crossover, feedback, hat_workflow, joint_study, virtual_design
 from script.raspi_drc.measurement import output_plan
 from script.raspi_drc.measurement_model import MeasurementModel
 from script.raspi_drc.model import atomic_json, fingerprint, load
@@ -88,6 +88,9 @@ class JointTest(unittest.TestCase):
         g['phase_verified'][i]=True
         g['reference']='other'
         held()
+        g['reference']='out1'
+        g['active']=[0,2]
+        held()
         del groups[positions[-1],'all']
         held()
 
@@ -148,3 +151,119 @@ class FirTest(unittest.TestCase):
                 self.assertLessEqual(abs(advanced.fir_response(h,f[~mask])).max(),
                                      c['hat_workflow']['advanced']['fir_outside_tolerance_db']+.001)
         self.assertEqual(peq[0]['gain_db'],-2.)
+
+
+class FeedbackTest(unittest.TestCase):
+    """Run real group and round decisions using nine repeatable synthetic paths."""
+    def setUp(self):
+        self.c=config()
+        self.rows=output_plan(self.c)
+        self.positions=self.c['measurement']['positions']
+        self.paths=combined.groups(self.rows,['all','left','right'])
+        self.empty={row['id']:[] for row in self.rows}
+
+    def compare(self,old,new):
+        return feedback.compare_rounds(old,new,self.c,positions=self.positions,
+                                       groups=[name for name,_ in self.paths])
+
+    def measure(self,excess,drift=0.,imbalance=0.):
+        f=core.GRID
+        def capture(level,offset=0.):
+            return (core.target(self.c)+level*(f<400)+offset,np.ones(f.size,bool),np.zeros(f.size))
+        locations={}
+        for pos in self.positions:
+            groups={}
+            for name,weights in self.paths:
+                meta=dict(id=name,baseline_id='A-'+name,restored_id='A-'+name,candidate_id=str(excess)+name,
+                          outputs=list(weights),duration_s=3.,input_dbfs=-40.,attenuation_db=-8.)
+                side={'left':1,'right':-1,'all':0}[name]
+                groups[name]=([capture(6.+side),capture(excess+imbalance*side),capture(6.+side,drift)],meta)
+            locations[pos]=groups
+        return hat_workflow.compare_positions(self.c,self.rows,self.paths,locations,self.empty,{},advanced_changed=True)
+
+    def test_feedback_retains_best_balance_and_rejects_drift(self):
+        best=self.measure(3.)
+        self.assertTrue(best['accepted'])
+        improved=self.measure(1.)
+        self.assertTrue(self.compare(best,improved)['accepted'])
+        self.assertFalse(self.compare(improved,best)['accepted'])
+        worse=self.measure(1.,imbalance=.5)
+        self.assertTrue(worse['accepted'])
+        self.assertIn('左右差',self.compare(best,worse)['reason'])
+        self.assertFalse(self.compare(best,self.measure(1.,drift=1.1))['accepted'])
+        self.assertFalse(self.compare(self.measure(3.,drift=1.1),improved)['accepted'])
+        self.assertTrue(self.compare(self.measure(6.),improved)['accepted'])
+
+    def test_changed_or_missing_records_cannot_replace_best(self):
+        best=self.measure(3.)
+        trial=self.measure(1.)
+        for key,value in [('restored_id','wrong'),('duration_s',5.),('input_dbfs',-38.),('outputs',[]),
+                          ('candidate_id',None),('missing_bins',1),('centers_verified',False),
+                          ('anchor_db',float('nan')),('baseline_drift_db',float('inf'))]:
+            with self.subTest(key=key):
+                new=deepcopy(trial)
+                new['points'][1]['groups'][0][key]=value
+                self.assertFalse(self.compare(best,new)['accepted'])
+        for mutate in (lambda p:p.pop(),lambda p:p.append(p[0]),lambda p:p[1]['groups'].pop(),
+                       lambda p:p[0]['groups'].append(p[0]['groups'][0]),
+                       lambda p:p[0]['groups'][0]['frequency_hz'].reverse(),
+                       lambda p:p[2]['groups'][0]['after'].__setitem__(0,float('nan'))):
+            new=deepcopy(trial)
+            mutate(new['points'])
+            self.assertFalse(self.compare(best,new)['accepted'])
+        trial['diagnostics_verified']=False
+        self.assertFalse(self.compare(best,trial)['accepted'])
+
+    def test_fixed_gain_and_route_required_before_sweeps(self):
+        before=self.measure(3.)
+        pair=[({},dict(common_safety_db=-10.)),({},dict(common_safety_db=-10.))]
+        def check(fixed):
+            return hat_workflow.fixed_repeat_paths(self.c,self.rows,self.paths,before,pair,fixed,lambda pos:{})
+        with patch.object(combined,'match_playback_paths',return_value=pair) as match, \
+             patch.object(combined,'measurement_pair',return_value=([{'test':'a'}],{})) as routes:
+            self.assertIsNone(check(-9.))
+            match.assert_not_called()
+            self.assertIsNone(check(-11.))
+            routes.assert_called_once()
+            for point in before['points']:
+                for g in point['groups']:
+                    g['baseline_id']=fingerprint({'test':'a'})
+            self.assertEqual(check(-11.),pair)
+            self.assertEqual(routes.call_count,10)
+            match.assert_called_with(pair,fixed_gain=-11.)
+
+    def test_budget_counts_all_positions_once(self):
+        self.assertEqual(feedback.repeat_budget(90,180,4,2,5,{'a':3,'b':4},{'a':6,'b':8}),
+                         dict(signal_seconds=128,wall_seconds=268))
+
+    def test_residual_only_updates_diagnosed_training_bins(self):
+        f=core.GRID
+        ids=list(self.empty)
+        shape=(3,len(ids),2,len(f))
+        records=[dict(position=p,output=o,output_peak_dbfs=-34.) for p in self.positions for o in ids]
+        model=MeasurementModel(self.positions,ids,np.zeros(shape),np.ones(shape,bool),
+            np.ones(shape,complex),np.zeros(shape,bool),np.ones((3,len(ids),len(f)),complex),records,'mock')
+        bins=np.flatnonzero((f>400)&(f<800))[:5]
+        freq=f[bins].tolist()
+        observations=[dict(id=ids[0],accepted=True,baseline_drift_db=0.,frequency_hz=freq,
+            before=[0.,0.,0.,-15.,0.],after=[3.,3.,3.,-10.,3.],target=[0.]*5)]
+        model.valid[0,0,0,bins[2]]=False
+        constraints={o:np.ones(f.size,bool) for o in ids}
+        constraints[ids[0]][bins[4]]=False
+        positions=[dict(position=p,outputs=[dict(id=o,diagnostics={'A':dict(accepted=True,
+            valid_frequency_hz=freq if p!=self.positions[-1] else freq[1:])}) for o in ids]) for p in self.positions]
+        with TemporaryDirectory() as directory, patch.object(virtual_design,'load_model',return_value=model), \
+             patch.object(virtual_design,'design',return_value={'selected':None}):
+            root=Path(directory)
+            atomic_json(root/'report.json',dict(initial_positions=positions,collection={'complete':True}))
+            def update():
+                return virtual_design.residual_feedback(root,self.c,'mock',observations,
+                    dict(filters=self.empty,firs={}),root/'trial',constraints=constraints)
+            result=update()
+            self.assertEqual(result['changes'][0]['updated_bins'],1)
+            expected=np.zeros(shape)
+            expected[0,0,0,bins[1]]=1.
+            np.testing.assert_array_equal(model.magnitude,expected)
+            observations[0]['frequency_hz']=list(reversed(freq))
+            self.assertFalse(update()['changes'])
+            np.testing.assert_array_equal(model.magnitude,expected)

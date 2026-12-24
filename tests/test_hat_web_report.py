@@ -38,8 +38,11 @@ class WebReportTest(unittest.TestCase):
         event = dict(iteration=2, accepted=False,
                      result=dict(points=[dict(position='center', groups=[group])]))
         html = render(dict(input_eq_feedback=[event], best_input_eq_iteration=1,
+                           feedback_transaction=dict(measured_path_id='measured-A',best_measured_candidate_id='playback-B',
+                                                     termination='収束 <確認>'),
                            input_eq_termination='改善なし <終了>'), 'test')
-        for expected in ('入力EQ 2', '最良の入力EQ試行 1', '改善なし &lt;終了&gt;',
+        for expected in ('最良試行の測定用構成 measured-A','通常再生用の候補 playback-B','反復終了理由 収束 &lt;確認&gt;',
+                         '入力EQ 2', '最良の入力EQ試行 1', '改善なし &lt;終了&gt;',
                          '100–101 Hz', '-23.0 dBFS', '-5.0 dBFS', '実測 B', '復元 A2'):
             self.assertIn(expected, html)
         self.assertNotIn('L', html.split('id="curve-0-before" d="')[1].split('"')[0])
