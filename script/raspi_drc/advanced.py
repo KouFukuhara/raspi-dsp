@@ -127,50 +127,115 @@ def design_fir(config, row, result, *, phase="minimum"):
     return None
 
 
-def select_fir_length(config,row,result,training_error,*,tolerance_db=.05,phase='minimum'):
-    """Re-synthesize lengths independently; choose only on training data."""
+def impulse_metrics(coefficients,peq,frequency,rate):
+    """Measure the causal PEQ + FIR correction itself, before speaker protection."""
+    from scipy.signal import lfilter
+    from .filters import peak_coefficients
+    from .phase_study import pre_energy
+    signal=np.pad(np.asarray(coefficients,float),(0,rate//2))
+    for peak in peq:
+        signal=lfilter(*peak_coefficients(peak,rate),signal)
+    if not np.isfinite(signal).all() or not np.any(signal):
+        raise ValueError('補正インパルス不正')
+    main=int(np.argmax(abs(signal)))
+    pre=pre_energy(signal,main)
+    spectrum=np.fft.rfft(signal,65536)
+    grid=np.fft.rfftfreq(65536,1/rate)
+    delay=-np.gradient(np.unwrap(np.angle(spectrum)),grid)*1000/(2*np.pi)
+    delay_ms=np.interp(frequency,grid,delay)
+    return dict(peak_sample=main,peak_ms=1000*main/rate,pre_energy_db=pre['db'],
+                group_delay_min_ms=float(delay_ms.min()),group_delay_max_ms=float(delay_ms.max()),
+                peak_db=float(core.db(abs(signal).max())),l1_gain_db=float(core.db(abs(signal).sum())),
+                coefficient_bytes_f64=len(coefficients)*8)
+
+
+def select_fir_length(config,row,result,training_error,*,tolerance_db=None,phase='minimum'):
+    """Use only training data. Retain longer offline comparisons even above the configured length."""
     from copy import deepcopy
+    from .optimization import settings
+    policy=settings()['fir']
+    if tolerance_db is None:
+        tolerance_db=policy['near_best_db']
+    number(tolerance_db,0,.1,'FIR短縮許容幅')
     error=np.atleast_2d(np.asarray(training_error,float))
     frequency=np.asarray(result['frequency_hz'],float)
-    if error.shape[-1]!=len(frequency) or not np.isfinite(error).all():
+    if (frequency.ndim!=1 or not len(frequency) or error.ndim!=2 or not len(error)
+            or error.shape[-1]!=len(frequency) or not np.isfinite(error).all()
+            or not np.isfinite(frequency).all() or not np.all(np.diff(frequency)>0)):
         raise ValueError('FIR学習誤差不正')
     before=np.sqrt(np.mean(error**2,axis=1))
     candidates=[];eligible=[]
-    for taps in (1024,2048,4096):
+    limit=config['hat_workflow']['advanced']['fir_taps']
+    for taps in sorted(set(policy['lengths']+[limit])):
         candidate_config=deepcopy(config)
         candidate_config['hat_workflow']['advanced']['fir_taps']=taps
-        record=dict(taps=taps,eligible=False,estimated_partitions=int(np.ceil(taps/1024)))
+        record=dict(taps=taps,eligible=False,estimated_partitions=int(np.ceil(taps/1024)),variants=[])
+        candidates.append(record)
         try:
             coefficients=design_fir(candidate_config,row,result,phase=phase)
-            if coefficients is not None:
-                validate_fir(candidate_config,row,coefficients,result['best_filters'])
-        except ValueError as error:
-            record['reason']=str(error)
-            candidates.append(record)
+            if coefficients is None:
+                record['reason']='制約内で改善する係数なし'
+                continue
+            validate_fir(candidate_config,row,coefficients,result['best_filters'])
+        except ValueError as exc:
+            record['reason']=str(exc)
             continue
-        if coefficients is None:
-            record['reason']='制約内で改善する係数なし'
-        else:
-            after=np.sqrt(np.mean((error+fir_response(coefficients,frequency))**2,axis=1))
+        identity=np.zeros(taps)
+        identity[0 if phase=='minimum' else (taps-2)//2]=1.
+        strongest=None
+        for strength in policy['strengths']:
+            h=identity+strength*(np.asarray(coefficients)-identity)
+            try:
+                validate_fir(candidate_config,row,h,result['best_filters'])
+                stats=impulse_metrics(h,result['best_filters'],frequency,config['sample_rate'])
+            except ValueError as exc:
+                record['variants'].append(dict(strength=strength,eligible=False,reason=str(exc)))
+                continue
+            after=np.sqrt(np.mean((error+fir_response(h,frequency))**2,axis=1))
             improvement=float(np.mean(before-after))
-            record.update(training_before_db=float(before.mean()),training_after_db=float(after.mean()),
-                          training_improvement_db=improvement)
-            if np.min(before-after)>=-.5 and improvement>=config['quality']['improvement_db']:
-                record.update(eligible=True,reason='学習データ改善・独立反復は未評価')
-                eligible.append((record,coefficients))
-            else:
-                record['reason']='学習の改善量または最悪位置制約不足'
-        candidates.append(record)
-    qualified=min(eligible,key=lambda item:item[0]['training_after_db']) if eligible else None
-    if qualified is not None:
-        best=qualified[0]['training_after_db']
-        selected=min((item for item in eligible if item[0]['training_after_db']<=best+tolerance_db),
+            score=float(after.mean()+policy['worst_position_weight']*after.max())
+            reason=None
+            if stats['pre_energy_db'] is None or stats['pre_energy_db']>policy['max_pre_energy_db']:
+                reason='補正フィルターの先行エネルギー超過'
+            elif taps>limit:
+                reason='設定タップ数超過・比較専用'
+            elif np.min(before-after)<-.5 or improvement<config['quality']['improvement_db']:
+                reason='学習の改善量または最悪位置制約不足'
+            item=dict(strength=strength,training_before_db=float(before.mean()),training_after_db=float(after.mean()),
+                      training_improvement_db=improvement,position_improvement_db=(before-after).tolist(),
+                      score=score,impulse=stats,eligible=reason is None,reason=reason or '学習データ改善・独立反復は未評価')
+            record['variants'].append(item)
+            if reason is None and (strongest is None or score<strongest[0]['score']):
+                strongest=(item,h.tolist())
+        if strongest is not None:
+            record.update(strongest[0])
+            eligible.append((record,strongest[1]))
+        else:
+            record['reason']=record['variants'][0]['reason']
+    selected=None
+    if eligible:
+        best=min(item[0]['score'] for item in eligible)
+        selected=min((item for item in eligible if item[0]['score']<=best+tolerance_db),
                      key=lambda item:item[0]['taps'])
-    else:
-        selected=None
     return (selected[1] if selected else None, dict(candidates=candidates,
         selected_taps=selected[0]['taps'] if selected else None,selection_repeat='training',
+        configured_taps=limit,selected_impulse=selected[0]['impulse'] if selected else None,
         tolerance_db=tolerance_db,validation_pending=True))
+
+
+def hybrid_candidates(config,row,err,band,peq):
+    """Refit residual FIR after changing the PEQ share, preserving all original limits."""
+    from .optimization import settings
+    from .input_design import filter_response
+    for scale in settings()['fir']['hybrid_peq_scales'] if peq else (1.,):
+        initial=[dict(p,gain_db=p['gain_db']*scale) for p in peq]
+        eq=core.db(filter_response(initial,None,config['sample_rate']))
+        residual=err+eq
+        data=dict(frequency_hz=core.GRID[band].tolist(),valid_ranges_hz=ranges(band),
+                  after=residual.min(axis=0)[band].tolist(),target=np.zeros(band.sum()).tolist(),best_filters=initial)
+        h,details=select_fir_length(config,row,data,residual[:,band])
+        details['peq_scale']=scale
+        yield initial,h,details
 
 
 class TimingQualityError(ValueError):

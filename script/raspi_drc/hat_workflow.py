@@ -1269,6 +1269,10 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
     config = prepared_config(config)
     settings_hash = fingerprint(config)
     options = options or {}
+    from .optimization import settings as search_settings
+    optimization_policy=search_settings() if options.get('virtual_design') else None
+    if 'optimization_revision' in options:
+        require(options['optimization_revision']==fingerprint(optimization_policy),'承認後に探索条件が変更されました')
     development=options.get('development')
     if 'development' in options:
         development_baseline.verify(config,options,destination)
@@ -1396,6 +1400,8 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
     angle=re.search(r'(\d+)deg',hw['calibration_file'],re.IGNORECASE)
     recovery_policy = recovery.settings()
     report['recovery_policy'] = recovery_policy
+    if optimization_policy:
+        report['optimization_policy']=optimization_policy
     report['calibration_file']=hw['calibration_file']
     report['calibration_orientation_deg']=int(angle.group(1)) if angle else None
     report['microphone_orientation_deg']=options.get('microphone_orientation_deg')
@@ -2233,6 +2239,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                 report['initial_outputs']=prior_virtual['initial_outputs']
                 report['initial_source_run']=model_source.name
                 report['virtual_references']=deepcopy(prior_virtual.get('virtual_references',{}))
+                peaks_by_position.update(deepcopy(prior_virtual.get('confirmed_individual_peaks_dbfs',{})))
                 if reference_requested and not report['virtual_references'].get(positions[0],{}).get('group_baseline_measured'):
                     from .measurement_model import load_model, _repeat, electrical_response
                     load_model(model_source,config,positions=positions,settings_hash=settings_hash)
@@ -2582,6 +2589,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                                  for row in report['initial_outputs']}
                 prediction=from_run(model_source,config,positions=positions,settings_hash=settings_hash,
                                     constraints=constraints,destination=destination/'virtual-design',coherent_source=coherent_source)
+                require(optimization_policy==search_settings(),'仮想設計中に探索条件が変更されました')
                 report['virtual_design']=prediction
                 atomic_json(destination/'virtual-run-summary.json',dict(created_date=date.today().isoformat(),outputs=len(rows)))
                 atomic_json(destination/'report.json',report)
@@ -2671,7 +2679,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                                         destination/'input-eq-feedback',client,transition,monitor,calibration,spend,progress,
                                         move_input_position,retry_measurement=retry_measurement,required_ranges=proposed['valid_ranges_hz'],
                                         group_diagnostics=input_diagnostics if optimizer_diagnostic_options else None)
-                                    selection=compare_rounds(comparison,next_result,config)
+                                    selection=compare_rounds(comparison,next_result,config,positions=positions,groups=('all','left','right'))
                                     improved=selection['accepted'] and (not optimizer_diagnostic_options or next_result.get('diagnostics_verified'))
                                     report['input_eq_feedback'].append(dict(iteration=2,configuration_hash=next_pair[1][1]['configuration_hash'],
                                         accepted=bool(improved),result=next_result,decision=selection))
@@ -2779,6 +2787,12 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                     filters=filters, firs=coefficients, delays=alignment) for filters, coefficients, alignment in designs.values())
                 native_paths = combined.match_playback_paths(native_paths)
                 paths = verification_paths(config, rows)
+                def comparison_peaks(point):
+                    if not multipoint:
+                        return confirmed_peaks
+                    peaks=position_peaks(peaks_by_position,point,rows)
+                    require(bool(peaks),'合成測定地点の個別確認ピーク不足')
+                    return peaks
                 captures = {kind: {} for kind in designs}
                 report['multipoint'] = dict(complete=False, measured_positions=[], comparison_duration_s=comparison_config['measurement']['duration_s'])
                 report['multipoint_modes'] = {kind: dict(complete=False, reason='測定待ち' if kind in designs else '安全・品質制約内の候補なし')
@@ -2793,7 +2807,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                     point_dir = points_dir/position
                     point_dir.mkdir()
                     point_captures = {kind: {} for kind in designs}
-                    measure_combined(comparison_config, rows, native_paths, best, confirmed_peaks, point_dir,
+                    measure_combined(comparison_config, rows, native_paths, best, comparison_peaks(position), point_dir,
                         client, transition, monitor, calibration, spend, progress, lambda _: None,
                         paths=paths, candidate_captures=point_captures, retry_measurement=retry_measurement)
                     for kind in designs:
@@ -2819,9 +2833,12 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                 if virtual_requested and hw['max_iterations']>1:
                     kind=next(iter(designs))
                     source=report['multipoint_modes'][kind]
-                    feedback_cost=len(positions)*final_group_cost+len(rows)*3*final_sweep_cost+2*sum(diagnostic_costs.values())
-                    feedback_wall=len(positions)*final_group_wall+len(rows)*3*final_sweep_wall+2*sum(diagnostic_wall_costs.values())
-                    if not source.get('complete') or remaining<feedback_cost or wall_remaining()<feedback_wall:
+                    from .feedback import repeat_budget
+                    budget=repeat_budget(final_group_cost,final_group_wall,len(rows),final_sweep_cost,
+                                         final_sweep_wall,diagnostic_costs,diagnostic_wall_costs)
+                    report['feedback_transaction']['repeat_budget']=budget
+                    if (not source.get('complete') or remaining<budget['signal_seconds']
+                            or wall_remaining()<budget['wall_seconds']):
                         report['multipoint_feedback'].append(dict(iteration=1,accepted=False,reason='次候補の品質または測定時間余裕不足'))
                     else:
                         from .virtual_design import residual_feedback
@@ -2832,7 +2849,10 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                             constraints=constraints)
                         updated=update.get('selected')
                         next_candidate=update['modes'][updated] if updated else None
-                        if (next_candidate is None or (next_candidate['filters']==designs[kind][0] and next_candidate['firs']==designs[kind][1])):
+                        if (next_candidate is not None and (remaining<budget['signal_seconds'] or
+                                wall_remaining()<budget['wall_seconds'])):
+                            report['multipoint_feedback'].append(dict(iteration=2,accepted=False,reason='残差設計後の測定時間不足'))
+                        elif (next_candidate is None or (next_candidate['filters']==designs[kind][0] and next_candidate['firs']==designs[kind][1])):
                             report['multipoint_feedback'].append(dict(iteration=1,accepted=False,reason='残差更新後の改善候補なし・収束',prediction=update))
                         else:
                             if position!=positions[0]:
@@ -2846,9 +2866,16 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                             individual_pass(folder,outputs,design_advanced=False,virtual_trial=next_candidate)
                             verified,verified_firs=dict(best),dict(firs)
                             best,firs=saved_best,saved_firs
-                            if any(verified.values()) or verified_firs:
+                            from .feedback import total_filter_change
+                            delta=total_filter_change(config,designs[kind][0],verified,designs[kind][1],verified_firs)
+                            if ((any(verified.values()) or verified_firs) and max(delta.values(),default=0.)<=1.+1e-8
+                                    and verified==next_candidate['filters'] and verified_firs==next_candidate['firs']):
                                 trial_pair=combined.matched_playback(baseline_config,expected_capture,hw['playback_device'],
                                     verified,verified_firs,candidate_config=config,baseline_delays=verified_baseline_delays)
+                                # Keep the first measured gain if the new candidate has more headroom.
+                                fixed=native_paths[0][1]['common_safety_db']
+                                if trial_pair[0][1]['common_safety_db']>=fixed-1e-8:
+                                    trial_pair=combined.match_playback_paths(trial_pair,fixed_gain=fixed)
                                 feedback_captures={}
                                 for position in positions:
                                     if position!=positions[0]:
@@ -2856,7 +2883,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                                     point_dir=folder/position
                                     point_dir.mkdir()
                                     feedback_captures[position]={}
-                                    measure_combined(comparison_config,rows,trial_pair,verified,confirmed_peaks,point_dir,
+                                    measure_combined(comparison_config,rows,trial_pair,verified,comparison_peaks(position),point_dir,
                                         client,transition,monitor,calibration,spend,progress,lambda _:None,
                                         paths=paths,captured_groups=feedback_captures[position],retry_measurement=retry_measurement)
                                 try:
@@ -2864,9 +2891,9 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                                 except ValueError as error:
                                     trial_result=dict(complete=False,accepted=False,reason=str(error))
                                 from .feedback import compare_rounds
-                                rank=compare_rounds(source,trial_result,config)
+                                rank=compare_rounds(source,trial_result,config,positions=positions,groups=[name for name,_ in paths])
                                 improved=rank['accepted']
-                                report['multipoint_feedback'].append(dict(iteration=1,accepted=improved,reason=rank['reason'],
+                                report['multipoint_feedback'].append(dict(iteration=2,accepted=improved,reason=rank['reason'],decision=rank,
                                     prediction=update,individual_outputs=outputs,result=trial_result))
                                 if improved:
                                     actual='hybrid' if verified_firs and any(verified.values()) else 'fir' if verified_firs else 'iir'
@@ -2880,7 +2907,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                                     atomic_json(destination/'best-measured.json',dict(candidate=trial_pair[1][0],
                                         manifest=trial_pair[1][1],iteration=2,mode=actual))
                             else:
-                                report['multipoint_feedback'].append(dict(iteration=1,accepted=False,reason='残差候補の個別実測・診断制約で見送り'))
+                                report['multipoint_feedback'].append(dict(iteration=2,accepted=False,reason='残差候補の個別実測・診断・総変更幅の制約で見送り'))
                     atomic_json(destination/'report.json',report)
                 if 'iir' in designs and len(rows)>1 and manual_filters is None and not virtual_requested:
                     for iteration in range(1,min(hw['max_iterations'],2)):
@@ -2920,7 +2947,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                         individual_pass(individual_dir, outputs, manual_override=joint_filters, design_advanced=False)
                         verified = dict(best)
                         best, firs, pure_firs = saved_best, saved_firs, saved_pure
-                        if not any(verified.values()) or verified == designs['iir'][0]:
+                        if not any(verified.values()) or verified == designs['iir'][0] or verified != joint_filters:
                             report['multipoint_feedback'].append(dict(iteration=iteration, accepted=False, reason='個別候補の実測・診断制約で見送り'))
                             break
                         trial_pair = combined.matched_playback(baseline_config, expected_capture, hw['playback_device'],
@@ -2932,7 +2959,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                             point_dir = iteration_dir/position
                             point_dir.mkdir()
                             feedback_captures[position] = {}
-                            measure_combined(comparison_config, rows, trial_pair, verified, confirmed_peaks, point_dir,
+                            measure_combined(comparison_config, rows, trial_pair, verified, comparison_peaks(position), point_dir,
                                 client, transition, monitor, calibration, spend, progress, lambda _: None,
                                 paths=paths, captured_groups=feedback_captures[position], retry_measurement=retry_measurement)
                         try:
@@ -2942,10 +2969,10 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                             report['multipoint_feedback'].append(dict(iteration=iteration, accepted=False, reason=str(error)))
                             break
                         from .feedback import compare_rounds
-                        feedback_rank=compare_rounds(source,trial_result,config)
+                        feedback_rank=compare_rounds(source,trial_result,config,positions=positions,groups=[name for name,_ in paths])
                         improved=feedback_rank['accepted']
                         report['multipoint_feedback'].append(dict(iteration=iteration, accepted=improved,
-                            reason=feedback_rank['reason'], prediction=prediction, individual_outputs=outputs, result=trial_result))
+                            reason=feedback_rank['reason'], decision=feedback_rank, prediction=prediction, individual_outputs=outputs, result=trial_result))
                         if not improved:
                             break
                         designs['iir'] = (verified, {}, dict(delays))
@@ -2980,6 +3007,13 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                     report['multipoint_modes'][kind].update(accepted=False,reason='最終共通時間基準の品質・時間差制約不足')
                     selection=rank_multipoint_modes(report['multipoint_modes'],config)
                 report['filter_comparison'] = selection
+                history=report['multipoint_feedback']
+                best_path=destination/'best-measured.json'
+                chosen=selection['selected']
+                best_record=json.loads(best_path.read_text()) if chosen!='baseline' and best_path.is_file() else {}
+                report['feedback_transaction'].update(
+                    best_iteration=best_record.get('iteration'),
+                    termination=history[-1]['reason'] if history else selection['reason'])
                 if selection['selected']=='baseline':
                     report['multipoint'].update(complete=True,accepted=False,reason=selection['reason'])
                     atomic_json(destination/'multipoint-rejected.json',dict(outputs=len(rows)))
@@ -3170,8 +3204,8 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                                 delays=base_delays,retry_measurement=retry_measurement,crossover_changed=cross_changed)
                             joint_accepted=combined.accept_groups(joint_groups,config,required_groups=[name for name,_ in verification_paths(config,rows)])
                             from .feedback import compare_rounds
-                            comparison=compare_rounds(dict(accepted=accepted,points=[dict(position=position,groups=old_report['groups'])]),
-                                dict(accepted=joint_accepted,points=[dict(position=position,groups=joint_groups)]),config)
+                            comparison=compare_rounds(dict(complete=True,accepted=accepted,points=[dict(position=position,groups=old_report['groups'])]),
+                                dict(complete=True,accepted=joint_accepted,points=[dict(position=position,groups=joint_groups)]),config)
                             joint_accepted=comparison['accepted']
                             report['joint_residual']=dict(prediction=predicted,groups=joint_groups,accepted=joint_accepted,decision=comparison)
                             if joint_accepted:

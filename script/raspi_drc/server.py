@@ -60,7 +60,9 @@ def hat_design_options(config):
     except (OSError,KeyError,TypeError,ValueError) as exc:
         development=None
         unavailable=str(exc)
-    return dict(development=development,development_unavailable=unavailable,approved_levels=approval(config,active_outputs(config)), dirac_limits_hz=CURTAINS, multipoint_budget=multi_budget,targets=targets, target_limits=limits, revision=fingerprint([targets,limits,crossover_plan,diagnostic_options,multi_budget,development,approval(config,active_outputs(config))]), diagnostics=diagnostic_options,
+    from .optimization import settings as search_settings
+    optimization_revision=fingerprint(search_settings())
+    return dict(optimization_revision=optimization_revision,development=development,development_unavailable=unavailable,approved_levels=approval(config,active_outputs(config)), dirac_limits_hz=CURTAINS, multipoint_budget=multi_budget,targets=targets, target_limits=limits, revision=fingerprint([targets,limits,crossover_plan,diagnostic_options,multi_budget,development,optimization_revision,approval(config,active_outputs(config))]), diagnostics=diagnostic_options,
                 spl_reference_registered=diagnostics.spl_reference_path().is_file(), snr_mode=config['quality']['snr_mode'],
                 crossover=crossover_plan,
                 advanced=config['hat_workflow'].get('advanced'), positions=measurement_positions(config))
@@ -1003,7 +1005,7 @@ class Handler(BaseHTTPRequestHandler):
                     source=hat_profile.directory(body['id'])
                     config=development_baseline.offline_config(config,source)
                     config['target_points']=target['target_points']
-                    prediction=from_run(source,config,settings_hash=settings_hash)
+                    prediction=from_run(source,config,settings_hash=settings_hash,joint_study=True)
                     self.json(prediction)
                     return
                 elif self.path == '/api/hat/start':
@@ -1112,6 +1114,7 @@ class Handler(BaseHTTPRequestHandler):
                         if diagnostic_request is not None or not options['compare_filters'] or requested_manual_filters is not None or manual_delays is not None or manual_adjustments is not None or crossover_trial is not None:
                             raise ValueError('仮想自動補正は個別手動指定と併用できません')
                         options['virtual_design']=True
+                        options['optimization_revision']=available['optimization_revision']
                     if manual_delays is not None:
                         options['manual_delays']=manual_delays
                     if manual_adjustments is not None:

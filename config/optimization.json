@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "fir": {
+    "lengths": [1024, 2048, 4096],
+    "strengths": [1.0, 0.75, 0.5],
+    "hybrid_peq_scales": [1.0, 0.5],
+    "max_pre_energy_db": -30.0,
+    "near_best_db": 0.05,
+    "worst_position_weight": 0.5
+  },
+  "joint": {
+    "trim_db": [0, -0.5, -1, -2, -3, -4, -6],
+    "worst_position_weight": 0.5,
+    "phase_weight": 0.25,
+    "cancellation_weight": 0.25,
+    "stereo_weight": 0.25
+  }
+}

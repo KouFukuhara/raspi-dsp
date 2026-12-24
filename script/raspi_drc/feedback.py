@@ -25,11 +25,14 @@ def acceptance(improvement, drift, point_improvements, config, *, candidate=True
     """One acceptance policy for individual, stereo and multipoint measurements."""
     constraints=dict(constraints or {})
     limit=min(1.,config['quality']['baseline_rms_db'])
-    threshold=max(.35,config['quality']['improvement_db'],drift or 0.)
+    invalid=(drift is not None and (not np.isfinite(drift) or drift<0)
+             or improvement is not None and not np.isfinite(improvement)
+             or not np.isfinite(point_improvements).all())
+    threshold=max(.35,config['quality']['improvement_db'],0. if invalid else drift or 0.)
     eps=1e-9
     if any(constraints.get(key) is False for key in ('clipping','protection','load')):
         status,reason='safety_stop','クリップ・保護・負荷制約違反'
-    elif missing or improvement is None or drift is None or not point_improvements:
+    elif invalid or missing or improvement is None or drift is None or not point_improvements:
         status,reason='remeasure','必須経路・基準有効帯域・復元A2の測定不足'
     elif drift>limit+eps:
         status,reason='invalid_reference','基準測定の再現性不足'
@@ -74,24 +77,62 @@ def evaluate(baseline, trial, restored, band, config, anchor, filters, *, qualit
                 point_improvements_db=point_improvements)
 
 
-def compare_rounds(first, trial, config):
+def repeat_budget(group_signal,group_wall,outputs,individual_signal,individual_wall,diagnostics,diagnostic_wall):
+    # Group totals already include every microphone position. Reserve one
+    # complete individual pass and both diagnostics without extending limits.
+    return dict(signal_seconds=group_signal+outputs*3*individual_signal+2*sum(diagnostics.values()),
+                wall_seconds=group_wall+outputs*3*individual_wall+2*sum(diagnostic_wall.values()))
+
+
+def _index_round(result,positions,groups):
+    if (result.get('complete') is not True or result.get('diagnostics_verified') is False
+            or result.get('decision',{}).get('status') in ('invalid_reference','safety_stop','remeasure')):
+        return {}
+    paths={}
+    seen=set()
+    for point in result.get('points',[]):
+        pos=point['position']
+        records=point['groups']
+        if not records or pos in seen or (groups is not None and {g['id'] for g in records}!=set(groups)):
+            return {}
+        seen.add(pos)
+        for g in records:
+            key=(pos,g['id'])
+            freq=np.asarray(g['frequency_hz'],float)
+            if (key in paths or freq.ndim!=1 or not freq.size or not np.all(np.diff(freq)>0)
+                    or not np.isfinite(freq).all() or g.get('missing_bins') or not g.get('centers_verified',True)
+                    or g.get('baseline_id')!=g.get('restored_id')
+                    or not np.isfinite([g['anchor_db'],g.get('attenuation_db',0.),g['baseline_drift_db'],
+                                        g.get('input_dbfs',0.)]).all() or g['baseline_drift_db']<0):
+                return {}
+            for name in ('target','before','after','restored'):
+                values=np.asarray(g[name],float)
+                if values.shape!=freq.shape or not np.isfinite(values).all():
+                    return {}
+            paths[key]=g
+    return paths if positions is None or set(positions)==seen else {}
+
+
+def compare_rounds(first, trial, config, *, positions=None, groups=None):
     """Compare a later measured candidate with the best on its original A reference.
 
     Repeated A levels are translated using the recorded electrical attenuation.
     All positions, paths, frequency bins and target values must match.
     """
-    def indexed(result):
-        return {(point['position'],group['id']):group for point in result.get('points',[])
-                for group in point['groups']}
-    old,new=indexed(first),indexed(trial)
-    if not trial.get('accepted') or not old or set(old)!=set(new):
+    try:
+        old,new=(_index_round(item,positions,groups) for item in (first,trial))
+    except (ValueError,TypeError,KeyError):
+        old,new={},{}
+    if trial.get('accepted') is not True or not old or set(old)!=set(new):
         return dict(accepted=False,reason='最良候補と比較する必須経路の品質不足')
     points={};records=[];primary=[]
     for key,a in old.items():
         b=new[key]
         if (a['frequency_hz']!=b['frequency_hz'] or a['target']!=b['target']
                 or not a['frequency_hz']
-                or (a.get('baseline_id') is not None and a['baseline_id']!=b.get('baseline_id'))
+                or a.get('baseline_id')!=b.get('baseline_id')
+                or a.get('duration_s')!=b.get('duration_s') or a.get('outputs')!=b.get('outputs')
+                or ('input_dbfs' in a)!=('input_dbfs' in b)
                 or (a.get('input_dbfs') is not None and abs(a['input_dbfs']-b.get('input_dbfs',float('inf')))>.05)):
             return dict(accepted=False,reason='最良候補の固定評価帯域・ターゲット不一致')
         offset=(b['anchor_db']-b.get('attenuation_db',0.))-(a['anchor_db']-a.get('attenuation_db',0.))
@@ -101,7 +142,8 @@ def compare_rounds(first, trial, config):
         before=np.asarray(b['before'])+offset
         after=np.asarray(b['after'])+offset
         restored=np.asarray(b['restored'])+offset
-        drift=max(core.rms(original-before),core.rms(original-restored),b['baseline_drift_db'])
+        drift=max(core.rms(original-before),core.rms(original-restored),b['baseline_drift_db'],
+                  a['baseline_drift_db'],core.rms(original-np.asarray(a['restored'])))
         if drift>min(1.,config['quality']['baseline_rms_db'])+1e-9:
             return dict(accepted=False,reason='最良候補の固定基準Aの再現性不足',baseline_drift_db=drift)
         improvement=core.rms(old_after-target)-core.rms(after-target)
@@ -112,6 +154,25 @@ def compare_rounds(first, trial, config):
         if key[1] in ('left','right') or not any(k[1] in ('left','right') for k in old):
             primary.append(improvement)
     drift=max(r['baseline_drift_db'] for r in records)
+    # Each trial may improve on A yet undo the stereo balance of the best B.
+    for position in points:
+        if not all((position,side) in old for side in ('left','right')):
+            continue
+        left,right=(old[position,s] for s in ('left','right'))
+        _,i,j=np.intersect1d(left['frequency_hz'],right['frequency_hz'],return_indices=True)
+        if not i.size:
+            return dict(accepted=False,reason='最良候補と左右共通帯域を照合できません')
+        def difference(items,stage):
+            def level(side,indices):
+                g=items[position,side]
+                return np.asarray(g[stage])[indices]+g['anchor_db']-g.get('attenuation_db',0.)
+            return level('left',i)-level('right',j)
+        best=difference(old,'after' if first.get('accepted') else 'before')
+        next_lr=difference(new,'after')
+        uncertainty=core.rms(difference(old,'before')-difference(new,'restored'))
+        if core.rms(next_lr)>core.rms(best)+min(uncertainty,drift)+1e-9:
+            return dict(accepted=False,reason='最良候補より左右差が悪化',position=position,
+                        previous_lr_db=core.rms(best),trial_lr_db=core.rms(next_lr))
     improvements=[min(v) for v in points.values()]
     result=acceptance(float(np.mean(primary)),drift,improvements,config)
     result.update(records=records,incremental_improvement_db=float(np.mean(primary)))

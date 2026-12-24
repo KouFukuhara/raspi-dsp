@@ -328,12 +328,11 @@ def design_input_eq(config, groups, positions, *, branches=None, diagnostic_mask
             if balance:
                 variants.append(('balance_iir',dict(peq=balance),None))
         for kind,initial in (('fir',[]),('hybrid',peq)):
-            eq=core.db(filter_response(initial,None,config['sample_rate']))
-            residual=np.min(err+eq,axis=0)
-            data=dict(frequency_hz=f[band].tolist(),valid_ranges_hz=ranges(band),
-                      after=residual[band].tolist(),target=np.zeros(band.sum()).tolist(),best_filters=initial)
-            fir,report=advanced.select_fir_length(config,row,data,(err+eq)[:,band])
-            variants.append((kind,dict(peq=initial,fir=fir),report))
+            if kind=='hybrid' and not peq:
+                continue
+            for filters,fir,report in advanced.hybrid_candidates(config,row,err,band,initial):
+                if fir is not None:
+                    variants.append((kind,dict(peq=filters,fir=fir),report))
         if previous_input_eq is not None:
             from .feedback import peq_variants
             old=previous.get(side,{})

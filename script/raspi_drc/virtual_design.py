@@ -71,23 +71,35 @@ def _fit_output(config, row, model, index, constraint):
     test_error = validation-anchor[:,None]-target
     peq, response = core.fit_peq(error,band,config)
     peq = validate_filters(config,row['id'],peq)
-    candidates = {'iir': (peq, None), 'fir': ([], None), 'hybrid': (peq,None)}
+    candidates = {'iir': (peq,None)}
     length_reports={}
     for kind, initial in (('fir',[]),('hybrid',peq)):
-        _, eq = equalizer_response(initial,config['sample_rate'],core.GRID)
-        # Correct only excess shared by all positions.
-        residual = np.min(error+eq,axis=0)
-        data = dict(frequency_hz=core.GRID[band].tolist(),valid_ranges_hz=ranges(band),
-                    after=residual[band].tolist(),target=np.zeros(np.count_nonzero(band)).tolist(),
-                    best_filters=initial)
-        for phase in ('minimum','linear','mixed') if kind=='fir' else ('minimum',):
-            name=kind if phase=='minimum' else 'fir_'+phase
-            if phase=='minimum':
-                coefficients,length_reports[name]=advanced.select_fir_length(config,row,data,(error+eq)[:,band])
-            else:
-                coefficients=advanced.design_fir(config,row,data,phase=phase)
-            if coefficients is not None:
-                candidates[name]=(initial,coefficients)
+        if kind=='hybrid' and not peq:
+            continue
+        choices=[]
+        reports=[]
+        for filters,h,details in advanced.hybrid_candidates(config,row,error,band,initial):
+            reports.append(details)
+            if h is None:
+                continue
+            _,eq=equalizer_response(filters,config['sample_rate'],core.GRID)
+            corrected=error[:,band]+eq[band]+advanced.fir_response(h,core.GRID[band])
+            rms=np.sqrt(np.mean(corrected**2,axis=1))
+            from .optimization import settings
+            score=float(rms.mean()+settings()['fir']['worst_position_weight']*rms.max())
+            choices.append((score,filters,h,details))
+        if choices:
+            _,filters,h,details=min(choices,key=lambda choice:choice[0])
+            candidates[kind]=(filters,h)
+            length_reports[kind]=dict(details,compared_peq_scales=[r['peq_scale'] for r in reports])
+    # Linear/mixed phase stay research-only, with the same precursor and length checks.
+    data=dict(frequency_hz=core.GRID[band].tolist(),valid_ranges_hz=ranges(band),
+              after=error.min(axis=0)[band].tolist(),target=np.zeros(band.sum()).tolist(),best_filters=[])
+    for phase in ('linear','mixed'):
+        name='fir_'+phase
+        h,length_reports[name]=advanced.select_fir_length(config,row,data,error[:,band],phase=phase)
+        if h is not None:
+            candidates[name]=([],h)
     result = {}
     for kind,(filters,fir) in candidates.items():
         _, correction = equalizer_response(filters,config['sample_rate'],core.GRID)
@@ -208,24 +220,36 @@ def coherent_search(config, models, *, positions=None, initial_arrivals=None):
     return result
 
 
-def from_run(source, config, *, positions=None, settings_hash=None, constraints=None, destination=None, coherent_source=None):
-    model=load_model(source,config,positions=positions,settings_hash=settings_hash)
+def shared_constraints(config,model,report,constraints):
     from .measurement_model import excitation_compatibility
     from .diagnostics import settings as diagnostic_settings
-    report=json.loads((Path(source)/'report.json').read_text())
     output_records={item['position']:{row['id']:row for row in item.get('outputs',[])}
                     for item in report.get('initial_positions',[])}
     compatible,excitation=excitation_compatibility(model,output_records,diagnostic_settings()['maximum_level_deviation_db'])
-    if report.get('collection') and constraints is None:
-        constraints={output:np.ones(len(core.GRID),bool) for output in model.outputs}
     if len(model.positions)>1:
-        if constraints is None:
-            constraints = compatible
+        if constraints is None and not report.get('collection'):
+            constraints=compatible
         else:
-            constraints = {output:np.asarray(constraints.get(output,np.zeros(len(core.GRID),bool)))&compatible[output]
-                           &np.logical_and.reduce([np.isin(core.GRID,output_records.get(pos,{}).get(output,{}).get('diagnostics',{}).get('A',{}).get('valid_frequency_hz',[])) for pos in model.positions])
-                           for output in model.outputs}
+            masks={}
+            for output in model.outputs:
+                mask=compatible[output].copy()
+                if constraints is not None:
+                    mask &= np.asarray(constraints.get(output,np.zeros(len(core.GRID),bool)),bool)
+                for pos in model.positions:
+                    diag=output_records.get(pos,{}).get(output,{}).get('diagnostics',{}).get('A',{})
+                    mask &= np.isin(core.GRID,diag.get('valid_frequency_hz',[])) & (diag.get('accepted') is True)
+                masks[output]=mask
+            constraints=masks
+    return constraints,excitation
+
+
+def from_run(source, config, *, positions=None, settings_hash=None, constraints=None, destination=None, coherent_source=None, joint_study=False):
+    model=load_model(source,config,positions=positions,settings_hash=settings_hash)
+    report=json.loads((Path(source)/'report.json').read_text())
+    constraints,excitation=shared_constraints(config,model,report,constraints)
     result=design(config,model,constraints=constraints)
+    from .optimization import settings
+    result['optimization_policy']=settings()
     result['excitation_compatibility']=excitation
     coherent=validate_coherent_model(source if coherent_source is None else coherent_source,config,model.positions)
     if coherent:
@@ -242,6 +266,13 @@ def from_run(source, config, *, positions=None, settings_hash=None, constraints=
     direct=read_group_measurements(source if coherent_source is None else coherent_source,
                                   config,model.positions,coherent)
     result['input_eq_design']=design_input_eq(config,direct,model.positions,diagnostic_masks=constraints)
+    if joint_study:
+        from .joint_study import compare
+        studies=[compare(config,direct,model.positions)]
+        mode=result.get('selected')
+        if mode and direct:
+            studies.append(compare(config,direct,model.positions,mode=mode,eq=result['modes'][mode]))
+        result['joint_studies']=studies
 
     destination=Path(destination) if destination else RUNS_DIR/'offline_design'/uuid.uuid4().hex
     save_model(model,destination)
@@ -269,6 +300,8 @@ def from_run(source, config, *, positions=None, settings_hash=None, constraints=
 def residual_feedback(source, config, original_model_hash, observations, candidate, destination, *, constraints=None):
     """Update training-only model from measured B minus predicted B; keep A immutable."""
     model=load_model(source,config,settings_hash=original_model_hash)
+    report=json.loads((Path(source)/'report.json').read_text())
+    constraints,_=shared_constraints(config,model,report,constraints)
     changes=[]
     for row in observations:
         if not row.get('accepted') or row.get('baseline_drift_db',float('inf'))>config['quality']['baseline_rms_db']:
@@ -276,7 +309,8 @@ def residual_feedback(source, config, original_model_hash, observations, candida
         output=row['id']; index=model.outputs.index(output)
         frequencies=np.asarray(row['frequency_hz'])
         band=np.isin(core.GRID,frequencies)
-        if np.count_nonzero(band)!=len(frequencies):
+        if (not frequencies.size or not np.array_equal(core.GRID[band],frequencies)
+                or not np.isfinite(row['baseline_drift_db']) or row['baseline_drift_db']<0):
             continue
         _, response=equalizer_response(candidate['filters'].get(output,[]),config['sample_rate'],core.GRID)
         if output in candidate['firs']:
@@ -290,7 +324,12 @@ def residual_feedback(source, config, original_model_hash, observations, candida
         use=np.asarray(row['before'])-np.asarray(row['target'])>=-12.
         valid=band.copy()
         valid[band]=use
-        update=bounded_residual_update(residual[use])
+        valid &= model.valid[0,index,:-1].all(axis=0)
+        if constraints is not None:
+            valid &= constraints.get(output,False)
+        if not valid.any():
+            continue
+        update=bounded_residual_update(residual[valid[band]])
         model.magnitude[0,index,:-1][:,valid]+=update[None,:]
         changes.append(dict(output=output,prediction_error_db=float(core.rms(residual)),updated_bins=int(valid.sum()),
                             max_model_update_db=float(np.max(abs(update),initial=0.))))
