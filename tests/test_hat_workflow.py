@@ -427,6 +427,88 @@ class HatWorkflowTest(unittest.TestCase):
                     self.assertTrue((destination/'positions'/position/'combined-all'/f'{label}-1.npz').exists())
             self.assertTrue(self.client.muted)
 
+    def test_partial_baseline_skips_sync_and_preserves_safety_gates(self):
+        from script.raspi_drc import partial_run_design
+
+        self.config['measurement']['positions'] = ['driver_center', 'driver_left', 'driver_right']
+        self.assertFalse(hat.skippable_baseline_quality(hat.core.QualityError('録音クリップ')))
+        self.assertFalse(hat.skippable_baseline_quality(ValueError('監視接続が途絶しました')))
+        self.hw['combined_measurement_groups'] = ['left', 'right', 'all']
+        analyze = hat.core.analyze
+        calls = 0
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            destination = root/'job'
+            visited = []
+
+            def analyze_once(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise hat.core.QualityError('同期不良: テスト')
+                return analyze(*args, **kwargs)
+
+            def move():
+                self.assertTrue(self.client.muted)
+                request = hat_profile.read(destination/'progress.json')
+                self.assertEqual(request['stage'], 'マイク位置の移動待ち')
+                visited.append(request['position'])
+                atomic_json(destination/'position-confirmation.json', request)
+
+            def write_partial(source):
+                self.assertTrue(self.client.muted)
+                self.assertEqual(self.client.config, self.original)
+                self.assertTrue(hat_profile.read(source/'report.json')['baseline_collection_complete'])
+                return root/'partial'/'report.json', {'application_allowed': False}
+
+            with patch.object(hat.core, 'analyze', side_effect=analyze_once), \
+                 patch.object(partial_run_design, 'write_design', side_effect=write_partial):
+                self.run_worker(root, lambda: None, lambda probe, *args: self.capture(probe, *args),
+                                options={'layout':'multi', 'compare_filters':True, 'virtual_design':True,
+                                         'input_eq_only':True, 'timing':True},
+                                wait_monitor=move, current_settings=lambda: self.config)
+
+            report = hat_profile.read(destination/'report.json')
+            self.assertEqual(visited, ['driver_left','driver_right'])
+            self.assertEqual(len(report['skipped_baselines']), 1)
+            for pos in self.config['measurement']['positions']:
+                self.assertTrue((destination/'initial-positions'/pos/'checkpoint.json').exists())
+            self.assertNotIn('driver_center',report.get('combined_baseline_paths',{}))
+            self.assertFalse(any((destination/'initial-positions').glob('*/shared-reference/out*/A-*.npz')))
+            self.assertFalse(report['complete'])
+            self.assertFalse(report['partial_design']['application_allowed'])
+            self.assertTrue((destination/'initial-positions'/'driver_right'/'ch3'/'A-2.npz').exists())
+            self.assertFalse((destination/'candidate.json').exists())
+
+    def test_group_baseline_precedes_optional_diagnostics(self):
+        events=[]
+        def groups(*args,**kwargs):
+            self.assertTrue(kwargs.get('baseline_only'))
+            events.append('group')
+        def reference(*args,**kwargs):
+            events.append('phase')
+            return dict(outputs=[],accepted=False)
+        def diagnostics(*args,**kwargs):
+            events.append('diagnostic')
+            return dict(accepted=False,valid_frequency_hz=[],reason='mock')
+        self.hw.update(max_total_signal_seconds=300,max_job_seconds=1200)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(hat,'measure_combined',side_effect=groups), \
+                patch.object(hat,'measure_virtual_reference',side_effect=reference), \
+                patch.object(hat.diagnostics,'optimizer_diagnostics',side_effect=diagnostics), \
+                patch.object(hat.diagnostics,'mic_signature',return_value={'checked':True}), \
+                patch.object(hat.diagnostics,'read_spl_reference',side_effect=ValueError('mock')):
+            dest=self.run_worker(Path(tmp),lambda:None,lambda probe,*args:self.capture(probe,*args),
+                options=dict(layout='single',fir=True,timing=True,compare_filters=True,
+                             virtual_design=True,measurement_only=True,diagnostic_optimization=True))
+            self.assertEqual(events,['group']*len(hat.verification_paths(self.config,hat.output_plan(self.config)))+
+                             ['phase','diagnostic','diagnostic'])
+            report=hat_profile.read(dest/'report.json')
+            self.assertTrue(report['complete'])
+            self.assertTrue(self.client.muted)
+            self.assertEqual(self.client.config,self.original)
+            for output in report['initial_positions'][0]['outputs']:
+                self.assertEqual(output['diagnostics']['A']['reason'],'mock')
+
     def test_virtual_position_quality_weights_locations_and_absolute_goal(self):
         from script.raspi_drc.virtual_design import position_quality
         observations = {

@@ -22,7 +22,7 @@ from scipy.io import wavfile
 
 from .camilla import protected_preview, check_configuration, output_step, input_steps
 from .feedback import optimize, InsufficientBand
-from . import combined, advanced, crossover, diagnostics
+from . import combined, advanced, crossover, diagnostics, recovery
 from .measurement import measure_repeats, output_plan
 from .model import atomic_json, fingerprint, load, number
 from .numerics import core
@@ -31,6 +31,12 @@ from .usb_level_check import UsbProbe, require, FS
 from .usb_measurement import Monitor
 from .usb_trial import CamillaControl, TrialTransition
 from .level_search import search_level, measurement_limits
+
+
+def skippable_baseline_quality(error):
+    return isinstance(error, core.QualityError) and str(error).startswith((
+        '同期不良:', '同期マーカーが探索端にある', 'SNR不足', '帯域別SNRモード',
+    ))
 
 
 def measurement_positions(config):
@@ -77,13 +83,17 @@ def continuation_source(config, options):
     prior = json.loads((folder/'report.json').read_text())
     resolution = json.loads((folder/'resolution.json').read_text())
     baseline_retry = options.get('measurement_only') is True and prior.get('measurement_only') is True
+    partial_retry = (baseline_retry and prior.get('baseline_collection_complete') is True
+        and prior.get('complete') is False and bool(prior.get('skipped_baselines'))
+        and prior.get('snr_mode')==options.get('snr_mode')
+        and prior.get('recovery_policy')==recovery.settings())
     reference_retry = baseline_retry and prior.get('complete') is True and bool(prior.get('initial_positions')) and (
         not prior.get('virtual_references',{}).get(options.get('position'),{}).get('group_baseline_measured'))
     require((prior.get('complete') is False or reference_retry) and prior.get('simulated') is False and
             resolution.get('state')=='restored' and prior.get('settings_hash')==fingerprint(config),
             '再試行元の復元・設定条件不一致')
-    failure = {} if reference_retry else json.loads((folder/'failure.json').read_text())
-    require(reference_retry or failure.get('reason')=='補正設計に使用できる実測帯域がありません' or
+    failure = {} if reference_retry or partial_retry else json.loads((folder/'failure.json').read_text())
+    require(reference_retry or partial_retry or failure.get('reason')=='補正設計に使用できる実測帯域がありません' or
             (baseline_retry and failure.get('reason') in ('暗騒音が変動','音響応答の増分が不安定')),
             '再試行対象外の停止理由')
     require(options.get('layout')=='single' and prior.get('positions')==selected_positions(config,'single',options.get('position')) and
@@ -768,7 +778,8 @@ def measure_virtual_reference(config, rows, confirmed_peaks, destination, client
         low,high=reference_band
     if high/low<2:
         return dict(accepted=False,reason='広帯域の固定基準出力がありません')
-    destination.mkdir()
+    if not (destination/'groups').is_dir():
+        destination.mkdir()
     baseline_root = destination.parent if baseline_root is None else Path(baseline_root)
     target_bands=target_bands or {}
     baseline_gains=[]
@@ -1287,7 +1298,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
     partial_baseline=None
     if virtual_requested and continuation is not None:
         source_report=continuation[0]
-        if (source_report.get('options',{}).get('virtual_design') and source_report.get('initial_positions')
+        if (not source_report.get('skipped_baselines') and source_report.get('options',{}).get('virtual_design') and source_report.get('initial_positions')
                 and source_report.get('snr_mode')==config['quality']['snr_mode']):
             prior_virtual=source_report
             model_source=RUNS_DIR/'hat_measurement'/options['retry_from']
@@ -1319,6 +1330,8 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                   target_points=config['target_points'], snr_mode=config['quality']['snr_mode'],
                   calibration_sha256=None if diagnostic_request and diagnostic_request['mode']=='loopback' else hashlib.sha256(calibration_path.read_bytes()).hexdigest())
     angle=re.search(r'(\d+)deg',hw['calibration_file'],re.IGNORECASE)
+    recovery_policy = recovery.settings()
+    report['recovery_policy'] = recovery_policy
     report['calibration_file']=hw['calibration_file']
     report['calibration_orientation_deg']=int(angle.group(1)) if angle else None
     report['microphone_orientation_deg']=options.get('microphone_orientation_deg')
@@ -1397,6 +1410,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                             report['reused_fixed_branch_hash']=verify_input_only_paths(normal,(original,saved_manifest))
                             original_matches=True
                 require(original_matches
+                        and reuse_report.get('recovery_policy',recovery_policy)==recovery_policy
                         and reuse_report.get('microphone')==report['microphone']
                         and reuse_report.get('calibration_sha256')==report['calibration_sha256']
                         and reuse_report.get('diagnostics_settings')==current_diagnostics,
@@ -1409,6 +1423,12 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
             remaining = hw['max_total_signal_seconds']
             final_sweep_cost=config['measurement']['repeats']*(config['measurement']['duration_s']+.9)
             all_modes = bool(options.get('compare_filters'))
+            continue_on_quality = bool(all_modes and virtual_requested and (multipoint or measurement_only)
+                                       and (not options.get('retry_from') or partial_baseline is not None)
+                                       and not options.get('input_eq_source'))
+            skipped_baselines = []
+            pending_diagnostics = []
+            prioritize = (continue_on_quality and recovery_policy['protect_future_baselines'])
             comparison_config = deepcopy(config)
             if all_modes:
                 comparison_config['measurement']['duration_s'] = min(config['measurement']['duration_s'], multipoint_comparison_settings()['comparison_duration_s'])
@@ -1486,6 +1506,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                     report['spl_reference_status'] = str(error)
 
             def revalidate():
+                require(recovery.settings()==recovery_policy,'測定解析条件が変わりました')
                 if conditions_hash is not None:
                     require(fingerprint(json.loads(conditions_path.read_text()))==conditions_hash,'開始時の測定承認条件が変わりました')
                 if current_settings is not None:
@@ -1521,9 +1542,13 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                     if report['timing'].get('accepted') is True:
                         delays = report['timing']['delay_samples']
                 atomic_json(destination/'report.json', report)
-            def individual_pass(folder, output_results, baseline_only=False, *, manual_override=None, design_advanced=True, virtual_trial=None):
+            def individual_pass(folder, output_results, baseline_only=False, *, manual_override=None, design_advanced=True, virtual_trial=None, reused=None):
                 nonlocal remaining
                 for row in rows[len(output_results):]:
+                    if reused and row['id'] in reused:
+                        output_results.append(reused[row['id']])
+                        progress('基準A再利用',output=row['id'])
+                        continue
                     chdir = folder/f'ch{row["physical_channel"]}'
                     chdir.mkdir()
                     output = row['id']
@@ -1544,6 +1569,8 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                                     band_snr_target_db=max(level_snr_target,config['quality']['band_snr_db']),
                                     max_dsp_load_percent=hw.get('max_dsp_load_percent',90.),
                                     allow_partial_band=config['quality'].get('partial_band_retries') is not None)
+                    marker_hz = recovery.marker_band([lo,hi],recovery_policy)
+                    settings['marker_hz'] = marker_hz
                     level = None
                     baseline_gain = None
                     decay_by_stage = {}
@@ -1605,7 +1632,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                                 snr_mode=config['quality']['snr_mode'], position=position,
                                 combined_group_size=group_size if reserve else 1))
                         require(level <= probe.max_input()+1e-8, '比較信号の出力余裕不足')
-                        x, marker, p1, p2 = core.make_signal(lo, hi, duration, level)
+                        x, marker, p1, p2 = core.make_signal(lo, hi, duration, level, marker_hz=marker_hz)
                         # The electrical response remains part of the measured transfer.
                         def capture(repeat, stem):
                             spend(duration+.9)
@@ -1615,15 +1642,29 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                             if label=='A':
                                 confirmed_peaks[output]=min(confirmed_peaks.get(output,peaks[probe.channel]),peaks[probe.channel])
                             return recorded[trigger:,0], dict(output_peak_dbfs=peaks[probe.channel], predicted_peak_dbfs=predicted,
+                                marker_hz=marker_hz,trigger_sample=int(trigger),
                                 dsp_load_peak_percent=probe.load_peak_percent if isinstance(getattr(probe,'load_peak_percent',None),(int,float)) else None)
                         average, valid, spread, qualities = measure_repeats(chdir, label, x, marker, p1, p2,
-                            [lo,hi], duration, calibration, dict(config['quality'], snr_band_hz=[lo, hi]), repeats, capture,
-                            retry=lambda repeat, error: retry_measurement(label, output, repeat, error), required_band=required_band)
+                            [lo,hi], duration, calibration, dict(config['quality'], snr_band_hz=[lo, hi],
+                                marker_recovery=recovery_policy if marker_hz else None), repeats, capture,
+                            retry=lambda repeat, error: (
+                                False if continue_on_quality and baseline_only and label == 'A'
+                                and skippable_baseline_quality(error)
+                                else retry_measurement(label, output, repeat, error)), required_band=required_band)
                         if isinstance(client,CamillaControl):
                             require(probe.load_peak_percent is not None,'DSP処理負荷が未計測です')
                         decay_by_stage[label] = [q['impulse_decay'] for q in qualities if 'impulse_decay' in q]
                         if diagnostic_options is not None and (label=='A' or label.startswith('B') or label in ('FIR-B','FIR-ONLY-B') or label.startswith('FIR-PHASE-B')):
                             folder=chdir/('diagnostic-'+label)
+                            if prioritize and baseline_only and label=='A':
+                                # Stay at this microphone location. Recreate and check the isolated path
+                                # only after individual A and authorized group A have had priority.
+                                pending_diagnostics.append((row,route,settings,level,folder,
+                                    (average,valid,spread,level),diagnostic_data))
+                                diagnostic_data['A']=dict(accepted=False,valid_frequency_hz=[],
+                                                           reason='個別・合成基準を優先し診断待ち')
+                                confirmed_peaks[output]=min(q['output_peak_dbfs'] for q in qualities)
+                                return average,valid,spread
                             initial=diagnostic_data.get('A')
                             if label=='A' or initial and initial['accepted']:
                                 following_rows=rows[len(output_results)+1:]
@@ -1773,6 +1814,23 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                                           constraint_mask=usable_band if not baseline_only and (diagnostic_options is not None or report.get('initial_positions')) else None,
                                           candidate_check=(lambda label: diagnostic_data.get(label,{}).get('accepted',False)) if diagnostic_options is not None else None)
                     except (InsufficientBand,core.QualityError) as error:
+                        if (continue_on_quality and baseline_only and virtual_trial is None
+                                and (skippable_baseline_quality(error) or
+                                     (isinstance(error, InsufficientBand) and output in confirmed_peaks))):
+                            transition.quiet_mute()
+                            revalidate()
+                            require(client.command('GetState') == 'Running'
+                                    and client.command('GetClippedSamples') == transition.clips,
+                                    '同期不良後にDSPの安全状態を確認できません')
+                            entry = dict(position=position, output=output, reason=str(error))
+                            skipped_baselines.append(entry)
+                            report['skipped_baselines'] = skipped_baselines
+                            confirmed_peaks.pop(output, None)
+                            output_results.append(dict(id=output, name=row['name'], accepted=False,
+                                deferred=True, reason=str(error), best_filters=[], frequency_hz=[]))
+                            atomic_json(destination/'report.json', report)
+                            progress('基準測定を欠測として継続', output=output, reason=str(error))
+                            continue
                         if (config['quality'].get('partial_band_retries') is not None and isinstance(error, InsufficientBand)
                                 and output in confirmed_peaks):
                             pass
@@ -1890,13 +1948,87 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
 
                     atomic_json(destination/'report.json', report)
 
+            def finish_diagnostics():
+                future = len(positions)-len(report['initial_positions'])
+                reserve_signal = future*(len(rows)*(final_sweep_cost+hw['signal_seconds']*
+                    config['measurement']['level_search']['max_attempts'])+reference_group_cost+reference_cost)
+                reserve_wall = future*(len(rows)*(final_sweep_wall+8)+reference_group_wall+reference_wall)
+                for row,route,settings,level,folder,initial,data in pending_diagnostics:
+                    key=row['id']
+                    if (remaining<reserve_signal+diagnostic_costs[key] or
+                            wall_remaining()<reserve_wall+diagnostic_wall_costs[key]):
+                        data['A'].update(reason='後続地点の基準測定時間を優先・診断保留')
+                        atomic_json(folder.parent/'diagnostic-A-budget.json',data['A'])
+                        continue
+                    transition.quiet_mute()
+                    revalidate()
+                    check_configuration(route)
+                    transition.switch(route,'measurement_muted')
+                    probe=HatProbe(settings,[row],folder.parent,client,monitor)
+                    require(level <= probe.max_input()+1e-8,'診断の出力余裕不足')
+                    def diagnostic_progress(stage,**extra):
+                        require(check_microphone(hw)==report['microphone'] and
+                            diagnostics.mic_signature(hw,report['microphone'],require_controls=False)==diagnostic_mic_signature,
+                            '診断時のマイク条件不一致')
+                        progress(stage,**extra)
+                    diagnostic_progress('基準Aの音量別・歪み診断',output=key)
+                    data['A']=diagnostics.optimizer_diagnostics(probe,row,level,optimizer_diagnostic_options,
+                        config,calibration,folder,spend,diagnostic_progress,initial_measurement=initial)
+                    if spl_reference is not None:
+                        cf,cg=calibration
+                        ref=np.interp(np.log(spl_reference['reference_frequency_hz']),np.log(cf),cg)
+                        for tone in data['A'].get('thd',[]):
+                            if tone.get('valid') and 'recorded_rms_dbfs' in tone:
+                                relative=np.interp(np.log(tone['frequency_hz']),np.log(cf),cg)-ref
+                                tone['spl_db']=float(tone['recorded_rms_dbfs']-spl_reference['reference_rms_dbfs']
+                                                    +spl_reference['reference_spl_db']-relative)
+                        atomic_json(folder/'report.json',data['A'])
+                    atomic_json(destination/'report.json',report)
+                pending_diagnostics.clear()
+
             def acquire_reference(position, folder, baseline_folder):
                 """Spend available time on a reusable phase model before a candidate trial."""
                 future_positions=len(positions)-len(report['initial_positions'])
                 future_signal=future_positions*len(rows)*(final_sweep_cost+hw['signal_seconds']*config['measurement']['level_search']['max_attempts'])
                 future_wall=future_positions*len(rows)*(final_sweep_wall+8)
+                group_done=False
+                if (prioritize and remaining>=reference_group_cost+future_signal and
+                        wall_remaining()>=reference_group_wall+future_wall):
+                    # The same level-guarded group paths are measured once. No
+                    # phase alignment or optional tone is required to record A.
+                    root=folder/'shared-reference'
+                    group_folder=root/'groups'
+                    group_folder.mkdir(parents=True)
+                    normal=protected_preview(config,expected_capture,hw['playback_device'])
+                    for name,weights in verification_paths(config,rows):
+                        require(all(k in confirmed_peaks for k in weights),'合成経路の確認済みピーク不足')
+                        try:
+                            measure_combined(config,rows,(normal,),{},confirmed_peaks,group_folder,
+                                client,transition,monitor,calibration,spend,progress,lambda _:None,
+                                paths=[(name,weights)],captured_groups={},baseline_only=True)
+                        except core.QualityError as err:
+                            if not skippable_baseline_quality(err):
+                                raise
+                            transition.quiet_mute()
+                            revalidate()
+                            require(client.command('GetState')=='Running' and
+                                client.command('GetClippedSamples')==transition.clips,'合成基準の安全確認失敗')
+                            skipped_baselines.append(dict(position=position,output='combined-'+name,reason=str(err)))
+                            report['skipped_baselines']=skipped_baselines
+                            atomic_json(destination/'report.json',report)
+                            continue
+                        report.setdefault('combined_baseline_paths',{}).setdefault(position,[]).append(name)
+                        atomic_json(destination/'report.json',report)
+                    group_done=True
+                if skipped_baselines:
+                    # Phase fitting requires all locations. Preserve good group A
+                    # recordings from this position but spend no phase budget.
+                    report.setdefault('virtual_references',{})[position]=dict(accepted=False,
+                        group_baseline_measured=group_done,reason='基準欠測・位相補正保留')
+                    return
                 if remaining<reference_cost+future_signal or wall_remaining()<reference_wall+future_wall:
-                    report.setdefault('virtual_references',{})[position]=dict(accepted=False,reason='固定広帯域基準の測定時間不足')
+                    report.setdefault('virtual_references',{})[position]=dict(accepted=False,
+                        group_baseline_measured=group_done,reason='固定広帯域基準の測定時間不足')
                     return
                 reuse_roots=[]
                 if prior_virtual is not None:
@@ -1920,7 +2052,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                     group_phase_reference=input_eq_only or measurement_only)
                 report.setdefault('virtual_references',{})[position]=ref_result
                 if (ref_result.get('outputs') and all(len(o['trials'])==config['measurement']['repeats'] and all(t.get('phase_bins',0)>0 for t in o['trials']) for o in ref_result['outputs'])
-                        and remaining>=reference_group_cost+future_signal and wall_remaining()>=reference_group_wall+future_wall):
+                        and not group_done and remaining>=reference_group_cost+future_signal and wall_remaining()>=reference_group_wall+future_wall):
                     group_folder=folder/'shared-reference'/'groups'
                     group_folder.mkdir()
                     normal=protected_preview(config,expected_capture,hw['playback_device'])
@@ -1929,10 +2061,16 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                         transition,monitor,calibration,spend,progress,lambda _:None,
                         paths=verification_paths(config,rows),captured_groups=captures,
                         retry_measurement=retry_measurement,baseline_only=True)
+                    group_done=True
+                if group_done:
                     ref_result['group_baseline_measured']=True
                     extra_cost=group_count*final_sweep_cost
                     extra_wall=group_count*final_sweep_wall
-                    if (input_eq_only or measurement_only) and remaining>=extra_cost+future_signal+final_group_cost and wall_remaining()>=extra_wall+future_wall+final_group_wall:
+                    if (ref_result.get('outputs') and 'reference' in ref_result and 'band_hz' in ref_result
+                            and all(len(o['trials'])==config['measurement']['repeats'] and all(t.get('phase_bins',0)>0
+                                for t in o['trials']) for o in ref_result['outputs'])
+                            and (input_eq_only or measurement_only) and remaining>=extra_cost+future_signal+final_group_cost
+                            and wall_remaining()>=extra_wall+future_wall+final_group_wall):
                         ref_result['independent_group_phase']=measure_group_reference_phase(config,rows,confirmed_peaks,
                             folder/'shared-reference',baseline_folder,ref_result['reference'],ref_result['band_hz'],
                             client,transition,monitor,calibration,spend,progress)
@@ -1975,12 +2113,15 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                     folder = baseline_dir/position
                     folder.mkdir()
                     outputs = []
+                    reused={}
                     if partial_baseline is not None:
                         from .measurement_model import _repeat, _load_repeat, electrical_response
                         source=RUNS_DIR/'hat_measurement'/options['retry_from']/'initial-positions'/position
                         for row in rows:
                             chdir=source/f'ch{row["physical_channel"]}'
                             try:
+                                from .partial_run_design import get_repeats
+                                get_repeats(chdir,config,row)
                                 saved=json.loads((chdir/'A-configuration.json').read_text())
                                 level=json.loads((chdir/'level.json').read_text())['input_dbfs']
                                 native,manifest=protected_preview(config,hw['measurement_capture_device'],hw['playback_device'],measurement_output=row['id'])
@@ -2008,20 +2149,40 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                                 if decay:
                                     result['impulse_decay']={'A':decay}
                             except (OSError,ValueError,KeyError,TypeError,StopIteration):
-                                break
+                                continue
                             # Link immutable completed recordings to avoid expensive SD writes.
                             # A later retry still counts the recorded audio conservatively.
                             target=folder/chdir.name
                             shutil.copytree(chdir,target,copy_function=os.link)
                             atomic_json(target/'reused-baseline.json',dict(source_run=options['retry_from'],position=position,output=row['id']))
                             confirmed_peaks[row['id']]=peak
-                            outputs.append(dict(result,id=row['id'],name=row['name']))
-                            progress('基準A再利用',output=row['id'])
-                    individual_pass(folder, outputs, baseline_only=True)
+                            reused[row['id']]=dict(result,id=row['id'],name=row['name'])
+                    individual_pass(folder, outputs, baseline_only=True, reused=reused)
                     report['initial_positions'].append(dict(position=position, outputs=outputs))
-                    if reference_requested:
+                    atomic_json(destination/'report.json',report)
+                    if reference_requested and not any(e['position']==position for e in skipped_baselines):
                         acquire_reference(position,folder,folder)
+                    if pending_diagnostics:
+                        finish_diagnostics()
+                    atomic_json(folder/'checkpoint.json',dict(position=position,settings_hash=settings_hash,
+                        calibration_sha256=report['calibration_sha256'],recovery_policy=recovery_policy,
+                        outputs=[x['id'] for x in outputs if not x.get('deferred')],
+                        skipped=[e for e in skipped_baselines if e['position']==position]))
                     atomic_json(destination/'report.json', report)
+                if skipped_baselines:
+                    from .partial_run_design import write_design
+                    restored_hash = transition.restore(resume=False)
+                    client.set_volume(original_volume)
+                    report['feedback_transaction']['state'] = 'restored'
+                    report['baseline_collection_complete'] = True
+                    atomic_json(destination/'resolution.json',
+                                dict(state='restored', configuration_hash=restored_hash))
+                    atomic_json(destination/'report.json', report)
+                    path, partial = write_design(destination)
+                    report['partial_design'] = dict(id=path.parent.name, **partial)
+                    atomic_json(destination/'report.json', report)
+                    progress('基準測定終了・欠測あり・暫定設計完了')
+                    return
                 position = positions[0]
                 if multipoint:
                     wait_for_position(position, destination, transition, monitor, wait_monitor or monitor, revalidate)

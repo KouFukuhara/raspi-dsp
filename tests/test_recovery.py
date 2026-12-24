@@ -68,3 +68,20 @@ class RecoveryTest(unittest.TestCase):
             recovery.residual_metrics(np.zeros_like(t),80,5,self.policy)
         with self.assertRaises(ValueError):
             recovery.residual_metrics(np.ones_like(t),80,5,self.policy)
+
+    def test_missing_channel_and_mixed_coverage(self):
+        from script.raspi_drc.replay_design import search
+        cfg={'peq':dict(max_filters=3,max_filter_cut_db=3,max_total_cut_db=6,q_values=[2.8])}
+        plan=dict(max_cut_db=1,max_unpaired_cut_db=.5,cut_step_db=.25,search_step_bins=3,
+                  spill_db=.5,dip_db=-2)
+        self.assertEqual(search(cfg,{'left':None},['left'],plan)[0],[])
+        mask=(core.GRID>50)&(core.GRID<120)
+        values=np.zeros((2,2,2,len(mask)))-core.peak_response(80,2.8,-1)
+        sample=dict(mask=mask,scores=values)
+        data={'left':sample,'right':None}
+        self.assertEqual(search(cfg,data,list(data),plan)[0],[])
+        data['right']=deepcopy(sample)
+        candidate=search(cfg,data,list(data),plan)[0]
+        self.assertTrue(candidate and candidate[0]['gain_db']<0)
+        data['right']['scores'][1]*=-1
+        self.assertFalse(search(cfg,data,list(data),plan)[0])
