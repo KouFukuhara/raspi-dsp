@@ -266,3 +266,11 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python -m script.raspi_drc.re
 ```
 
 選定時は新規の設計ディレクトリに selected.yml と selected.manifest.json が生成されます。report.json の selection.steps、selection.selected が段階評価の結果です。各出力の threshold_met は元の固定条件での判定を示します。補正後の実測、常用採用、起動時の設定変更には既存の検証・承認手順が必要です。
+
+## 多点測定で個別基準 A に欠測がある場合
+
+共通基準を使う測定で個別 A の品質不足を継続できるとき、各地点で設定済みの合成経路ごとに対象出力を確認します。左ドアが同期不良でも、右ドアと右サブが確認済みなら右系統を測れます。未確認の出力を抜いた合成で元の経路を代用することはできません。
+
+同じ地点で初回 A の応答・SNR・有効帯域と出力ピークを確認済みで、後の反復が SNR 不足になった場合などは、その経路の合成基準 A に限り各出力の確認済みピークの最小値から同時出力分を減衰して上限を決めます。後続地点の個別基準用に時間を確保し、経路ごとのレベル試験を行います。個別欠測が残る場合は位相推定と自動適用を保留します。
+
+測定先の report.json で combined_baseline_decisions の地点・経路別に recorded（収録）、skipped（未試行）、deferred（品質不足）を確認できます。missing_peaks は未確認出力、group_only_outputs は合成基準のレベル制限だけに使った部分記録の出力です。実録音は initial-positions/<地点>/shared-reference/groups/combined-<経路>/ に保存されます。

@@ -434,6 +434,7 @@ class HatWorkflowTest(unittest.TestCase):
         self.assertFalse(hat.skippable_baseline_quality(hat.core.QualityError('録音クリップ')))
         self.assertFalse(hat.skippable_baseline_quality(ValueError('監視接続が途絶しました')))
         self.hw['combined_measurement_groups'] = ['left', 'right', 'all']
+        self.config['outputs'][2]['route'] = [0,1]
         analyze = hat.core.analyze
         calls = 0
         with tempfile.TemporaryDirectory() as folder:
@@ -441,9 +442,18 @@ class HatWorkflowTest(unittest.TestCase):
             destination = root/'job'
             visited = []
 
+            failed_second = False
+
+            def capture(probe, waveform, stem, lo, hi):
+                nonlocal failed_second
+                failed_second = stem.parts[-3:] == ('driver_left','ch1','A-2')
+                return self.capture(probe, waveform, stem, lo, hi)
+
             def analyze_once(*args, **kwargs):
                 nonlocal calls
                 calls += 1
+                if failed_second:
+                    raise hat.core.QualityError('SNR不足 11 dB')
                 if calls == 1:
                     raise hat.core.QualityError('同期不良: テスト')
                 return analyze(*args, **kwargs)
@@ -463,17 +473,30 @@ class HatWorkflowTest(unittest.TestCase):
 
             with patch.object(hat.core, 'analyze', side_effect=analyze_once), \
                  patch.object(partial_run_design, 'write_design', side_effect=write_partial):
-                self.run_worker(root, lambda: None, lambda probe, *args: self.capture(probe, *args),
+                self.run_worker(root, lambda: None, capture,
                                 options={'layout':'multi', 'compare_filters':True, 'virtual_design':True,
                                          'input_eq_only':True, 'timing':True},
                                 wait_monitor=move, current_settings=lambda: self.config)
 
             report = hat_profile.read(destination/'report.json')
             self.assertEqual(visited, ['driver_left','driver_right'])
-            self.assertEqual(len(report['skipped_baselines']), 1)
+            self.assertEqual(len(report['skipped_baselines']), 2)
+            decisions = report['combined_baseline_decisions']['driver_left']
+            self.assertEqual(decisions['all']['group_only_outputs'], ['out1'])
+            self.assertEqual(decisions['right']['group_only_outputs'], [])
+            self.assertEqual(decisions['all']['status'], 'recorded')
+            group = destination/'initial-positions/driver_left/shared-reference/groups/combined-all'
+            self.assertEqual(hat_profile.read(group/'measurement-manifest.json')['level_ceiling_method'], 'confirmed')
+            self.assertLessEqual(decisions['all']['cap_dbfs'],report['skipped_baselines'][1]['group_only_peak_dbfs']-6.)
             for pos in self.config['measurement']['positions']:
                 self.assertTrue((destination/'initial-positions'/pos/'checkpoint.json').exists())
-            self.assertNotIn('driver_center',report.get('combined_baseline_paths',{}))
+            self.assertEqual(report['combined_baseline_paths']['driver_center'],['right'],report['combined_baseline_decisions']['driver_center'])
+            self.assertEqual(report['combined_baseline_decisions']['driver_center']['all']['missing_peaks'],['out1'])
+            self.assertEqual(report['combined_baseline_decisions']['driver_center']['left']['status'],'skipped')
+            self.assertTrue((destination/'initial-positions/driver_center/shared-reference/groups/combined-right/A-2.npz').exists())
+            self.assertFalse((destination/'initial-positions/driver_center/shared-reference/groups/combined-all').exists())
+            self.assertFalse(report['virtual_references']['driver_center']['group_baseline_measured'])
+            self.assertTrue(report['virtual_references']['driver_right']['group_baseline_measured'])
             self.assertFalse(any((destination/'initial-positions').glob('*/shared-reference/out*/A-*.npz')))
             self.assertFalse(report['complete'])
             self.assertFalse(report['partial_design']['application_allowed'])
@@ -484,6 +507,8 @@ class HatWorkflowTest(unittest.TestCase):
         events=[]
         def groups(*args,**kwargs):
             self.assertTrue(kwargs.get('baseline_only'))
+            name=kwargs['paths'][0][0]
+            kwargs['captured_groups'][name]=(['mock'],dict(cap_dbfs=-45))
             events.append('group')
         def reference(*args,**kwargs):
             events.append('phase')
