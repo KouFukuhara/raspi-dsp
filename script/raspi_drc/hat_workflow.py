@@ -512,6 +512,62 @@ def polarity_pair(route, rows, output):
     return [route,trial]
 
 
+def apply_door_trial(v, stage):
+    """Allow one additional cut per door and a short relative delay, center test only."""
+    doors=stage['doors']
+    require(isinstance(doors,dict) and set(doors)=={'out1','out2'}
+            and stage['sub_samples']==0 and len(stage['peq'])==2,'ドア比較の対象不正')
+    for name, entry in doors.items():
+        require(isinstance(entry,dict) and set(entry)=={'delay_samples','peq'}
+                and type(entry['delay_samples']) is int and 0<=entry['delay_samples']<=24,
+                'ドア遅延指定不正')
+        band=entry['peq']
+        require(isinstance(band,dict) and set(band)=={'frequency_hz','gain_db','q'}
+                and all(type(x) in (float,int) and np.isfinite(x) for x in band.values())
+                and 300<=band['frequency_hz']<=10000 and -3<=band['gain_db']<0
+                and .7<=band['q']<=2.8,'ドアカット指定不正')
+        v['manual_delays'][name]=entry['delay_samples']
+        v['manual_filters'][name].append(dict(type='PK',**band))
+
+
+def door_phase_pair(pair, rows):
+    """Pinned diagnostic all-pass trial, before the final channel limiters."""
+    from .camilla import impulse_l1_bound
+    from .measurement_model import electrical_response
+    from scipy.signal import freqz
+    pair=deepcopy(pair)
+    native,manifest=pair[1]
+    require(manifest['configuration_hash']==fingerprint(native),'位相試験元不一致')
+    gain=manifest['common_safety_db']
+    for output,hz in [('out1',228),('out2',865)]:
+        channel=next(r['physical_channel'] for r in rows if r['id']==output)
+        step=output_step(native,channel-1)
+        require(native['filters'][step['names'][-1]]['type']=='Limiter','最終保護不一致')
+        w=2*np.pi*hz/core.FS
+        alpha=np.sin(w)/16
+        a1=float(-2*np.cos(w)/(1+alpha))
+        a2=float((1-alpha)/(1+alpha))
+        b=[a2,a1,1.]
+        a=[1.,a1,a2]
+        response=freqz(b,a,worN=core.GRID,fs=core.FS)[1]
+        require(np.allclose(abs(response),1,rtol=1e-9),'オールパス特性不正')
+        before=electrical_response(native,channel)
+        key='door_phase_'+output
+        require(key not in native['filters'],'位相試験重複')
+        native['filters'][key]=dict(type='Biquad',parameters=dict(type='Free',
+            b0=a2,b1=a1,b2=1.,a1=a1,a2=a2))
+        step['names'].insert(-1,key)
+        require(np.allclose(electrical_response(native,channel),before*response,
+                rtol=1e-8,atol=1e-10),'位相試験電気経路不一致')
+        factor=max(1.,impulse_l1_bound([b+a]))
+        record=manifest['outputs'][channel-1]
+        record['impulse_l1_bound']*=factor
+        record['predicted_peak_bound_dbfs']+=float(20*np.log10(factor))
+        gain=min(gain,manifest['common_safety_db']-float(20*np.log10(factor)))
+    manifest['configuration_hash']=fingerprint(native)
+    return combined.match_playback_paths(pair,fixed_gain=gain)
+
+
 def center_v2_pair(config, options, capture):
     """Pinned, measurement-only low-frequency design. Never install as playback."""
     from .filters import validate_filters
@@ -521,7 +577,7 @@ def center_v2_pair(config, options, capture):
     v=json.loads(raw)['options']
     if 'center_stage' in options:
         stage=options['center_stage']
-        require(isinstance(stage,dict) and set(stage)=={'sub_samples','peq'}
+        require(isinstance(stage,dict) and set(stage) in ({'sub_samples','peq'},{'sub_samples','peq','doors'})
                 and type(stage['sub_samples']) is int and 0<=stage['sub_samples']<=54
                 and isinstance(stage['peq'],list) and len(stage['peq'])<=2,
                 '中央比較の段階指定不正')
@@ -533,6 +589,8 @@ def center_v2_pair(config, options, capture):
         for output in v['manual_delays']:
             v['manual_delays'][output]=stage['sub_samples'] if output in ('out3','out4') else 0
             v['manual_filters'][output]=[dict(type='PK',**band) for band in stage['peq']]
+        if 'doors' in stage:
+            apply_door_trial(v,stage)
     plan=options['fixed_crossover_plan']
     rows=output_plan(config)
     require(options.get('position')=='driver_center' and options.get('microphone_orientation_deg')==90
@@ -549,8 +607,12 @@ def center_v2_pair(config, options, capture):
             '中央比較の出力・保護条件不一致')
     filters={k:validate_filters(config,k,x) for k,x in v['manual_filters'].items()}
     candidate=crossover.candidate_config(config,v['crossover_trial'],plan)
-    return combined.matched_playback(config,capture,config['hat_workflow']['playback_device'],
+    pair=combined.matched_playback(config,capture,config['hat_workflow']['playback_device'],
             filters,delays=v['manual_delays'],candidate_config=candidate)
+    if options.get('door_phase_trial'):
+        require('doors' in options.get('center_stage',{}),'ドア個別設定が必要です')
+        return door_phase_pair(pair,rows)
+    return pair
 
 
 def measure_combined(config, rows, playback_pair, best, confirmed_peaks, destination,
@@ -1569,7 +1631,10 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
         config['quality']['snr_mode'] = options['snr_mode']
     config['hat_workflow'].update(budget)
     if continuation is not None or virtual_requested or options.get('manual_filters') is not None:
-        config['measurement']['duration_s']=min(config['measurement']['duration_s'],4)
+        stage=options.get('center_stage')
+        door_check=(phase_diagnostic and options.get('center_v2')
+                    and isinstance(stage,dict) and 'doors' in stage)
+        config['measurement']['duration_s']=min(config['measurement']['duration_s'],8 if door_check else 4)
     if options.get('manual_filters') is not None:
         config['quality']['full_band_measurement']=True
     if options.get('compare_filters'):

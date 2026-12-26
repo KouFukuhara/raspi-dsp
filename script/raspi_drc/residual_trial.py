@@ -37,6 +37,8 @@ def fit(root):
     e=np.array(y)[:,m]-t
     out={row['id']:[dict(type='PK',**b) for b in verified['stage']['peq']]
          for row in cfg['outputs'] if row['enabled'] and not row['muted']}
+    for name,entry in verified['stage'].get('doors',{}).items():
+        out[name].append(dict(type='PK',**entry['peq']))
     def rms(x):
         return np.mean(x*x,axis=-1)**.5
     def pk(band):
@@ -47,10 +49,13 @@ def fit(root):
                 for gain in (-1,-2,-3):
                     b=dict(type='PK',frequency_hz=float(fc),gain_db=gain,q=q)
                     yield rms(e[0]+pk(b)),b
-    _,best=min(choices(),key=lambda x:x[0])
+    input_choices=[[]]
+    if all(len(bands)<cfg['peq']['max_filters'] for bands in out.values()):
+        _,best=min(choices(),key=lambda x:x[0])
+        input_choices.append([best])
     result=[]
     row=input_design.input_row(cfg,'left')
-    for peq in ([],[best]):
+    for peq in input_choices:
         gain=pk(best) if peq else 0.
         for taps in (0,256,512,1024,2048,4096):
             c=deepcopy(cfg)

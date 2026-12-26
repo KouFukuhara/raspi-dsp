@@ -1176,6 +1176,8 @@ class Handler(BaseHTTPRequestHandler):
                         options['phase_diagnostic']=True
                         if raw_options.get('center_v2') is True:
                             options['center_v2']=True
+                            if raw_options.get('door_phase_trial') is True:
+                                options['door_phase_trial']=True
                             if 'center_stage' in raw_options:
                                 options['center_stage']=raw_options['center_stage']
                         if 'phase_targets' in raw_options:
