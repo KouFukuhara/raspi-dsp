@@ -519,6 +519,20 @@ def center_v2_pair(config, options, capture):
     require(hashlib.sha256(raw).hexdigest()=='8d658578211b58214aead9510bde742c932382100a1b508ed00d1ea948872962',
             '中央比較候補の変更')
     v=json.loads(raw)['options']
+    if 'center_stage' in options:
+        stage=options['center_stage']
+        require(isinstance(stage,dict) and set(stage)=={'sub_samples','peq'}
+                and type(stage['sub_samples']) is int and 0<=stage['sub_samples']<=54
+                and isinstance(stage['peq'],list) and len(stage['peq'])<=2,
+                '中央比較の段階指定不正')
+        for band in stage['peq']:
+            require(isinstance(band,dict) and set(band)=={'frequency_hz','gain_db','q'}
+                    and all(type(x) in (float,int) and np.isfinite(x) for x in band.values())
+                    and 80<=band['frequency_hz']<=155 and -3<=band['gain_db']<0
+                    and .7<=band['q']<=2.8,'中央比較の共通カット不正')
+        for output in v['manual_delays']:
+            v['manual_delays'][output]=stage['sub_samples'] if output in ('out3','out4') else 0
+            v['manual_filters'][output]=[dict(type='PK',**band) for band in stage['peq']]
     plan=options['fixed_crossover_plan']
     rows=output_plan(config)
     require(options.get('position')=='driver_center' and options.get('microphone_orientation_deg')==90

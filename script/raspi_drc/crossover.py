@@ -121,6 +121,29 @@ def selected_sections(config):
     return {row['id']:row['crossover'] for row in config['outputs'] if row.get('crossover')}
 
 
+def upper_band_check(group, high, quality):
+    """Check measured third-octaves immediately above the crossover span."""
+    f=np.asarray(group['frequency_hz'],float)
+    a,b,r,t=[np.asarray(group[k],float) for k in ('before','after','restored','target')]
+    checks=[]
+    for i in range(3):
+        lo,hi=high*2**(i/3),high*2**((i+1)/3)
+        band=(f>lo)&(f<=hi)
+        wanted=core.GRID[(core.GRID>lo)&(core.GRID<=hi)]
+        # Do not extrapolate beyond the measured range.
+        if len(wanted)<2 or f[-1]<wanted[-1]:
+            break
+        if not np.array_equal(f[band],wanted):
+            return dict(accepted=False,reason='隣接帯域の欠測',bands=checks)
+        drift=core.rms(a[band]-r[band])
+        change=core.rms(b[band]-t[band])-core.rms(a[band]-t[band])
+        checks.append(dict(low_hz=lo,high_hz=hi,regression_db=change,drift_db=drift))
+        if not (np.isfinite([change,drift]).all() and drift<=quality['baseline_rms_db']
+                and change<=max(drift,quality['improvement_db'])):
+            return dict(accepted=False,reason='隣接帯域の悪化または基準変動',bands=checks)
+    return dict(accepted=True,bands=checks)
+
+
 def measured_score(groups, config, low, high):
     """Use A/B/A2 with one evaluation span and a fixed per-path A reference.
 
@@ -152,6 +175,10 @@ def measured_score(groups, config, low, high):
             return dict(accepted=False,reason=f'{name}: クロス周辺悪化または基準変動',paths=scores)
         if group['improvement_db'] < -group['baseline_drift_db']-1e-8:
             return dict(accepted=False,reason=f'{name}: 全評価範囲の悪化',paths=scores)
+        guard=upper_band_check(group,high,config['quality'])
+        scores[name]['upper_band_check']=guard
+        if not guard['accepted']:
+            return dict(accepted=False,reason=f"{name}: {guard['reason']}",paths=scores)
         offset=group['anchor_db']-group['attenuation_db']
         curves[name]=(a+offset,b+offset,a2+offset)
     stereo=[core.rms(l-r) for l,r in zip(curves['left'],curves['right'])]

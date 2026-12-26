@@ -1176,6 +1176,8 @@ class Handler(BaseHTTPRequestHandler):
                         options['phase_diagnostic']=True
                         if raw_options.get('center_v2') is True:
                             options['center_v2']=True
+                            if 'center_stage' in raw_options:
+                                options['center_stage']=raw_options['center_stage']
                         if 'phase_targets' in raw_options:
                             chosen=raw_options['phase_targets']
                             if not isinstance(chosen,list) or not chosen or any(not isinstance(k,str) for k in chosen):

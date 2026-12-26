@@ -75,6 +75,19 @@ class CrossoverTest(unittest.TestCase):
         bad=deepcopy(groups);bad[1]['after']=(np.asarray(bad[1]['target'])-4).tolist()
         self.assertFalse(crossover.measured_score(bad,self.config,55,115)['accepted'])
 
+    def test_reject_local_regression_above_crossover(self):
+        groups=self.measured_groups()
+        g=groups[0]
+        f=np.asarray(g['frequency_hz'])
+        m=(f>115)&(f<=115*2**(1/3))
+        g['after']=np.where(m,np.asarray(g['target'])-7,g['after']).tolist()
+        result=crossover.measured_score(groups,self.config,55,115)
+        self.assertFalse(result['accepted'])
+        self.assertIn('隣接帯域',result['reason'])
+        g['after']=g['before'][:]
+        g['restored']=np.where(m,np.asarray(g['before'])+2,g['before']).tolist()
+        self.assertFalse(crossover.upper_band_check(g,115,self.config['quality'])['accepted'])
+
     def test_phase_and_coherent_simulation(self):
         f=np.array([80.,100.])
         transfer=np.ones((1,2,2),dtype=complex)
