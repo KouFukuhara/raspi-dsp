@@ -68,7 +68,70 @@ function renderHatSummary(){
     $('hat-input-map').textContent='RCA入力L/R割当（設定） · '+(hatConfig.input_channels?.join(' / ')||'未設定');
     renderHatTopology();
 }
+let playbackReportKey='', playbackRequest=0;
+async function renderPlaybackReport(live){
+    const panel=$('hat-playback-report');
+    if(!panel)return;
+    const {mode,id}=live?.filter_application||{};
+    const hash=live?.configuration_hash;
+    const key=live?.available&&live.state==='Running'&&id&&hash&&
+        ['adopted','registered_individual','candidate','provisional'].includes(mode)?id+':'+hash:'';
+    if(playbackReportKey===key)return;
+    playbackReportKey=key;
+    const request=++playbackRequest;
+    panel.replaceChildren();
+    panel.hidden=!key;
+    if(!key)return;
+    panel.append(node('small','適用中の設定を照合しています…'));
+    try{
+        const {report,manifest}=await api('/api/hat/report?id='+encodeURIComponent(id),undefined,12000);
+        if(request!==playbackRequest)return;
+        if(report?.configuration_hash!==hash||!manifest){
+            panel.replaceChildren(node('small','適用中の構成に一致するレポートがありません。'));return;
+        }
+        const p=report.playback_prediction;
+        const bands=filters=>(filters||[]).map(b=>b.frequency_hz+' Hz / '+b.gain_db+' dB / Q '+b.q).join('、');
+        const summary=node('div');summary.className='hat-filter-channels';
+        const card=(title,lines)=>{
+            const box=node('div');box.className='hat-filter-channel';
+            box.append(node('strong',title));
+            for(const line of lines.filter(Boolean))box.append(node('small',line));
+            summary.append(box);
+        };
+        for(const [side,label] of [['left','左'],['right','右']]){
+            const eq=manifest.input_eq?.[side];
+            if(eq)card(label+'入力 · 分岐前',[eq.fir?.length?'FIR '+eq.fir.length+' tap':'',
+                eq.peq?.length?'PEQ '+bands(eq.peq):'',report.bass_change_db?
+                '低音調整  95 Hz / '+report.bass_change_db['95'].toFixed(1)+' dB':'']);
+        }
+        for(const r of manifest.outputs.filter(r=>!r.muted)){
+            const ap=report.door_allpass_hz?.[r.id], delay=r.delay_samples||0;
+            const speaker=hatConfig?.outputs?.find(o=>o.id===r.id);
+            card('OUT '+r.physical_channel+' · '+(speaker?.name||r.id),[
+                (r.crossover||[]).map(c=>c.frequency_hz+' Hz '+(c.type==='highpass'?'HPF':'LPF')+' · '+
+                    (c.family==='linkwitz_riley'?'LR':c.family+' ')+c.order).join(' / '),
+                r.peq?.length?'PEQ '+bands(r.peq):'',
+                ap?'オールパス '+ap+' Hz / Q '+report.door_allpass_q:'',
+                '遅延 '+delay+' sample · '+(delay*1000/live.sample_rate).toFixed(4)+' ms',
+                '保護 '+r.protection_hz.join('–')+' Hz · 上限 '+r.cap_dbfs+' dBFS']);
+        }
+        panel.replaceChildren();
+        if(p){
+            const values=[p.before,p.predicted_after,p.after,p.target].flat().filter(Number.isFinite);
+            const bounds=[Math.floor(Math.min(...values)/5)*5,Math.ceil(Math.max(...values)/5)*5];
+            panel.append(hatResponseChart([p],bounds,true));
+        }else panel.append(node('small','この設定には補正前後の予測データがありません。'));
+        panel.append(node('h3','適用中の設定 · '+live.sample_rate/1000+' kHz'),summary);
+        if(p)panel.append(node('small','遅延欄は出力別の設定値です。FIRの処理遅延は含みません。位相・群遅延の補正効果は未実測です。'));
+    }catch(e){
+        if(request!==playbackRequest)return;
+        const retry=node('button','再読込');
+        retry.onclick=()=>{playbackReportKey='';renderPlaybackReport(liveState);};
+        panel.replaceChildren(node('small','設定の読み込みに失敗しました。'),retry);
+    }
+}
 function renderHatFilterApplication(s){
+    renderPlaybackReport(s);
     const root=$('hat-filter-application-channels');root.replaceChildren();
     const mode=s?.filter_application?.mode;
     const registered=mode==='registered_individual'&&hatResultState?.saved?.id===s?.filter_application?.id;
@@ -78,7 +141,7 @@ function renderHatFilterApplication(s){
     badge.textContent=!s?.available?'DSP未接続':(labels[mode]||(s.applied_filters?.length?'構成照合未確認':'補正未適用'));
     badge.className='filter-state-badge '+(['provisional','registered_individual','candidate'].includes(mode)?'candidate':mode==='adopted'||mode==='protected'?'active':'pending');
     $('hat-filter-application-guide').textContent=!s?.available?'DSPの稼働状態を取得できません。':
-        (s.muted?'出力はミュート中。':'音声出力中。')+(mode==='provisional'?' 個別実測合格・合成応答未確認。試聴後は復元できます。':manual?' 3地点の測定から設計。補正後の再測定は未実施です。':registered?' 個別実測合格・合成応答未確認。常用起動設定に保存済み。':mode==='adopted'?' 起動設定に保存済み。':'');
+        (s.muted?'出力はミュート中。':'音声出力中。')+(mode==='provisional'?' 個別実測合格・合成応答未確認。試聴後は復元できます。':manual?' 手動登録した設定です。':registered?' 個別実測合格・合成応答未確認。常用起動設定に保存済み。':mode==='adopted'?' 起動設定に保存済み。':'');
     for(const row of s?.output_details||[]){
         if(row.muted)continue;
         const speaker=hatConfig?.outputs?.find(item=>item.physical_channel===row.physical_channel);
@@ -86,7 +149,7 @@ function renderHatFilterApplication(s){
         card.append(node('strong','OUT '+row.physical_channel),node('small',speaker?.name||row.id));
         const peq=row.peq?.length||0;
         const types=node('div');types.className='hat-filter-types';
-        for(const [text,enabled] of [['PEQ '+peq+'本',peq>0],['FIR '+(row.fir_taps||0)+'tap',Boolean(row.fir_taps)],['保護',true]]){
+        for(const [text,enabled] of [['PEQ '+peq+'本',peq>0],...(row.fir_taps?[['出力FIR '+row.fir_taps+'tap',true]]:[]),['保護',true]]){
             const tag=node('span',text);tag.className='filter-state-badge '+(enabled?'active':'pending');types.append(tag);
         }
         card.append(types);
@@ -1708,7 +1771,7 @@ function stageSummary(rows){
     }
     return root;
 }
-function hatResponseChart(rows, bounds){
+function hatResponseChart(rows, bounds, playback=false){
     const panel=node('div');panel.className='response-panel';
     const legend=node('div');legend.className='controls curve-legend';
     const select=node('select');select.setAttribute('aria-label','比較する測定経路');
@@ -1720,10 +1783,11 @@ function hatResponseChart(rows, bounds){
     });
     const routes=node('div');routes.className='controls';routes.append(select,compare);
     const canvas=node('canvas');canvas.width=850;canvas.height=280;
-    canvas.setAttribute('aria-label','補正前後の実測・ターゲット周波数応答');
+    canvas.setAttribute('aria-label',playback?'補正前の実測と適用中の予測周波数応答':'補正前後の実測・ターゲット周波数応答');
     const ctx=canvas.getContext('2d'),left=64,right=830,top=18,bottom=237;
     const [min,max]=bounds;
-    const x=f=>left+Math.log(f/20)/Math.log(20000/20)*(right-left);
+    let low=20,high=20000;
+    const x=f=>left+Math.log(f/low)/Math.log(high/low)*(right-left);
     const y=v=>bottom-(v-min)/(max-min)*(bottom-top);
     function draw(){
     ctx.clearRect(0,0,canvas.width,canvas.height);
@@ -1731,7 +1795,7 @@ function hatResponseChart(rows, bounds){
     ctx.fillStyle='#131d26';
     ctx.fillRect(left,top,right-left,bottom-top);
     ctx.font='12px system-ui';ctx.strokeStyle='#344452';ctx.fillStyle='#abb9c8';
-    for(const f of [20,50,100,200,500,1000,2000,5000,10000,20000]){
+    for(const f of (high===200?[30,40,50,60,80,100,120,150,200]:high===2000?[300,400,500,700,1000,1300,1600,2000]:[20,50,100,200,500,1000,2000,5000,10000,20000])){
         ctx.beginPath();ctx.moveTo(x(f),top);ctx.lineTo(x(f),bottom);ctx.stroke();
         ctx.textAlign='center';ctx.fillText(f>=1000?f/1000+'k':f,x(f),bottom+18);
     }
@@ -1745,8 +1809,8 @@ function hatResponseChart(rows, bounds){
         ctx.strokeStyle=color;ctx.lineWidth=2;ctx.setLineDash(dash);ctx.beginPath();
         values.forEach((v,i)=>{
             const f=row.frequency_hz[i];
-            if(!Number.isFinite(v)||!(f>=20&&f<=20000))return;
-            if(i&&Number.isFinite(values[i-1])&&row.frequency_hz[i-1]>=20&&f/row.frequency_hz[i-1]<=1.01)ctx.lineTo(x(f),y(v));
+            if(!Number.isFinite(v)||!(f>=low&&f<=high))return;
+            if(i&&Number.isFinite(values[i-1])&&row.frequency_hz[i-1]>=low&&f/row.frequency_hz[i-1]<=1.01)ctx.lineTo(x(f),y(v));
             else ctx.moveTo(x(f),y(v));
         });ctx.stroke();
     }
@@ -1761,15 +1825,26 @@ function hatResponseChart(rows, bounds){
             const row=rows[index], second=index!==select.value;
             for(const [values,name,color,dash] of [[row.before,'実測 A','#77bdff',[]],[row.predicted_after,'予測 B','#f6b25c',[5,5]],[row.after,'実測 B','#ff807b',[9,4]],[row.restored,'復元 A2','#6dd0d0',[3,5]],[row.target,'ターゲット','#ddd',[2,4]]]){
                 if(!values?.some(Number.isFinite))continue;
+                const display=playback?({'実測 A':'補正前・実測','予測 B':'適用中・予測','実測 B':'旧常用・実測'}[name]||name):name;
                 const label=node('label'),check=node('input');check.type='checkbox';check.checked=true;
+                if(playback&&name==='実測 B')check.checked=false;
                 check.onchange=draw;label.style.color=color;
-                label.append(check,node('span',(compare.value!==''?Number(index)+1+' · ':'')+name));legend.append(label);
+                label.append(check,node('span',(compare.value!==''?Number(index)+1+' · ':'')+display));legend.append(label);
                 series.push({row,values,color,dash:second?[2,3,8,3]:dash,check});
             }
         }
         draw();
     }
     select.onchange=compare.onchange=choose;
+    if(playback){
+        const zoom=node('select');zoom.setAttribute('aria-label','表示帯域');
+        for(const [name,range] of [['全域 · 20 Hz–20 kHz','20,20000'],['低域 · 30–200 Hz','30,200'],['中域 · 300 Hz–2 kHz','300,2000']])zoom.append(new Option(name,range));
+        zoom.onchange=()=>{[low,high]=zoom.value.split(',').map(Number);draw();};
+        routes.replaceChildren(zoom);
+        panel.append(node('h3','補正前後の周波数特性 · 運転席中央'),routes,canvas,legend,
+            node('small','補正前は保護と80 Hzクロスを残した実測。適用中は旧常用の実測に新旧フィルターの差を加えた予測です。各測定の基準を500 Hz〜2 kHzの中央値に合わせた相対dBで表示。欠測区間は非表示。'));
+        choose();return panel;
+    }
     panel.append(node('h3','周波数特性'),routes,canvas,legend,node('small','横軸は対数周波数、縦軸は相対レベル。重ねた経路は一点鎖線で表示します。欠測区間は線を切っています。'));
     choose();return panel;
 }
@@ -2039,7 +2114,7 @@ async function hatPoll(){
         const mode=state.booting?'DSP起動確認中':hatRunning?'測定中':hatPending?(provisional?(liveState?.muted?'暫定適用・ミュート':'暫定試聴中'):(liveState?.muted?'候補確認中・ミュート':'候補試聴中')):!liveState?.available?'DSP未接続':liveState.muted?'ミュート':musicPlaying?'音楽再生モード':'再生準備';
         $('hat-mode-status').textContent=mode;
         $('hat-mode-status').className='filter-state-badge '+(musicPlaying&&!hatRunning&&!hatPending?'active':'pending');
-        $('hat-mode-guide').textContent=state.booting?'保護フィルターと音量の復帰を確認しています。完了後に操作できます。':hatRunning?'専用測定経路でフィードバック補正を実行中です。':provisional?'個別合格フィルターを暫定適用済み。試聴、常用登録、復元が可能です。':hatPending?'測定結果を確認し、候補を試聴・採用するか、測定前の構成に復元してください。':savedReady&&state.saved.manual_design?'手動承認で起動設定に保存済み。3地点の仮想設計で、補正後の再測定は未実施です。':registeredIndividual?'個別実測済みフィルターを常用登録済み。合成応答の検証は未完了です。':savedReady?'採用済みフィルターで音楽再生できます。':hatProtectedPlayback?'測定前でも、承認済み出力の保護フィルターと出力上限を適用して再生できます。':state.protected_available?'設定と稼働中の入力源、DSPの状態を確認してください。':'出力の設定表から「再生保護」を承認してください。';
+        $('hat-mode-guide').textContent=state.booting?'保護フィルターと音量の復帰を確認しています。完了後に操作できます。':hatRunning?'専用測定経路でフィードバック補正を実行中です。':provisional?'個別合格フィルターを暫定適用済み。試聴、常用登録、復元が可能です。':hatPending?'測定結果を確認し、候補を試聴・採用するか、測定前の構成に復元してください。':savedReady&&state.saved.manual_design?'手動登録した設定を使用中です。補正後の予測と実測は区別して表示します。':registeredIndividual?'個別実測済みフィルターを常用登録済み。合成応答の検証は未完了です。':savedReady?'採用済みフィルターで音楽再生できます。':hatProtectedPlayback?'測定前でも、承認済み出力の保護フィルターと出力上限を適用して再生できます。':state.protected_available?'設定と稼働中の入力源、DSPの状態を確認してください。':'出力の設定表から「再生保護」を承認してください。';
         $('hat-down').disabled=$('hat-up').disabled=!ready||(!hatPlaybackId&&!protectedActive)||liveState?.muted!==false;
         $('hat-adopt').disabled=!pendingReady||provisional||busy||hatRunning||liveState?.muted!==true;
         $('hat-restore').disabled=!hatPending||busy||hatRunning;
