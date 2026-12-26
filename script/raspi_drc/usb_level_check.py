@@ -26,6 +26,32 @@ from .paths import CONFIG_DIR, RUNS_DIR
 FS = 48000
 
 
+def probe_match(obs, reference, length, trim=0):
+    corr=signal.fftconvolve(obs,reference[::-1],mode='valid')
+    # FFT roundoff in silent windows must never produce correlation > 1.
+    power=np.r_[0.,np.cumsum(np.square(obs,dtype=float))]
+    energy=power[len(reference):]-power[:-len(reference)]
+    denom=np.sqrt(np.maximum(energy,0.)*np.dot(reference,reference))
+    norm=np.divide(abs(corr),denom,out=np.zeros_like(denom),
+                   where=(energy>max(1e-30,power[-1]*1e-12)) & (denom>0))
+    np.minimum(norm,1.,out=norm)
+    match=int(np.argmax(norm))
+    post=norm[max(0,match-trim)+length+int(.15*FS):]
+    return match,float(norm[match]),float(np.max(post)) if len(post) else 1.
+
+
+def bass_identity(recording, ref, index, lo, hi):
+    """Secondary channel identity test only. Never edit the recording or its SNR."""
+    if not (lo<=40 and 140<=hi<=200):
+        return None
+    sos=signal.butter(4,[40,140],btype='bandpass',fs=FS,output='sos')
+    match,corr,bg=probe_match(signal.sosfiltfilt(sos,recording),
+                              signal.sosfiltfilt(sos,ref),len(ref))
+    return dict(band_hz=[40,140],correlation=corr,background_correlation=bg,
+                offset_delta_samples=match-index,
+                confirmed=bool(corr>=.12 and corr>=2*bg and abs(match-index)<=round(.002*FS)))
+
+
 def quiet_tail(recording, end, lo, hi):
     start=end+round(1.2*FS)
     width=FS//2
@@ -346,14 +372,9 @@ class UsbProbe:
             trim_start = max(0, int(FS*duration*np.log(500/lo)/ratio)-int(.03*FS))
             trim_end = min(len(ref), int(FS*duration*np.log(2000/lo)/ratio)+int(.12*FS))
             reference = reference[trim_start:trim_end]
-        corr = signal.fftconvolve(obs, reference[::-1], mode='valid')
-        energy = signal.fftconvolve(obs**2, np.ones(len(reference)), mode='valid')
-        norm = np.abs(corr)/np.sqrt(np.maximum(energy, 1e-30)*np.dot(reference, reference))
-        match = int(np.argmax(norm))
-        index = match-trim_start
-        correlation = float(norm[match])
-        post = norm[max(0,index)+len(ref)+int(.15*FS):]
-        background = float(np.max(post)) if len(post) else 1.
+        match,correlation,background=probe_match(obs,reference,len(ref),trim_start)
+        index=match-trim_start
+        identity=bass_identity(x[:,0],ref,index,lo,hi) if self.config.get('prefer_quiet_bass') else None
         noise = core.rms(obs[baseline_start:baseline_end])
         active = core.rms(obs[match:match+len(reference)])
         coherent_snr = float(core.db(active*correlation/max(noise, 1e-15)))
@@ -381,6 +402,11 @@ class UsbProbe:
                       matching_band_hz=matching_band, background_correlation=background,
                       offset_seconds=index/FS, baseline_start_seconds=baseline_start/FS,
                       response_confirmed=bool(valid_arrival and correlation >= .12 and correlation >= 2*background))
+        if identity is not None:
+            result['bass_identity']=identity
+            # Diagnostic only. A secondary peak cannot authorize playback or gain.
+            result['bass_match_review']=bool(valid_arrival and correlation>=.5 and coherent_snr>=6
+                and power_snr>=self.config['band_snr_target_db'] and identity['confirmed'])
         if (self.config.get('snr_mode') == 'engine_running' or self.config.get('allow_partial_band')) and result['response_confirmed']:
             ranges = core.short_band_snr(x[baseline_start:baseline_end,0],x[index:index+len(ref),0],lo,hi,
                                          self.config['band_snr_target_db'])

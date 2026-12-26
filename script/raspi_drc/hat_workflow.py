@@ -2513,6 +2513,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                         and bands[r['id']][1]/bands[r['id']][0]>=2.5 for r in rows),'位相診断帯域の不一致')
                 folder=destination/'initial-positions'/position
                 folder.mkdir(parents=True)
+                from .cabin_review import review_phase
                 report['diagnostic_only']=True
                 report['level_checks']=[]
                 require(options['reference_output'] in bands,'位相基準出力不正')
@@ -2525,9 +2526,11 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                 transition.restore(resume=False)
                 client.set_volume(original_volume)
                 report['feedback_transaction']['state']='restored'
+                report['phase_review']=review_phase(folder/'shared-reference',config,options)
                 report['complete']=True
                 atomic_json(destination/'report.json',report)
-                atomic_json(destination/'progress.json',dict(stage='位相診断収録終了・元の構成へ復元',position=position))
+                stage='位相診断終了・再測定対象あり・復元済み' if report['phase_review']['retry_targets'] else '位相診断収録終了・元の構成へ復元'
+                atomic_json(destination/'progress.json',dict(stage=stage,position=position))
                 return
             if all_modes and prior_virtual is not None:
                 report['initial_positions']=prior_virtual['initial_positions']
