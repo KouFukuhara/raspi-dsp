@@ -569,6 +569,11 @@ def door_phase_pair(pair, rows):
 
 
 def center_v2_pair(config, options, capture):
+    # Keep the pinned comparison capped even with full-scale playback.
+    config = deepcopy(config)
+    for row in config['outputs']:
+        if row.get('enabled') and not row.get('muted'):
+            row['cap_dbfs'] = min(row['cap_dbfs'], row['measurement_max_dbfs'])
     """Pinned, measurement-only low-frequency design. Never install as playback."""
     from .filters import validate_filters
     raw=(RUNS_DIR/'offline-driver-design-v2'/'candidate-v2.json').read_bytes()

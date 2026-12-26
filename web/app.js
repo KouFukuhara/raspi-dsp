@@ -68,6 +68,28 @@ function renderHatSummary(){
     $('hat-input-map').textContent='RCA入力L/R割当（設定） · '+(hatConfig.input_channels?.join(' / ')||'未設定');
     renderHatTopology();
 }
+let slotEntries=null, slotLoading=false, slotCheckedAt=0;
+function showActiveSlot(s){
+    const status=$('active-slot');
+    if(!status)return;
+    const app=s?.filter_application;
+    const active=s?.available&&s.state==='Running'&&app?.id&&s.configuration_hash;
+    const current=active&&Object.entries(slotEntries||{}).find(([,entry])=>
+        entry?.id===app.id&&entry.configuration_hash===s.configuration_hash);
+    let label=!s?.available?'DSP未接続':s.state!=='Running'?'DSP確認中':
+        !slotEntries?'スロット確認中':'スロット外の構成';
+    if(current)label='適用中　スロット '+current[0]+' · '+current[1].name;
+    if(s?.available&&s.muted)label+='　｜　ミュート中';
+    if(status.textContent!==label)status.textContent=label;
+    status.classList.toggle('matched',Boolean(current));
+    for(const button of $('hat-slots').querySelectorAll('button')){
+        const selected=Boolean(current&&current[0]===button.dataset.slot);
+        button.setAttribute('aria-pressed',String(selected));
+        const text=(selected?'✓ 適用中　':'')+button.dataset.caption;
+        if(button.textContent!==text)button.textContent=text;
+    }
+    if(!slotLoading&&Date.now()-slotCheckedAt>15000)refreshSlots();
+}
 let playbackReportKey='', playbackRequest=0;
 async function renderPlaybackReport(live){
     const panel=$('hat-playback-report');
@@ -131,6 +153,7 @@ async function renderPlaybackReport(live){
     }
 }
 function renderHatFilterApplication(s){
+    showActiveSlot(s);
     renderPlaybackReport(s);
     const root=$('hat-filter-application-channels');root.replaceChildren();
     const mode=s?.filter_application?.mode;
@@ -2292,23 +2315,27 @@ $('hat-design-load').onclick=()=>{
     $('hat-confirm').checked=false;
 };
 async function refreshSlots(){
+    slotLoading=true;slotCheckedAt=Date.now();
     try{
         const slots=await api('/api/hat/slots'), buttons=$('hat-slots'),select=$('hat-slot-select'),previous=select.value;
+        if(JSON.stringify(slotEntries)===JSON.stringify(slots))return;
+        slotEntries=slots;
         buttons.replaceChildren();select.replaceChildren();
         for(const [number,entry] of Object.entries(slots)){
             const button=node('button','スロット '+number+' · '+(entry?.name||'空き'));
-            button.dataset.empty=String(!entry);
+            button.dataset.empty=String(!entry);button.dataset.slot=number;button.dataset.caption=button.textContent;
             button.disabled=true;
             button.onclick=async()=>{
                 if(!entry||!confirm(entry.name+' をミュート状態で適用し、起動時の構成にしますか？'))return;
-                try{await api('/api/hat/slot-activate',{slot:Number(number),confirmed:true},30000);$('hat-slot-status').textContent='構成を適用しました。試聴・再生ボタンで再生できます。';}
+                try{await api('/api/hat/slot-activate',{slot:Number(number),confirmed:true},30000);await live();$('hat-slot-status').textContent='スロット '+number+' を適用しました。試聴・再生ボタンで再生できます。';}
                 catch(e){$('hat-slot-status').textContent=e.message;}
             };
             buttons.append(button);
             const option=node('option','スロット '+number);option.value=number;select.append(option);
         }
         if(previous)select.value=previous;
-    }catch(e){$('hat-slot-status').textContent=e.message;}
+    }catch(e){slotEntries=null;$('hat-slot-status').textContent=e.message;}
+    finally{slotCheckedAt=Date.now();slotLoading=false;showActiveSlot(liveState);}
 }
 $('hat-slot-save').onclick=async()=>{
     const id=displayedHatReport()?.id;

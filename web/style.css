@@ -218,3 +218,6 @@ header a{color:#abb9c8;font-size:13px;text-decoration:none}header a:hover{color:
 .console .exchange-grid h3 { margin-top: 0; }
 #exchange-dirac { margin-top: 12px; }
 #exchange-status,#exchange-limits { color: #e7d2a0; }
+#active-slot { padding: 13px 16px; font-size: 1.05rem; font-weight: 650; border-radius: 10px; background: #202e3d; color: #cbd6e1; }
+#active-slot.matched { color: #bcffe7; background: #103932; border-left: 5px solid #53deb8; }
+#hat-preset-slots #hat-slots button[aria-pressed="true"] { background: #14483d; color: #ceffef; border: 2px solid #56dcb6; opacity: 1; }
