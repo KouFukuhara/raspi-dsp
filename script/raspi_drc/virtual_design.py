@@ -138,7 +138,7 @@ def _fit_output(config, row, model, index, constraint, *, comparisons=None):
     return result
 
 
-def design(config, model, *, constraints=None):
+def design(config, model, *, constraints=None, independent=False, coherent=None):
     """Compare mode families on the same held-out repeat and fixed anchors."""
     if model.outputs != [r['id'] for r in output_plan(config)]:
         raise ValueError('設計モデルの出力割当不一致')
@@ -202,6 +202,12 @@ def design(config, model, *, constraints=None):
         chosen=min((kind for kind in ranked if modes[kind]['training_score_db']>=optimum-.05),
                    key=lambda kind:(modes[kind]['estimated_taps']+16*sum(len(x) for x in modes[kind]['filters'].values()),
                                     -modes[kind]['training_score_db']))
+    if independent:
+        from .four_branch import search
+        mode = search(config,model.outputs,model.positions,by_output,coherent or {})
+        modes['independent'] = mode
+        chosen = 'independent' if mode['training_eligible'] else None
+        ranked = [chosen] if chosen else []
     selected=chosen if chosen and modes[chosen]['eligible'] else None
     return dict(schema_version=1, predicted=True, measured=False, settings_hash=model.settings_hash,
         design_settings_hash=fingerprint(config),positions=model.positions,outputs=model.outputs,
@@ -253,15 +259,15 @@ def shared_constraints(config,model,report,constraints):
     return constraints,excitation
 
 
-def from_run(source, config, *, positions=None, settings_hash=None, constraints=None, destination=None, coherent_source=None, joint_study=False):
+def from_run(source, config, *, positions=None, settings_hash=None, constraints=None, destination=None, coherent_source=None, joint_study=False, independent=False):
     model=load_model(source,config,positions=positions,settings_hash=settings_hash)
     report=json.loads((Path(source)/'report.json').read_text())
     constraints,excitation=shared_constraints(config,model,report,constraints)
-    result=design(config,model,constraints=constraints)
+    coherent=validate_coherent_model(source if coherent_source is None else coherent_source,config,model.positions)
+    result=design(config,model,constraints=constraints,independent=independent,coherent=coherent)
     from .optimization import settings
     result['optimization_policy']=settings()
     result['excitation_compatibility']=excitation
-    coherent=validate_coherent_model(source if coherent_source is None else coherent_source,config,model.positions)
     if coherent:
         if any(value.get('independent_phase_verified') for value in coherent.values()):
             result['phase_reference']='verified_common_reference'
@@ -310,7 +316,7 @@ def from_run(source, config, *, positions=None, settings_hash=None, constraints=
     return result
 
 
-def residual_feedback(source, config, original_model_hash, observations, candidate, destination, *, constraints=None):
+def residual_feedback(source, config, original_model_hash, observations, candidate, destination, *, constraints=None, independent=False, coherent_source=None):
     """Update training-only model from measured B minus predicted B; keep A immutable."""
     model=load_model(source,config,settings_hash=original_model_hash)
     report=json.loads((Path(source)/'report.json').read_text())
@@ -355,7 +361,8 @@ def residual_feedback(source, config, original_model_hash, observations, candida
                             max_model_update_db=float(np.max(abs(update),initial=0.))))
     if not changes:
         return dict(selected=None,reason='品質確認済みの残差データなし',changes=[])
-    result=design(config,model,constraints=constraints)
+    coherent = validate_coherent_model(coherent_source or source,config,model.positions) if independent else None
+    result=design(config,model,constraints=constraints,independent=independent,coherent=coherent)
     selected=result.get('selected')
     if selected:
         mode=result['modes'][selected]

@@ -1589,6 +1589,10 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
     development=options.get('development')
     if 'development' in options:
         development_baseline.verify(config,options,destination)
+    independent = options.get('independent_outputs') is True
+    if independent:
+        from .four_branch import validate_request
+        validate_request(config,options)
     virtual_requested = options.get('virtual_design') is True
     measurement_only = options.get('measurement_only') is True
     input_eq_only = options.get('input_eq_only') is True
@@ -2597,7 +2601,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                             reuse_roots.append(shared)
                 ref_result=measure_virtual_reference(config,rows,confirmed_peaks,folder/'shared-reference',
                     client,transition,monitor,calibration,spend,progress,baseline_root=baseline_folder,reuse_roots=reuse_roots,reference_output=options.get('reference_output'),reference_band=options.get('reference_band'),target_bands=options.get('reference_target_bands'),
-                    group_phase_reference=input_eq_only or measurement_only,
+                    group_phase_reference=input_eq_only or measurement_only or independent,
                     retry_measurement=retry_measurement if development else None)
                 report.setdefault('virtual_references',{})[position]=ref_result
                 if prior_virtual and prior_virtual.get('options',{}).get('bass_outputs'):
@@ -2622,7 +2626,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                     if (ref_result.get('outputs') and 'reference' in ref_result and 'band_hz' in ref_result
                             and all(len(o['trials'])==config['measurement']['repeats'] and all(t.get('phase_bins',0)>0
                                 for t in o['trials']) for o in ref_result['outputs'])
-                            and (input_eq_only or measurement_only) and remaining>=extra_cost+future_signal+(0 if measurement_only else final_group_cost)
+                            and (input_eq_only or measurement_only or independent) and remaining>=extra_cost+future_signal+(0 if measurement_only else final_group_cost)
                             and wall_remaining()>=extra_wall+future_wall+(0 if measurement_only else final_group_wall)):
                         ref_result['independent_group_phase']=measure_group_reference_phase(config,rows,confirmed_peaks,
                             folder/'shared-reference',baseline_folder,ref_result['reference'],ref_result['band_hz'],
@@ -3076,14 +3080,15 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                 atomic_json(destination/'report.json', report)
             if virtual_requested:
                 transition.quiet_mute()
-                progress('仮想モデル構築・候補探索')
+                progress('4ch別のIIR・FIRと合成応答を探索' if independent else '仮想モデル構築・候補探索')
                 from .virtual_design import from_run
                 constraints=None
                 if optimizer_diagnostic_options is not None:
                     constraints={row['id']:np.isin(core.GRID,row.get('diagnostics',{}).get('A',{}).get('valid_frequency_hz',[]))
                                  for row in report['initial_outputs']}
                 prediction=from_run(model_source,config,positions=positions,settings_hash=settings_hash,
-                                    constraints=constraints,destination=destination/'virtual-design',coherent_source=coherent_source)
+                                    constraints=constraints,destination=destination/'virtual-design',coherent_source=coherent_source,
+                                    **({'independent':True} if independent else {}))
                 require(optimization_policy==search_settings(),'仮想設計中に探索条件が変更されました')
                 report['virtual_design']=prediction
                 atomic_json(destination/'virtual-run-summary.json',dict(created_date=date.today().isoformat(),outputs=len(rows)))
@@ -3240,6 +3245,9 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                 report['timing']=dict(accepted=False,reason='共通時間基準の独立検証が必要')
                 report['crossover']=dict(accepted=False,reason='共通位相品質が未検証のため既存設定を維持')
                 individual_pass(destination,report['outputs'],design_advanced=False,virtual_trial=candidate)
+                if independent:
+                    require(best==candidate['filters'] and firs==candidate['firs'],
+                            '4ch個別比較で不合格の補正があるため組み合わせを保留')
             else:
                 individual_pass(destination, report['outputs'])
             require(any(row['frequency_hz'] for row in report['outputs']), '補正設計に使用できる実測帯域がありません')
@@ -3344,7 +3352,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                         progress('実測残差による仮想モデル更新')
                         update=residual_feedback(model_source,config,settings_hash,report['outputs'],
                             dict(filters=designs[kind][0],firs=designs[kind][1]),destination/'virtual-feedback',
-                            constraints=constraints)
+                            constraints=constraints,**({'independent':True,'coherent_source':coherent_source} if independent else {}))
                         updated=update.get('selected')
                         next_candidate=update['modes'][updated] if updated else None
                         if (next_candidate is not None and (remaining<budget['signal_seconds'] or

@@ -1188,6 +1188,7 @@ function updatePurpose(){
     const purpose=$('hat-purpose').value, input=purpose==='input';
     const cross=$('hat-cross-mode');
     const development=purpose==='development',plan=hatOptions?.development;
+    const independent=purpose==='branches';
     if(!development&&beforeDevelopment){
         for(const [id,value] of Object.entries(beforeDevelopment))$(id).value=value;
         beforeDevelopment=null;
@@ -1201,7 +1202,8 @@ function updatePurpose(){
         setCrossFields(plan.fixed_crossover_trial);
     }
     $('hat-snr-mode').disabled=development||busy||hatRunning;
-    cross.disabled=development||busy||hatRunning||!hatOptions?.crossover;
+    if(independent)cross.value='fixed';
+    cross.disabled=independent||development||busy||hatRunning||!hatOptions?.crossover;
     if(purpose!=='auto'&&['auto','manual'].includes(cross.value))cross.value='off';
     for(const option of cross.options)if(['auto','manual'].includes(option.value))option.disabled=purpose!=='auto';
     if(input&&hatOptions?.positions?.length===3)$('hat-layout').value='multi';
@@ -1214,11 +1216,12 @@ function updatePurpose(){
     if(purpose!=='auto')$('hat-peq-manual').checked=$('hat-delay-manual').checked=false;
     $('hat-purpose-guide').textContent={
         auto:'基準 A → 設計・候補の実測 B → 復元基準 A2 → 採否判定。合格後に試聴と保存ができます。',
+        branches:'固定クロスで4出力を個別測定。各chでPEQ・FIR・併用・補正なしを選び、左右と全体を実測検証します。現在の入力EQを重ねず、新しい候補を設計します。',
         development:developmentSummary(plan),
         baseline:'基準 A と共通時間基準・合成応答を収録し、開始前の構成へ復元します。',
         input:'出力条件を固定し、左右の入力 EQ を共同設計します。各地点で L・R・同時の応答を検証します。'
     }[purpose];
-    $('hat-start').textContent={auto:'自動補正を開始',baseline:'基準 A を測定',development:'開発用の基準 A を測定',input:'入力 EQ の測定・検証を開始'}[purpose];
+    $('hat-start').textContent={auto:'自動補正を開始',branches:'4ch独立測定・設計を開始',baseline:'基準 A を測定',development:'開発用の基準 A を測定',input:'入力 EQ の測定・検証を開始'}[purpose];
     const specified=['manual','fixed'].includes(cross.value);
     for(const key of ['frequency','order','family'])$('hat-cross-'+key).parentElement.hidden=!specified;
     $('hat-cross-description').hidden=cross.value!=='auto';
@@ -1232,6 +1235,10 @@ for(const id of ['hat-purpose','hat-layout','hat-cross-mode','hat-input-reuse','
     $(id).addEventListener('change',()=>{
         $('hat-confirm').checked=false;
         updatePurpose();
+        if(id==='hat-purpose'&&$('hat-purpose').value==='branches'){
+            setCrossFields({frequency_hz:95,family:'linkwitz_riley',order:4});
+            updatePurpose();
+        }
         if(id==='hat-input-reuse'&&$('hat-input-reuse').checked)refreshOfflineSources();
         updateStartState();
     });
@@ -1297,6 +1304,11 @@ $('hat-start').onclick=async()=>{
         if(microphoneAngle!==null)options.microphone_orientation_deg=microphoneAngle;
         if($('hat-layout').value!=='multi'&&$('hat-layout').value!=='single')options.position=$('hat-layout').value;
         options.virtual_design=!$('hat-delay-manual').checked&&!$('hat-peq-manual').checked&&$('hat-cross-mode').value!=='manual';
+        if($('hat-purpose').value==='branches'){
+            options.independent_outputs=true;
+            options.timing=true;
+            options.diagnostic_optimization=true;
+        }
         if(development){options.development=hatOptions.development;options.diagnostic_optimization=true;}
         if(baseline){options.measurement_only=true;options.virtual_design=true;options.timing=true;options.crossover=false;options.electrical_diagnostics=false;}
         if($('hat-purpose').value==='input'){
@@ -1478,6 +1490,18 @@ function renderOfflinePrediction(report,container=$('hat-offline-results')){
         const row=node('tr');for(const text of [kind.toUpperCase(),Number(mode.score_db).toFixed(2)+' dB',mode.reason])row.append(node('td',text));table.append(row);
     }
     container.append(table);
+    const independent=report.modes?.independent;
+    if(independent){
+        const names={iir:'IIR',fir:'FIR',hybrid:'IIR + FIR',off:'補正なし'};
+        const summary=node('div');
+        summary.append(node('h3','4ch別の設計候補'));
+        for(const [id,kind] of Object.entries(independent.branch_modes)){
+            const taps=independent.firs[id]?.length||0;
+            summary.append(node('p',id+' · '+names[kind]+' · PEQ '+independent.filters[id].length+'本'+(taps?' · '+taps+' tap':'')));
+        }
+        summary.append(node('small','独立位相を確認できた合成経路 '+independent.verified_groups+' / '+independent.required_groups+'。予測は参考値です。採用には個別・合成の実測合格が必要です。'));
+        container.append(summary);
+    }
     renderOptimizationDetails(report,container);
     if(report.coherent_search){
         const alignment=report.coherent_search;
