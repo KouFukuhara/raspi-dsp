@@ -1170,8 +1170,17 @@ class Handler(BaseHTTPRequestHandler):
                             raise ValueError('電気診断条件の重複')
                         saved_electrical_diagnostics(config,raw_options['electrical_source_run'])
                         options['electrical_source_run']=raw_options['electrical_source_run']
+                    if raw_options.get('phase_diagnostic') is True:
+                        if not options.get('measurement_only') or raw_options.get('retry_from') is not None:
+                            raise ValueError('独立位相診断の条件不正')
+                        options['phase_diagnostic']=True
+                        if 'phase_targets' in raw_options:
+                            chosen=raw_options['phase_targets']
+                            if not isinstance(chosen,list) or not chosen or any(not isinstance(k,str) for k in chosen):
+                                raise ValueError('位相診断の対象不正')
+                            options['phase_targets']=chosen
                     if raw_options.get('reference_output') is not None:
-                        if not raw_options.get('measurement_only') or raw_options.get('retry_from') is None or raw_options['reference_output'] not in {r['id'] for r in active_outputs(config)}:
+                        if not raw_options.get('measurement_only') or (raw_options.get('retry_from') is None and not options.get('phase_diagnostic')) or raw_options['reference_output'] not in {r['id'] for r in active_outputs(config)}:
                             raise ValueError('固定基準出力の指定条件不正')
                         options['reference_output']=raw_options['reference_output']
                     if raw_options.get('reference_band') is not None:
@@ -1200,6 +1209,18 @@ class Handler(BaseHTTPRequestHandler):
                     if raw_options.get('retry_from') is not None:
                         from .hat_workflow import measurement_budget
                         options['retry_from'] = raw_options['retry_from']
+                        if 'common_cut_trial' in raw_options:
+                            if not isinstance(raw_options['common_cut_trial'],dict) or not raw_options['common_cut_trial']:
+                                raise ValueError('共通カット比較の指定不正')
+                            options['common_cut_trial']=raw_options['common_cut_trial']
+                        if 'polarity_trial_output' in raw_options:
+                            if not isinstance(raw_options['polarity_trial_output'],str) or not raw_options['polarity_trial_output']:
+                                raise ValueError('極性比較の対象不正')
+                            options['polarity_trial_output']=raw_options['polarity_trial_output']
+                        if 'bass_outputs' in raw_options:
+                            options['bass_outputs'] = raw_options['bass_outputs']
+                        if 'bass_groups' in raw_options:
+                            options['bass_groups'] = raw_options['bass_groups']
                         options['same_conditions_confirmed'] = raw_options.get('same_conditions_confirmed') is True
                         measurement_budget(config, options)
                     if raw_options.get('multipoint_budget') is not None:

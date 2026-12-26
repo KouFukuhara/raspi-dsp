@@ -26,6 +26,18 @@ from .paths import CONFIG_DIR, RUNS_DIR
 FS = 48000
 
 
+def quiet_tail(recording, end, lo, hi):
+    start=end+round(1.2*FS)
+    width=FS//2
+    blocks=(len(recording)-start)//width
+    if blocks<3:
+        return []
+    sos=signal.butter(4,[lo,hi],btype='bandpass',fs=FS,output='sos')
+    filtered=signal.sosfiltfilt(sos,recording)
+    return [float(core.db(core.rms(filtered[i:i+width])))
+            for i in range(start+(blocks-3)*width,start+blocks*width,width)]
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
@@ -240,6 +252,11 @@ class UsbProbe:
                 background = signal.sosfiltfilt(sos, base[:,0])
                 noise_blocks = [float(core.db(core.rms(background[a:b])))
                                 for a, b in ((0, FS//5), (FS//5, 2*FS//5))]
+                # Prefer a quieter start for a low-frequency probe when traffic passes.
+                # Keep the original deadline, stability and microphone checks.
+                if (self.config.get('prefer_quiet_bass') and max(noise_blocks)>-76
+                        and count<16):
+                    continue
                 if np.ptp(noise_blocks) <= self.config['level_search']['noise_tolerance_db']:
                     baseline_start = (count-5)*FS//10
                     baseline_end = baseline_start+2*FS//5
@@ -341,11 +358,25 @@ class UsbProbe:
         active = core.rms(obs[match:match+len(reference)])
         coherent_snr = float(core.db(active*correlation/max(noise, 1e-15)))
         valid_arrival = baseline_end/FS < index/FS < baseline_end/FS+1.5 and index+len(ref) <= len(wide)
-        power_snr = core.noise_subtracted_snr(core.rms(wide[baseline_start:baseline_end]),
-                                             core.rms(wide[index:index+len(ref)])) if valid_arrival else -300.
+        # Use the same measurement band as the full sweep. The wider
+        # correlation filter above is for arrival and response checks only.
+        power_snr = -300.
+        noise_delta = 0.
+        if valid_arrival:
+            end = index+len(ref)
+            after = None
+            if self.config.get('check_post_noise'):
+                after = x[end+round(1.2*FS):end+round(1.7*FS),0]
+                require(len(after)==FS//2, 'レベル試験の後暗騒音区間が不足')
+            noise, sweep_rms, noise_delta = core.sweep_rms(x[:,0], slice(index,end), [lo,hi],
+                                              slice(baseline_start,baseline_end), after)
+            power_snr = core.noise_subtracted_snr(noise, sweep_rms)
         result = dict(output_peak_dbfs=max(self.active_output_peaks(measured)), predicted_peak_dbfs=predicted_peak,
                       peak_dbfs=float(core.db(np.max(abs(x)))), noise_rms_dbfs=float(core.db(noise)),
-                      response_dbfs=float(core.db(active*correlation)), snr_db=min(power_snr, coherent_snr),
+                      response_dbfs=float(core.db(active*correlation)), snr_db=power_snr if 'snr_mode' in self.config else min(power_snr, coherent_snr),
+                      noise_changed=abs(noise_delta) > self.config['level_search']['noise_tolerance_db'],
+                      post_noise_delta_db=noise_delta,
+                      snr_band_hz=[lo,hi], post_noise_checked=bool(self.config.get('check_post_noise')),
                       power_snr_db=power_snr, coherent_snr_db=coherent_snr, correlation=correlation,
                       matching_band_hz=matching_band, background_correlation=background,
                       offset_seconds=index/FS, baseline_start_seconds=baseline_start/FS,
@@ -354,6 +385,9 @@ class UsbProbe:
             ranges = core.short_band_snr(x[baseline_start:baseline_end,0],x[index:index+len(ref),0],lo,hi,
                                          self.config['band_snr_target_db'])
             result.update(band_snr_ready=bool(ranges),band_snr_ranges_hz=ranges)
+        if valid_arrival and self.config.get('snr_mode')=='quiet':
+            # Use the already recorded tail after decay. Never replace the SNR noise floor.
+            result['quiet_tail_dbfs']=quiet_tail(x[:,0],end,lo,hi)
         atomic_json(stem.with_suffix('.json'), result)
         return result
 

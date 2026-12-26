@@ -608,6 +608,11 @@ class HatWorkflowTest(unittest.TestCase):
                 options=dict(layout='single',position='driver_left',fir=True,timing=True,
                              compare_filters=True,virtual_design=True,measurement_only=True))
             report=hat_profile.read(destination/'report.json')
+            baseline = destination/'initial-positions'/'driver_left'/'ch1'
+            route = hat_profile.read(baseline/'A-configuration.json')
+            self.assertEqual([x['parameters']['gain'] for x in route['filters'].values() if x['type']=='Gain'], [0.])
+            self.assertLessEqual(hat_profile.read(baseline/'level.json')['final_state']['output_peak_dbfs'],
+                                 self.config['outputs'][0]['measurement_max_dbfs'])
             self.assertEqual(report['positions'],['driver_left'])
             self.assertTrue(report['complete'])
             self.assertTrue(report['measurement_only'])
@@ -1135,6 +1140,33 @@ class HatWorkflowTest(unittest.TestCase):
                 self.assertLessEqual(probe.predicted_peak(waveform), details['cap_dbfs']-3+1e-8)
             self.assertEqual([f['parameters']['gain'] for f in routes[0]['filters'].values() if f['type']=='Gain'],
                              [f['parameters']['gain'] for f in routes[1]['filters'].values() if f['type']=='Gain'])
+
+    def test_adaptive_baseline_preserves_route_and_output_cap(self):
+        from script.raspi_drc import combined
+        rows = hat.output_plan(self.config)
+        weights = combined.groups(rows, ['all'])[0][1]
+        pair = combined.matched_playback(self.config, self.hw['playback_device'],
+            self.hw['playback_device'], {row['id']: [] for row in rows})
+        peaks = {row['id']: -45 for row in rows}
+        routes, info = combined.measurement_pair(self.config, pair[:1], weights, rows, peaks,
+            use_sweep_peak=True, adaptive_stimulus=True)
+        route = routes[0]
+        check_configuration(route)
+        self.assertEqual(info['attenuation_db'], 0.)
+        self.assertLessEqual(info['cap_dbfs'], min(row['measurement_max_dbfs'] for row in rows))
+        for filt in route['filters'].values():
+            if filt['type']=='Gain':
+                self.assertEqual(filt['parameters']['gain'], 0.)
+            if filt['type']=='Limiter':
+                self.assertEqual(filt['parameters']['clip_limit'], info['cap_dbfs'])
+        settings = dict(output_limit_dbfs=info['cap_dbfs'], measurement_hz=info['measurement_hz'],
+                        signal_seconds=self.hw['signal_seconds'], duration_s=self.config['measurement']['duration_s'])
+        client = FakeCamilla(route)
+        client.set_volume(0)
+        probe = hat.HatProbe(settings, rows, Path('.'), client, lambda: None)
+        maximum = probe.max_input()
+        sweep = hat.core.make_signal(*info['measurement_hz'], settings['duration_s'], maximum)[0]
+        self.assertLessEqual(probe.predicted_peak(sweep), info['cap_dbfs']-3+1e-6)
 
     def test_combined_sweep_peak_uses_available_level_without_raising_cap(self):
         from script.raspi_drc import combined

@@ -772,6 +772,112 @@ class RaspiDrcTest(unittest.TestCase):
         for waveform in waveforms:
             self.assertLessEqual(probe.predicted_peak(probe.guard(waveform)), probe.cap-3+1e-5)
 
+    def test_level_search_requires_broadband_target_before_fallback(self):
+        from script.raspi_drc.level_search import search_level, measurement_limits
+        limits = dict(measurement_limits(self.config, []), step_db=5)
+        calls, states = [], []
+        def probe(level):
+            calls.append(level)
+            return dict(output_peak_dbfs=level, peak_dbfs=level-2, response_dbfs=level-24,
+                        noise_rms_dbfs=-78, response_confirmed=True, band_snr_ready=True,
+                        snr_db=9.29+level+45)
+        def select(maximum, engine=False):
+            calls.clear()
+            return search_level(probe,-45,maximum,-5,18,limits,.45,states.append,
+                                allow_band_snr=engine, fallback_snr_db=14)
+        self.assertEqual(select(-20),-35)
+        self.assertEqual(calls,[-45,-40,-35])
+        self.assertTrue(states[-1]['target_met'])
+        self.assertEqual(select(-40),-40)
+        self.assertFalse(states[-1]['target_met'])
+        with self.assertRaisesRegex(ValueError,'SNR不足'):
+            select(-41)
+        self.assertEqual(select(-41,True),-41)
+        self.assertEqual(calls,[-45,-41])
+
+    def test_level_search_respects_remaining_mic_margin(self):
+        from script.raspi_drc.level_search import search_level
+        levels=[]
+        def probe(level):
+            levels.append(level)
+            return dict(output_peak_dbfs=level, peak_dbfs=level+32, response_dbfs=level-24,
+                        noise_rms_dbfs=-78, response_confirmed=True, snr_db=6.)
+        limits=dict(self.config['measurement']['level_search'],step_db=5,mic_peak_max_dbfs=-6)
+        with self.assertRaisesRegex(ValueError,'SNR不足'):
+            search_level(probe,-40,-10,-5,18,limits,.45)
+        self.assertEqual(len(levels),2)
+        self.assertAlmostEqual(levels[-1],-38.1)
+
+    def test_probe_snr_uses_measurement_band_and_worse_background(self):
+        from script.raspi_drc.numerics import core
+        t = np.arange(core.FS*2)/core.FS
+        x = .001*np.sin(2*np.pi*80*t) + .1*np.sin(2*np.pi*3000*t)*np.hanning(len(t))
+        x[core.FS:] += .01*np.sin(2*np.pi*80*t[core.FS:])
+        before, active = slice(0,core.FS//2), slice(core.FS,2*core.FS)
+        post = .002*np.sin(2*np.pi*80*t[before])
+        noise, signal, change = core.sweep_rms(x,active,[30,160],before,post)
+        self.assertAlmostEqual(change,6.02,delta=.2)
+        self.assertAlmostEqual(core.noise_subtracted_snr(noise,signal),14.66,delta=.6)
+
+    def test_level_search_does_not_raise_with_unstable_post_noise(self):
+        from script.raspi_drc.level_search import search_level
+        calls=[]
+        def probe(level):
+            calls.append(level)
+            return dict(output_peak_dbfs=level,peak_dbfs=-24,response_dbfs=-34,noise_rms_dbfs=-80,
+                        snr_db=8,band_snr_ready=True,response_confirmed=True,noise_changed=True)
+        with self.assertRaisesRegex(ValueError,'暗騒音'):
+            search_level(probe,-45,-10,-5,18,self.config['measurement']['level_search'],.45,
+                         allow_noise_recheck=True,fallback_snr_db=14)
+        self.assertEqual(calls,[-45,-45])
+
+    def test_bass_comparison_missing_and_drift(self):
+        from script.raspi_drc.hat_workflow import trial_coverage
+        from script.raspi_drc.numerics.core import GRID
+        opts=dict(fixed_crossover_plan=dict(trials=[dict(frequency_hz=80)],evaluation_octaves=.25))
+        states=[(np.zeros_like(GRID),np.ones_like(GRID,dtype=bool),np.zeros_like(GRID),[]) for _ in range(3)]
+        self.assertTrue(trial_coverage(states,self.config,opts)['complete'])
+        i=np.argmin(abs(GRID-80))
+        states[1][1][i]=False
+        self.assertFalse(trial_coverage(states,self.config,opts)['complete'])
+        states[1][1][i]=True
+        states[2][0][:]=2
+        self.assertFalse(trial_coverage(states,self.config,opts)['complete'])
+
+    def test_bass_span_and_smoothing_margin(self):
+        from script.raspi_drc.baseline_retry import bass_span, band_deficit
+        from script.raspi_drc.numerics import core
+        plan = dict(trials=[dict(frequency_hz=80)], evaluation_octaves=.25)
+        lo, hi = bass_span(dict(fixed_crossover_plan=plan))
+        self.assertAlmostEqual(lo, 67.27, places=2)
+        self.assertAlmostEqual(hi, 95.14, places=2)
+        band = (core.GRID >= lo) & (core.GRID <= hi)
+        snr = np.full(len(core.GRID), 25.)
+        self.assertEqual(band_deficit(snr, band, 20), 0)
+        snr[np.flatnonzero(band)[0]-1] = 17
+        self.assertAlmostEqual(band_deficit(snr, band, 20), 3)
+        snr[band] = 5
+        self.assertEqual(band_deficit(snr, band, 20), 10)
+
+    def test_bass_goal_requires_extra_gain_within_cap(self):
+        from script.raspi_drc.level_search import search_level
+        calls=[]
+        states=[]
+        def probe(level):
+            calls.append(level)
+            return dict(output_peak_dbfs=level,peak_dbfs=level-8,response_dbfs=level-20,
+                        noise_rms_dbfs=-80,snr_db=20.,response_confirmed=True)
+        def run(cap):
+            return search_level(probe,-47,cap,-17,18,dict(self.config['measurement']['level_search'],
+                step_db=5,max_signal_seconds=5),1,states.append,input_goal_dbfs=-36.2,fallback_snr_db=14)
+        self.assertEqual(run(-22),-36.2)
+        self.assertEqual(calls,[-47,-42,-37,-36.2])
+        self.assertTrue(states[-1]['target_met'])
+        calls.clear()
+        self.assertEqual(run(-40),-40)
+        self.assertEqual(calls,[-47,-42,-40])
+        self.assertFalse(states[-1]['target_met'])
+
     def test_level_search_stops_when_unsafe(self):
         from script.raspi_drc.level_search import search_level
         limits = dict(self.config['measurement']['level_search'], step_db=1)
@@ -799,6 +905,56 @@ class RaspiDrcTest(unittest.TestCase):
                     search_level(probe, -40, -30, -30, 25, limits, .45)
                 self.assertEqual(len(levels), expected)
 
+    def test_cabin_noise_requires_reliable_signal_and_stable_tail(self):
+        from script.raspi_drc.level_search import search_level
+        for tail,changes in [([-80,-78,-79],{}),([-80,-78,-79],dict(snr_db=12)),
+                             ([-80,-78,-79],dict(noise_changed=True)),
+                             ([-80,-65,-79],{}),([-80,-78,-79],dict(response_confirmed=False)),
+                             ([-80,-78,-79],dict(peak_dbfs=0))]:
+            calls=[]
+            def probe(level):
+                calls.append(level)
+                row=dict(output_peak_dbfs=level,peak_dbfs=-30,response_dbfs=level-15,
+                         response_confirmed=True,noise_rms_dbfs=-80,snr_db=10)
+                if len(calls)>1:
+                    row.update(noise_rms_dbfs=-69.8,snr_db=22,quiet_tail_dbfs=tail)
+                    row.update(changes)
+                return row
+            limits=dict(self.config['measurement']['level_search'],max_attempts=2,step_db=5)
+            def run():
+                return search_level(probe,-40,-30,-5,18,limits,1,cabin_noise=True,allow_noise_recheck=True)
+            if changes or max(tail)-min(tail)>3:
+                with self.assertRaises(ValueError):run()
+            else:
+                self.assertEqual(run(),-35)
+            self.assertEqual(calls,[-40,-35])
+
+    def test_level_search_transient_tail_no_extra_gain(self):
+        from script.raspi_drc.level_search import search_level
+        from script.raspi_drc.usb_level_check import quiet_tail
+        self.assertEqual(quiet_tail(np.zeros(48000),0,30,160),[])
+        limits=dict(self.config['measurement']['level_search'],step_db=5,max_signal_seconds=5)
+        for change in ({},dict(quiet_tail_dbfs=[-80,-70,-80]),dict(noise_changed=True),
+                       dict(snr_db=16),dict(quiet_tail_dbfs=[]),dict(quiet_tail_dbfs=[-75]*3),
+                       dict(peak_dbfs=0),dict(response_confirmed=False)):
+            calls=[]
+            def probe(level):
+                calls.append(level)
+                r=dict(output_peak_dbfs=level,peak_dbfs=-40,response_dbfs=level-20,
+                       noise_rms_dbfs=-79,snr_db=10,response_confirmed=True)
+                if len(calls)==5:
+                    r.update(noise_rms_dbfs=-75,snr_db=18.1,quiet_tail_dbfs=[-80,-79,-80])
+                    r.update(change)
+                return r
+            def run():
+                return search_level(probe,-62,-30,-5,18,limits,1,allow_noise_recheck=True,
+                                    input_goal_dbfs=-36,fallback_snr_db=14)
+            if change:
+                with self.assertRaises(ValueError):run()
+            else:
+                self.assertEqual(run(),-42)
+            self.assertEqual(calls,[-62,-57,-52,-47,-42])
+
     def test_level_search_rechecks_noise_at_same_level(self):
         from script.raspi_drc.level_search import search_level
         limits = dict(self.config['measurement']['level_search'], step_db=5)
@@ -817,6 +973,18 @@ class RaspiDrcTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'暗騒音'):
                     search_level(probe,-40,-20,-5,28,limits,1,allow_noise_recheck=True)
             self.assertEqual(levels,[-40,-35,-35])
+
+    def test_noise_recheck_is_per_distinct_level_and_budgeted(self):
+        from script.raspi_drc.level_search import search_level
+        limits=dict(self.config['measurement']['level_search'],step_db=5,max_signal_seconds=5)
+        calls=[]
+        def probe(level):
+            noise = [-78.23,-74.64,-75.35,-78.91,-78.5][len(calls)]
+            calls.append(level)
+            return dict(output_peak_dbfs=level,peak_dbfs=level-5,response_dbfs=level-20,
+                        noise_rms_dbfs=noise,snr_db=19 if len(calls)==5 else 10,response_confirmed=True)
+        self.assertEqual(search_level(probe,-60,-20,-5,18,limits,1,allow_noise_recheck=True),-50)
+        self.assertEqual(calls,[-60,-55,-55,-50,-50])
 
     def test_level_search_stops_at_approved_limit(self):
         from script.raspi_drc.level_search import search_level

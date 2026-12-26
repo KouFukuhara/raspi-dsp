@@ -92,7 +92,7 @@ def unity_playback(candidate, manifest):
 
 
 def measurement_pair(config, playback_pair, weights, rows, confirmed_peaks, *, use_sweep_peak=False,
-                     use_approved_cap=False, group_name=None):
+                     use_approved_cap=False, group_name=None, adaptive_stimulus=False):
     """Measure the matched normal paths through a dedicated protected mono input.
 
     The group cap accounts for the number of simultaneous outputs. Individual
@@ -132,6 +132,8 @@ def measurement_pair(config, playback_pair, weights, rows, confirmed_peaks, *, u
                      core.make_signal(lo, hi, config['measurement']['duration_s'], 0)[0]]
     from .measurement_model import electrical_response, compare_electrical_paths, _filter_response
     playback_pair = match_playback_paths(playback_pair)
+    if adaptive_stimulus:
+        require(len(playback_pair)==1 and waveforms, '合成基準Aには既知の単一測定経路が必要です')
     routes = []
     bounds = []
     path_records = []
@@ -176,6 +178,11 @@ def measurement_pair(config, playback_pair, weights, rows, confirmed_peaks, *, u
                 input_norm=abs(coefficient)
             step = output_step(route,index)
             gain = route['filters'][step['names'][0]]['parameters']['gain']
+            if adaptive_stimulus:
+                require(np.isfinite(gain) and gain <= 0., '合成測定ゲイン不正')
+                start_offset = gain
+                route['filters'][step['names'][0]]['parameters']['gain'] = 0.
+                gain = 0.
             limiter = route['filters'][step['names'][-1]]
             require(limiter['type'] == 'Limiter', '最終リミッター構成不正')
             limiter['parameters']['clip_limit'] = cap
@@ -237,6 +244,8 @@ def measurement_pair(config, playback_pair, weights, rows, confirmed_peaks, *, u
                 comparison=compare_electrical_paths(electrical_response(comparison_route,index+1,input_channel=1),
                                                     expected*guard_response)
             else:
+                if adaptive_stimulus:
+                    expected_stage = expected_stage / (10**(start_offset/20))
                 comparison = compare_electrical_paths(electrical_response(route,index+1,input_channel=1),
                                                      expected_stage*coefficient*guard_response)
             require(comparison['accepted'], '合成測定と通常再生の電気応答不一致')
@@ -254,6 +263,13 @@ def measurement_pair(config, playback_pair, weights, rows, confirmed_peaks, *, u
     # A/B/A2 use the same gain and keep 3 dB below the unchanged hard cap.
     # A tiny reserve covers rounding in the independently predicted peak.
     attenuation = float(min(0., cap-3-max(bounds)-(0.05 if waveforms else 0.)))
+    if adaptive_stimulus:
+        # Full-scale peaks are bounds, not permitted stimulus levels.
+        # HatProbe also checks each actual waveform before unmuting.
+        previous_start = start_offset + attenuation + initial - cap
+        attenuation = 0.
+        path_records[0]['adaptive_stimulus'] = True
+        path_records[0]['initial_input_ceiling_dbfs'] = previous_start
     for route in routes:
         for row in active:
             step=output_step(route,row['physical_channel']-1)

@@ -154,7 +154,9 @@ def confirm_level(probe,row,config,spend,progress):
         if event['state']=='testing': spend(hw['signal_seconds'])
         progress('診断レベル試験',output=row['id'],level=event)
     return search_level(probe.probe,initial,maximum,probe.cap,limits.get('target_snr_db',config['quality']['snr_db']),
-                       limits,hw['signal_seconds'],status,allow_band_snr=True)
+                       limits,hw['signal_seconds'],status,
+                       allow_band_snr=config['quality']['snr_mode']=='engine_running',
+                       fallback_snr_db=config['quality']['snr_db'])
 
 
 def _probe_marker(probe):

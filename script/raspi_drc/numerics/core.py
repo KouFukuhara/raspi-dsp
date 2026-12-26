@@ -84,6 +84,15 @@ def noise_subtracted_snr(noise_rms, active_rms):
     return float(10*np.log10(max(ratio**2-1,1e-30)))
 
 
+def sweep_rms(signal, active, band_hz, baseline, after=None):
+    """Use identical band limits and noise subtraction for probes and full sweeps."""
+    sos = butter(4, band_hz, btype='bandpass', fs=FS, output='sos')
+    filtered = sosfiltfilt(sos, signal)
+    before = rms(filtered[baseline])
+    post = rms(sosfiltfilt(sos, after)) if after is not None else before
+    return max(before, post), rms(filtered[active]), float(db(post)-db(before))
+
+
 def short_band_snr(noise, active, lo, hi, threshold):
     """Use only original recording energy; require a continuous 1/6-octave span."""
     n=next_fast_len(max(len(noise),len(active))*2)
@@ -196,11 +205,9 @@ def analyze(x,y,marker,p1,p2,lo,hi,duration,cal,q,*, timing=None, alignment=None
         # Only the SNR diagnostic uses the requested measurement bandwidth.
         # Response calculation and per-band noise estimation still use the original recording.
         info['wideband_snr_db'] = noise_subtracted_snr(noise_rms, active_rms)
-        diagnostic = sosfiltfilt(butter(4, q['snr_band_hz'], btype='bandpass', fs=FS, output='sos'), yy)
-        noise_rms = rms(diagnostic[:FS//2])
-        if q.get('check_post_noise'):
-            noise_rms=max(noise_rms,rms(sosfiltfilt(butter(4,q['snr_band_hz'],btype='bandpass',fs=FS,output='sos'),after)))
-        active_rms = rms(diagnostic[round(1.3*FS):round((duration+.8)*FS)])
+        noise_rms, active_rms, _ = sweep_rms(
+            yy, slice(round(1.3*FS), round((duration+.8)*FS)), q['snr_band_hz'],
+            slice(0, FS//2), after if q.get('check_post_noise') else None)
         info['snr_band_hz'] = q['snr_band_hz']
     # Remove the estimated noise power, as in the per-band quality check.
     snr = noise_subtracted_snr(noise_rms,active_rms)
@@ -241,7 +248,7 @@ def analyze(x,y,marker,p1,p2,lo,hi,duration,cal,q,*, timing=None, alignment=None
     mag=np.interp(GRID,f,db(H))-np.interp(np.log(GRID),np.log(cf),cg)
     mag=gaussian_filter1d(mag,120/6/2.355,mode='nearest')
     # Exclude bins near unreliable bands to avoid smoothing invalid response into fit.
-    valid &= gaussian_filter1d(valid.astype(float),120/6/2.355,mode='nearest')>.98
+    valid = smoothed_valid(valid)
     info['band_coverage']=dict(grid_bins=len(GRID),swept_bins=swept_bins,
                               calibrated_bins=calibrated_bins,snr_bins=snr_bins,
                               smoothed_valid_bins=int(np.count_nonzero(valid)),
@@ -331,3 +338,7 @@ def fit_peq(err,band,s):
         if best is None: break
         _,f,q,g,total=best; filters.append(dict(type='PK',frequency_hz=f,q=q,gain_db=g))
     return filters,total
+
+
+def smoothed_valid(valid):
+    return valid & (gaussian_filter1d(valid.astype(float),120/6/2.355,mode='nearest')>.98)

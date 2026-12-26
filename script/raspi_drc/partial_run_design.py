@@ -67,6 +67,10 @@ def check_route(folder, config, row):
     channel = row['physical_channel']
     gain = next(f['parameters']['gain'] for f in route['filters'].values() if f['type'] == 'Gain')
     ceiling = expected_manifest['outputs'][channel-1]['headroom_gain_db']
+    if manifest.get('adaptive_stimulus') is True:
+        if gain != 0. or not np.isclose(manifest.get('initial_input_offset_db', np.nan), ceiling-3, rtol=0, atol=1e-8):
+            raise ValueError('基準Aの自動レベル設定不一致')
+        ceiling = 0.
     if not np.isfinite(gain) or gain > ceiling + 1e-8:
         raise ValueError('基準Aの出力余裕が不足')
     for filt in expected['filters'].values():
