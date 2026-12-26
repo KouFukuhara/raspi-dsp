@@ -1174,6 +1174,8 @@ class Handler(BaseHTTPRequestHandler):
                         if not options.get('measurement_only') or raw_options.get('retry_from') is not None:
                             raise ValueError('独立位相診断の条件不正')
                         options['phase_diagnostic']=True
+                        if raw_options.get('center_v2') is True:
+                            options['center_v2']=True
                         if 'phase_targets' in raw_options:
                             chosen=raw_options['phase_targets']
                             if not isinstance(chosen,list) or not chosen or any(not isinstance(k,str) for k in chosen):

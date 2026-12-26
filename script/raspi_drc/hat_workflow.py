@@ -512,10 +512,37 @@ def polarity_pair(route, rows, output):
     return [route,trial]
 
 
+def center_v2_pair(config, options, capture):
+    """Pinned, measurement-only low-frequency design. Never install as playback."""
+    from .filters import validate_filters
+    raw=(RUNS_DIR/'offline-driver-design-v2'/'candidate-v2.json').read_bytes()
+    require(hashlib.sha256(raw).hexdigest()=='8d658578211b58214aead9510bde742c932382100a1b508ed00d1ea948872962',
+            '中央比較候補の変更')
+    v=json.loads(raw)['options']
+    plan=options['fixed_crossover_plan']
+    rows=output_plan(config)
+    require(options.get('position')=='driver_center' and options.get('microphone_orientation_deg')==90
+            and not options.get('phase_door_reserve_step') and not options.get('phase_targets')
+            and config['sample_rate']==48000 and plan['high_outputs']==['out1','out2']
+            and plan['low_outputs']==['out3','out4']
+            and plan['trials']==[dict(v['crossover_trial'],frequency_hz=80)]
+            and [r['id'] for r in rows]==list(v['manual_delays'])
+            and all(r['measurement_max_dbfs']<=-5 and r['cap_dbfs']<=-5 and r.get('polarity',1)==1
+                    and r['protection_hz']==([33,20000] if r['id'] in plan['high_outputs'] else [30,160])
+                    and r['measurement_hz']==r['protection_hz'] for r in rows)
+            and 'all' in config['hat_workflow']['combined_measurement_groups']
+            and max(v['manual_delays'].values())<=48*config['hat_workflow']['advanced']['timing_max_ms'],
+            '中央比較の出力・保護条件不一致')
+    filters={k:validate_filters(config,k,x) for k,x in v['manual_filters'].items()}
+    candidate=crossover.candidate_config(config,v['crossover_trial'],plan)
+    return combined.matched_playback(config,capture,config['hat_workflow']['playback_device'],
+            filters,delays=v['manual_delays'],candidate_config=candidate)
+
+
 def measure_combined(config, rows, playback_pair, best, confirmed_peaks, destination,
                      client, transition, monitor, calibration, spend, progress, record, firs=None, delays=None,
                      paths=None, captured_groups=None, retry_measurement=None, resume_groups=None, crossover_changed=False,
-                     candidate_captures=None, baseline_only=False, group_diagnostics=None, limit_to_confirmed=False, adaptive_stimulus=False, bass_goal=None, comparison_trial=None):
+                     candidate_captures=None, baseline_only=False, group_diagnostics=None, limit_to_confirmed=False, adaptive_stimulus=False, bass_goal=None, comparison_trial=None, center_v2=False):
     hw = config['hat_workflow']
     result = []
     duration = config['measurement']['duration_s']
@@ -531,9 +558,18 @@ def measure_combined(config, rows, playback_pair, best, confirmed_peaks, destina
         level_snr_target = limits.get('target_snr_db',config['quality']['snr_db'])
         group_dir = destination/('combined-'+name)
         group_dir.mkdir()
-        routes, details = combined.measurement_pair(config, playback_pair, weights, rows, confirmed_peaks,
+        routes, details = combined.measurement_pair(config, playback_pair[:1] if center_v2 else playback_pair, weights, rows, confirmed_peaks,
                                                    use_sweep_peak=True, use_approved_cap=not limit_to_confirmed, group_name=name,
                                                    adaptive_stimulus=adaptive_stimulus)
+        if center_v2:
+            require(name=='all' and adaptive_stimulus and len(routes)==1 and len(playback_pair)==2
+                    and len(selected)==4 and repeats==2 and captured_groups is not None,'中央比較経路不正')
+            alternative, other=combined.measurement_pair(config,playback_pair[1:],weights,rows,confirmed_peaks,
+                use_sweep_peak=True,use_approved_cap=True,group_name=name,adaptive_stimulus=True)
+            require(len(alternative)==1 and all(details[k]==other[k] for k in details if k!='path_records'),
+                    '比較保護条件不一致')
+            routes.extend(alternative)
+            details['path_records'].extend(other['path_records'])
         if comparison_trial:
             output, source, cut = comparison_trial
             require(adaptive_stimulus and not baseline_only and len(routes)==1 and captured_groups is not None
@@ -592,6 +628,12 @@ def measure_combined(config, rows, playback_pair, best, confirmed_peaks, destina
                 initial = min(maximum, maximum + details['initial_dbfs']-details['cap_dbfs'])
                 if adaptive_stimulus:
                     initial = min(initial, details['path_records'][0]['initial_input_ceiling_dbfs'])
+                if center_v2:
+                    maximum=min(maximum,-36.2)
+                    # Four 5 dB steps fit the five-second group budget. Keep
+                    # the normal probe ceiling and start below the prior -47 dBFS test.
+                    initial=min(-56.2,maximum-limits['step_db'],
+                                probe.max_input()+details['initial_dbfs']-details['cap_dbfs'])
                 if comparison_trial:
                     maximum=min(maximum,previous)
                     # Same confirmed route and stimulus as the bass supplement.
@@ -614,7 +656,7 @@ def measure_combined(config, rows, playback_pair, best, confirmed_peaks, destina
                 try:
                     level = search_level(probe.probe, initial, maximum, probe.cap, level_snr_target,
                                          limits, hw['signal_seconds'], level_progress,
-                                         input_goal_dbfs=bass_goal['input_goal_dbfs'] if bass_goal else (maximum if comparison_trial else None),
+                                         input_goal_dbfs=bass_goal['input_goal_dbfs'] if bass_goal else (maximum if comparison_trial or center_v2 else None),
                                          allow_band_snr=config['quality']['snr_mode']=='engine_running',
                                          fallback_snr_db=config['quality']['snr_db'],
                                          allow_noise_recheck=limits.get('allow_noise_recheck', True))
@@ -2061,7 +2103,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                         measure('A',[])
                         output_results.append(dict(id=output,level_only=True,peak_dbfs=confirmed_peaks[output]))
                         atomic_json(destination/'report.json',report)
-                        if output not in targets:
+                        if options.get('center_v2') or output not in targets:
                             continue
                         ref=options['reference_output']
                         selected=[r for r in rows if r['id'] in (ref,output)]
@@ -2531,7 +2573,24 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                 rows=[r for r in rows if r['id'] in targets or r['id']==options['reference_output']]
                 rows=sorted(rows,key=lambda r:(r['id']!=options['reference_output'],
                     r['id'] not in options['fixed_crossover_plan']['low_outputs']))
+                if options.get('center_v2'):
+                    pair=center_v2_pair(config,options,expected_capture)
                 individual_pass(folder,report['level_checks'],baseline_only=True)
+                if options.get('center_v2'):
+                    groups={}
+                    measure_combined(config,rows,pair,{},confirmed_peaks,folder,client,transition,monitor,
+                        calibration,spend,progress,lambda _:None,paths=combined.groups(rows,['all']),
+                        captured_groups=groups,retry_measurement=retry_measurement,
+                        adaptive_stimulus=True,center_v2=True)
+                    require(groups['all'][0] is not None and len(groups['all'][0])==3,'中央比較収録不足')
+                    transition.restore(resume=False)
+                    client.set_volume(original_volume)
+                    report['feedback_transaction']['state']='restored'
+                    report['center_comparison']=groups['all'][1]
+                    report['complete']=True
+                    atomic_json(destination/'report.json',report)
+                    atomic_json(destination/'progress.json',dict(stage='中央合成比較収録終了・復元済み',position=position))
+                    return
                 transition.restore(resume=False)
                 client.set_volume(original_volume)
                 report['feedback_transaction']['state']='restored'
