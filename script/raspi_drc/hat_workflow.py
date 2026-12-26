@@ -1940,6 +1940,8 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                                 # Peak goal below the individual limit. Start at the normal quiet level.
                                 marker_only=output==options['reference_output'] and output not in targets
                                 reserve_db=30 if marker_only or output in options['fixed_crossover_plan']['low_outputs'] else 25
+                                if options.get('phase_door_reserve_step') and not marker_only:
+                                    reserve_db-=min(5.,limits['step_db'])
                                 maximum=min(maximum,row['measurement_max_dbfs']-reserve_db)
                                 initial=min(initial,maximum-limits['step_db'])
                                 goal=dict(input_goal_dbfs=phase_probe_goal(initial,maximum,limits['step_db']))
@@ -2519,6 +2521,13 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                 require(options['reference_output'] in bands,'位相基準出力不正')
                 targets=options.get('phase_targets',list(bands))
                 require(targets and len(set(targets))==len(targets) and set(targets)<=set(bands),'位相測定の対象不正')
+                if options.get('phase_door_reserve_step'):
+                    require(len(targets)==1 and targets[0] in options['fixed_crossover_plan']['high_outputs']
+                            and targets[0]!=options['reference_output'] and bands[targets[0]]==[45,150]
+                            and options['reference_band']==[1000,4000] and position=='driver_center'
+                            and any(r['id']==targets[0] and r['measurement_hz']==[33,20000]
+                                    and r['measurement_max_dbfs']<=-5 for r in rows),
+                            '低域位相の追加探索条件不一致')
                 rows=[r for r in rows if r['id'] in targets or r['id']==options['reference_output']]
                 rows=sorted(rows,key=lambda r:(r['id']!=options['reference_output'],
                     r['id'] not in options['fixed_crossover_plan']['low_outputs']))

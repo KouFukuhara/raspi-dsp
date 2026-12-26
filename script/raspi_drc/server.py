@@ -1179,6 +1179,8 @@ class Handler(BaseHTTPRequestHandler):
                             if not isinstance(chosen,list) or not chosen or any(not isinstance(k,str) for k in chosen):
                                 raise ValueError('位相診断の対象不正')
                             options['phase_targets']=chosen
+                            if raw_options.get('phase_door_reserve_step') is True:
+                                options['phase_door_reserve_step']=True
                     if raw_options.get('reference_output') is not None:
                         if not raw_options.get('measurement_only') or (raw_options.get('retry_from') is None and not options.get('phase_diagnostic')) or raw_options['reference_output'] not in {r['id'] for r in active_outputs(config)}:
                             raise ValueError('固定基準出力の指定条件不正')
