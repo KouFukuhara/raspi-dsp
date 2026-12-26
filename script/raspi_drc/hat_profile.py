@@ -684,13 +684,39 @@ def save_slot(index, run_id, name, config):
     return entries
 
 
+def slot_candidate(destination, entry, config):
+    """Measured path by default. Only locally pinned, operator-approved
+    snapshots may be recalled as unverified presets. Never promote a trial.
+    """
+    if entry.get('manual_snapshot') is not True:
+        return measured_candidate(destination, config)
+    # No web endpoint writes these pins. Bind both the unparsed candidate
+    # and Camilla's normalized representation to the approval.
+    pin = read(RUNS_DIR/'hardware_check'/'manual_slots'/f'{destination.name}.json')
+    report = read(destination/'report.json')
+    manifest = read(destination/'manifest.json')
+    candidate = read(destination/'candidate.json')
+    require(pin['id'] == entry['id'] == destination.name
+            and pin['settings_hash'] == fingerprint(config) == manifest['settings_hash'] == report['settings_hash']
+            and pin['manifest_hash'] == fingerprint(manifest)
+            and pin['report_hash'] == fingerprint(report)
+            and pin['candidate_hash'] == fingerprint(candidate) == manifest['configuration_hash']
+            and pin['configuration_hash'] == entry['configuration_hash'] == report['configuration_hash']
+            and report.get('manual_design') is True and report.get('provisional') is True
+            and report.get('registered_by_user') is True and report.get('complete') is False
+            and report.get('confirmation_measurement_skipped') is True
+            and report.get('simulated') is False, '手動登録スロットの整合性不良')
+    registered_caps(config, manifest)
+    return report, candidate
+
+
 def activate_slot(index, config, client_factory=CamillaControl):
     """Select a measured preset while muted and atomically publish its boot config."""
     require(type(index) is int and 1<=index<=SLOT_COUNT, 'スロット番号不正')
     entry=slots().get(str(index))
     require(entry is not None, '未登録のスロットです')
     destination=directory(entry['id'])
-    report,candidate=measured_candidate(destination,config)
+    report,candidate=slot_candidate(destination,entry,config)
     require(entry['settings_hash']==fingerprint(config) and entry['configuration_hash']==report['configuration_hash'],
             '設定またはスロット候補の整合性不良')
     check_configuration(candidate)
@@ -707,6 +733,10 @@ def activate_slot(index, config, client_factory=CamillaControl):
             require(client.command('GetMute') is True and client.command('GetState')=='Running', 'スロット切替前にミュートしてください')
             current=json.loads(client.command('GetConfigJson'))
             volume=client.command('GetVolume')
+            if entry.get('manual_snapshot'):
+                require(fingerprint(client.validate_config(candidate)) == entry['configuration_hash']
+                        and client.command('GetClippedSamples') == 0,
+                        '手動設定の構成またはクリップ状態が不正です')
             client.set_volume(0)
             transition=TrialTransition(client,folder,current)
             atomic_json(folder/'previous_startup.json',previous)
@@ -717,6 +747,11 @@ def activate_slot(index, config, client_factory=CamillaControl):
             registered_caps(config,read(destination/'manifest.json'))
             check_configuration(native)
             record=dict(startup_hash=fingerprint(native),configuration_hash=configuration_hash,settings_hash=fingerprint(config))
+            if entry.get('manual_snapshot'):
+                record.update({key:report[key] for key in (
+                    'manual_design','provisional','registered_by_user','individual_verified',
+                    'combined_verified','center_verified','confirmation_measurement_skipped',
+                    'manual_source_id','registered_at')})
             client.set_volume(-60)
             atomic_json(destination/'adoption.json',record)
             atomic_json(boot,native)
