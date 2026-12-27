@@ -310,7 +310,7 @@ def errors(mags,band,s,anchor=None):
     t=target(s); ref=np.median(mags[:,band]-t[band],axis=1) if anchor is None else anchor
     return mags-ref[:,None]-t,ref
 
-def fit_peq(err,band,s):
+def fit_peq(err,band,s,*,guard_band=None):
     """Cut only repeatable common excess, never fill dips. Greedy minimax objective."""
     conf=s['peq']; total=np.zeros(len(GRID)); filters=[]
     # Candidate frequency every 1/6 octave, Q and cut grid are deterministic.
@@ -331,6 +331,7 @@ def fit_peq(err,band,s):
             if new.min()<-conf['max_total_cut_db']-1e-8: continue
             # Do not deepen any already-low region by more than 0.5 dB.
             if np.any((err+total < -2)[:,band] & (response[band]<-.5)): continue
+            if guard_band is not None and np.any((err[:,guard_band]<-2) & (new[guard_band]<-.5-1e-8)): continue
             improvement=before-scores(err+new)
             if min(improvement)<conf['min_improvement_db']: continue
             rank=float(min(improvement))

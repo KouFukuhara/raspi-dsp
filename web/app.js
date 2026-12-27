@@ -1492,12 +1492,19 @@ function renderOfflinePrediction(report,container=$('hat-offline-results')){
     container.append(table);
     const independent=report.modes?.independent;
     if(independent){
-        const names={iir:'IIR',fir:'FIR',hybrid:'IIR + FIR',off:'補正なし'};
+        const names={iir:'IIR',fir:'FIR',hybrid:'IIR + FIR',fir_linear:'線形位相FIR',fir_mixed:'混合位相FIR',off:'補正なし'};
         const summary=node('div');
         summary.append(node('h3','4ch別の設計候補'));
         for(const [id,kind] of Object.entries(independent.branch_modes)){
             const taps=independent.firs[id]?.length||0;
-            summary.append(node('p',id+' · '+names[kind]+' · PEQ '+independent.filters[id].length+'本'+(taps?' · '+taps+' tap':'')));
+            const timing=independent.timing_verification_required?
+                ' · 遅延 '+independent.delays[id]+' samples · '+(independent.polarities[id]===-1?'反転':'正相'):'';
+            summary.append(node('p',id+' · '+names[kind]+' · PEQ '+independent.filters[id].length+'本'+(taps?' · '+taps+' tap':'')+timing));
+        }
+        if(independent.timing_search_ready!==undefined){
+            summary.append(node('p',independent.timing_search_ready?
+                '遅延・極性の比較 '+independent.timing_trials+'件。時間調整を採用するには再測定が必要です。':
+                '位相の検証範囲が不足しているため、遅延・極性の変更と線形／混合位相FIRは保留です。'));
         }
         summary.append(node('small','独立位相を確認できた合成経路 '+independent.verified_groups+' / '+independent.required_groups+'。予測は参考値です。採用には個別・合成の実測合格が必要です。'));
         container.append(summary);

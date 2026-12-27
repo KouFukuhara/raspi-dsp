@@ -64,14 +64,89 @@ def score_groups(groups, responses, test=False):
     return scores
 
 
+def complete_phase(config, groups, positions):
+    """No delay or polarity search on a partial crossover or unverified phase."""
+    if not positions or len(groups) != 3*len(positions):
+        return False
+    from .crossover import selected_sections
+    frequencies={s['frequency_hz'] for v in selected_sections(config).values() for s in v}
+    if len(frequencies)!=1:
+        return False
+    fc=next(iter(frequencies))
+    required=(core.GRID>=fc/2**.25)&(core.GRID<=fc*2**.25)
+    return bool(required.any() and all(mask[required].all() and len(active)==(4 if name=='all' else 2)
+        and branches.shape[1]>=2 for _,name,active,mask,branches,_,_ in groups))
+
+
+def align_candidate(config, groups, combo, base, gain):
+    """Coordinate search on training sweeps only. Equalize FIR latency first."""
+    fs=config['sample_rate']
+    limit=round(config['hat_workflow']['advanced']['timing_max_ms']*fs/1000)
+    latency=np.array([(len(row['fir'])-2)//2 if kind in ('fir_linear','fir_mixed') else 0
+                      for kind,row,_ in combo])
+    compensation=latency.max()-latency
+    if compensation.max()>limit:
+        return None
+    # Fix the first output as the polarity reference. Explore both signs
+    # for every other output and normalize delays to non-negative samples.
+    phase=-2j*np.pi*core.GRID/fs
+    best=None
+    count=0
+    def consider(offset,sign):
+        nonlocal best,count
+        d=compensation+offset
+        d-=d.min()
+        if d.max()>limit:
+            return
+        h=base*sign[:,None]*np.exp(phase*d[:,None])
+        scores=score_groups(groups,h)
+        count+=1
+        if scores is None:
+            return
+        score=float(gain+np.mean([s['gain_db'] for s in scores]))
+        rank=(score,-int((sign<0).sum()),-int(d.max()))
+        if best is None or rank>best[0]:
+            best=(rank,h,d,sign,offset)
+    for tail in product((1,-1),repeat=3):
+        consider(np.zeros(4,int),np.array((1,*tail)))
+    if best is None:
+        return None
+    for step in (24,6,1):
+        for i in range(4):
+            _,_,_,sign,offset=best
+            reach=limit if step==24 else 5*step
+            for delta in range(-reach,reach+1,step):
+                if delta:
+                    trial=offset.copy()
+                    trial[i]+=delta
+                    consider(trial,sign)
+            if i:
+                flipped=best[3].copy()
+                flipped[i]*=-1
+                consider(best[4],flipped)
+    return best[0][0],best[1],best[2],best[3],count
+
+
+def timed_config(config, polarities):
+    from copy import deepcopy
+    updated=deepcopy(config)
+    for row in updated['outputs']:
+        if row['id'] in polarities:
+            row['polarity']=polarities[row['id']]
+    return updated
+
+
+
 def search(config, ids, positions, by_output, coherent):
     if len(ids)!=4 or len(set(ids))!=4 or set(ids)!=set(by_output):
         raise ValueError('4ch出力割当不一致')
     groups = group_data(config, coherent, positions)
+    joint=complete_phase(config,groups,positions)
+    kinds=('iir','fir','hybrid') + (('fir_linear','fir_mixed') if joint else ())
     branches = []
     for key in ids:
         choices = [('off',None,np.ones(len(core.GRID),complex))]
-        for kind in ('iir','fir','hybrid'):
+        for kind in kinds:
             row = (by_output[key] or {}).get(kind)
             if row and row['training_eligible']:
                 response = filter_response(row['filters'], row['fir'], config['sample_rate'])
@@ -81,12 +156,23 @@ def search(config, ids, positions, by_output, coherent):
     # Freeze the training winner before inspecting the last sweep.
     best = None
     count = 0
+    shortlist={}
+    evaluations=0
     for combo in product(*branches):
         count += 1
         gain = sum(v['training_improvement_db'] for _,v,_ in combo if v)/4
         if not gain:
             continue
         responses = np.stack([h for _,_,h in combo])
+        if joint:
+            # Keep the strongest individual fit for each distribution of
+            # linear/mixed latency and a small set of runners-up.
+            family=tuple(k if k in ('fir_linear','fir_mixed') else 'base' for k,_,_ in combo)
+            previous=shortlist.get(family)
+            if previous is None or gain>previous[0]:
+                shortlist[family]=(gain,combo,responses)
+            if any(k.startswith('fir_') for k,_,_ in combo):
+                continue
         scores = score_groups(groups,responses)
         if scores is None:
             continue
@@ -94,13 +180,32 @@ def search(config, ids, positions, by_output, coherent):
         score = gain + (np.mean([s['gain_db'] for s in scores]) if scores else 0)
         rank = (float(score),-taps)
         if score > 0 and (best is None or rank > best[0]):
-            best = rank,combo,responses,taps
+            best = rank,combo,responses,taps,None
+    if joint:
+        for gain,combo,responses in sorted(shortlist.values(),key=lambda v:-v[0])[:16]:
+            aligned=align_candidate(config,groups,combo,responses,gain)
+            if aligned is None:
+                continue
+            score,h,delays,signs,n=aligned
+            evaluations+=n
+            taps=sum(len(v['fir']) for _,v,_ in combo if v and v['fir'] is not None)
+            # Demand a meaningful advantage over the unchanged timing path.
+            if score>0 and (best is None or score>best[0][0]+(.05 if best[-1] is None else 1e-8)):
+                best=(score,-taps),combo,h,taps,(delays,signs)
+
     result = dict(eligible=False,training_eligible=False,score_db=0.,training_score_db=0.,
-        reason='改善候補なし',combinations=count,verified_groups=len(groups),required_groups=3*len(positions),
+        reason='改善候補なし',timing_search_ready=joint,timing_trials=evaluations,combinations=count,verified_groups=len(groups),required_groups=3*len(positions),
         outputs={},filters={},firs={},branch_modes={},estimated_taps=0,configuration_hash=None)
     if best is None:
         return result
-    rank,combo,responses,taps = best
+    rank,combo,responses,taps,timing = best
+    if timing is not None:
+        delays,signs=timing
+        originals={r['id']:r.get('polarity',1) for r in config['outputs']}
+        polarities={k:originals[k]*int(sign) for k,sign in zip(ids,signs)}
+        config=timed_config(config,polarities)
+        result.update(delays=dict(zip(ids,map(int,delays))),polarities=polarities,
+                      timing_verification_required=True)
     scores = score_groups(groups,responses,test=True)
     passed = scores is not None
     for key,(kind,v,_) in zip(ids,combo):
@@ -112,12 +217,15 @@ def search(config, ids, positions, by_output, coherent):
             result['score_db'] += v['validation_improvement_db']/4
             if v['fir'] is not None:
                 result['firs'][key] = v['fir']
+    if timing is not None and scores:
+        # A timing change cannot be justified by PEQ improvement alone.
+        passed &= min(s['gain_db'] for s in scores)>=-1e-8
     if scores:
         passed &= result['score_db'] + np.mean([s['gain_db'] for s in scores]) > 0
     hw = config['hat_workflow']
     capture = hw['playback_device'] if config['source']=='rca' else config['airplay_capture_device']
     _, manifest = protected_preview(config,capture,hw['playback_device'],
-        filters=result['filters'],firs=result['firs'])
+        filters=result['filters'],firs=result['firs'],delays=result.get('delays'))
     result.update(eligible=bool(passed),training_eligible=True,training_score_db=rank[0],
         estimated_taps=taps,configuration_hash=manifest['configuration_hash'],group_scores=scores,
         reason='個別・合成の実測確認待ち' if passed else '独立反復で候補を棄却')

@@ -919,7 +919,7 @@ def fixed_repeat_paths(config, rows, paths, source, trial_pair, fixed, peaks):
         previous={g['id']:g.get('baseline_id') for g in point['groups']}
         for name,weights in paths:
             routes,_=combined.measurement_pair(config,pair,weights,rows,peaks(point['position']),
-                use_sweep_peak=True,use_approved_cap=True,group_name=name)
+                use_sweep_peak=True,use_approved_cap=True,group_name=name,adaptive_stimulus=True)
             if previous.get(name)!=fingerprint(routes[0]):
                 return None
     return pair
@@ -2303,7 +2303,10 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                                 raise InsufficientBand('仮想候補A/B/A2の共通帯域不足')
                             if trial_fir is not None and not np.all(band[np.abs(advanced.fir_response(trial_fir))>hw['advanced']['fir_outside_tolerance_db']]):
                                 raise InsufficientBand('仮想FIR候補A/B/A2の共通帯域不足')
-                            _,anchor=core.errors(np.atleast_2d(baseline[0]),band,config)
+                            if independent:
+                                anchor=np.asarray(virtual_trial['outputs'][output]['reference_db'][:1],float)
+                            else:
+                                _,anchor=core.errors(np.atleast_2d(baseline[0]),band,config)
                             result=evaluate(baseline[0],trial[0],restored[0],band,config,anchor,True)
                             if diagnostic_options is not None and not diagnostic_data.get('B1',{}).get('accepted'):
                                 result.update(accepted=False,reason='仮想候補の歪み・音量別応答の検証不合格')
@@ -3190,7 +3193,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                                     reference_ids={}
                                     for name,weights in combined.groups(rows,['all','left','right'],input_side=True):
                                         routes,_=combined.measurement_pair(comparison_config,next_pair,weights,rows,confirmed_peaks,
-                                            use_sweep_peak=True,use_approved_cap=True,group_name=name)
+                                            use_sweep_peak=True,use_approved_cap=True,group_name=name,adaptive_stimulus=True)
                                         reference_ids[name]=fingerprint(routes[0])
                                     same_reference=all(reference_ids.get(group['id'])==group.get('baseline_id')
                                         for point in comparison['points'] for group in point['groups'])
@@ -3279,6 +3282,13 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
             # Once a delay has passed its separate time-reference A/B/A2,
             # keep it in the fixed comparison A for final EQ design.
             verified_baseline_delays=dict(delays) if search is None and report.get('timing',{}).get('accepted') is True else {}
+            joint_timing=bool(independent and candidate.get('timing_verification_required'))
+            if joint_timing:
+                from .four_branch import timed_config
+                config=timed_config(config,candidate['polarities'])
+                delays=dict(candidate['delays'])
+                rows=output_plan(config)
+                report['joint_timing']=dict(delays=delays,polarities=candidate['polarities'],verified=False)
             base_delays=dict(delays) if search is not None else verified_baseline_delays.copy()
             report['feedback_transaction']['baseline_delays_samples']=verified_baseline_delays
             if all_modes:
@@ -3297,7 +3307,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                     designs={kind:(dict(best),dict(firs),dict(delays))} if any(best.values()) or firs else {}
                 if pure_firs:
                     designs['fir'] = (empty, dict(pure_firs), dict(delays))
-                phase_mode_names = []
+                phase_mode_names = [kind] if joint_timing else []
                 for phase, coefficients in phase_firs.items():
                     if set(coefficients)==set(empty):
                         extra_signal = len(positions)*group_count*group_sweep_cost*(len(phase_mode_names)+1)
@@ -3356,7 +3366,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                     atomic_json(destination/'best-measured.json',dict(candidate=native_paths[initial_index][0],
                         manifest=native_paths[initial_index][1],iteration=1,mode=selection['selected']))
                 atomic_json(destination/'report.json',report)
-                if virtual_requested and hw['max_iterations']>1:
+                if virtual_requested and not joint_timing and hw['max_iterations']>1:
                     kind=next(iter(designs))
                     source=report['multipoint_modes'][kind]
                     from .feedback import repeat_budget
@@ -3378,6 +3388,8 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                         if (next_candidate is not None and (remaining<budget['signal_seconds'] or
                                 wall_remaining()<budget['wall_seconds'])):
                             report['multipoint_feedback'].append(dict(iteration=2,accepted=False,reason='残差設計後の測定時間不足'))
+                        elif next_candidate and next_candidate.get('timing_verification_required'):
+                            report['multipoint_feedback'].append(dict(iteration=1,accepted=False,reason='残差候補の遅延・極性は新たな時間検証が必要'))
                         elif (next_candidate is None or (next_candidate['filters']==designs[kind][0] and next_candidate['firs']==designs[kind][1])):
                             report['multipoint_feedback'].append(dict(iteration=1,accepted=False,reason='残差更新後の改善候補なし・収束',prediction=update))
                         else:
@@ -3542,6 +3554,8 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                     timing_ok=verification.get('reference_verified') and max(abs(value) for value in verification['before'].values())<=hw['advanced']['timing_repeat_ms']*FS/1000
                     report['multipoint_modes'][kind]['timing_verification']=verification
                     if timing_ok:
+                        if joint_timing:
+                            report['joint_timing']['verified']=True
                         break
                     report['multipoint_modes'][kind].update(accepted=False,reason='最終共通時間基準の品質・時間差制約不足')
                     selection=rank_multipoint_modes(report['multipoint_modes'],config)

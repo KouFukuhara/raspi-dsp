@@ -53,11 +53,13 @@ def position_quality(observations):
         target_rms_goal_db=TARGET_RMS_GOAL_DB, within_degradation_limit=worst_degradation<=MAX_POSITION_DEGRADATION_DB+1e-9)
 
 
-def _fit_output(config, row, model, index, constraint, *, comparisons=None):
+def _fit_output(config, row, model, index, constraint, *, comparisons=None, broad_anchor=False):
     values = model.magnitude[:,index]
     band = np.all(model.valid[:,index],axis=(0,1))
     lo, hi = row['correction_hz']
     band &= (core.GRID>=lo)&(core.GRID<=hi)
+    # Anchor on the repeatable passband, but fit only where diagnostics pass.
+    reference = common_reliable_band(band, [], config) if broad_anchor else None
     if constraint is not None:
         band &= constraint
     band = common_reliable_band(band, [], config)
@@ -67,9 +69,9 @@ def _fit_output(config, row, model, index, constraint, *, comparisons=None):
     training = values[:,:-1].mean(axis=1)
     validation = values[:,-1]
     target = core.target(config)
-    error, anchor = core.errors(training,band,config)
+    error, anchor = core.errors(training,reference if broad_anchor else band,config)
     test_error = validation-anchor[:,None]-target
-    peq, response = core.fit_peq(error,band,config)
+    peq, response = core.fit_peq(error,band,config,guard_band=reference) if broad_anchor else core.fit_peq(error,band,config)
     peq = validate_filters(config,row['id'],peq)
     candidates = {'iir': (peq,None)}
     length_reports={}
@@ -120,10 +122,18 @@ def _fit_output(config, row, model, index, constraint, *, comparisons=None):
         test_after = np.sqrt(np.mean((test_error[:,band]+correction[band])**2,axis=1))
         training_eligible=bool(np.min(train_before-train_after)>=-MAX_POSITION_DEGRADATION_DB-1e-8
             and np.mean(train_before-train_after)>=config['quality']['improvement_db'] and (filters or fir))
-        independently_improved = bool(training_eligible
+        def preserves_passband(errors):
+            if not broad_anchor:
+                return True
+            old = errors[:,reference]
+            delta = correction[reference]
+            return bool(np.all(np.mean((old+delta)**2,axis=1)<=np.mean(old**2,axis=1)+1e-8)
+                        and not np.any((old < -2) & (delta < -.5-1e-8)))
+        training_eligible = training_eligible and preserves_passband(error)
+        independently_improved = bool(training_eligible and preserves_passband(test_error)
             and np.min(test_before-test_after)>=-MAX_POSITION_DEGRADATION_DB-1e-8
             and np.mean(test_before-test_after)>=config['quality']['improvement_db'])
-        result[kind] = dict(filters=filters,fir=fir,valid_ranges_hz=ranges(band),
+        result[kind] = dict(filters=filters,fir=fir,reference_db=anchor.tolist(),valid_ranges_hz=ranges(band),
             frequency_hz=core.GRID[band].tolist(),target=target[band].tolist(),
             before=(validation[0,band]-anchor[0]).tolist(),
             predicted_after=(validation[0,band]-anchor[0]+correction[band]).tolist(),
@@ -145,7 +155,7 @@ def design(config, model, *, constraints=None, independent=False, coherent=None)
     constraints = constraints or {}
     rows = output_plan(config)
     comparisons=[]
-    by_output = {row['id']:_fit_output(config,row,model,i,constraints.get(row['id']),comparisons=comparisons)
+    by_output = {row['id']:_fit_output(config,row,model,i,constraints.get(row['id']),comparisons=comparisons,broad_anchor=independent)
                  for i,row in enumerate(rows)}
     modes = {}
     hw = config['hat_workflow']
