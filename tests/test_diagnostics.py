@@ -111,6 +111,29 @@ class DiagnosticsTest(unittest.TestCase):
             self.assertTrue(fake.muted)
             self.assertFalse((dest/'candidate.json').exists())
 
+    def test_acoustic_gain_and_start(self):
+        original,_=protected_preview(self.config,self.hw['playback_device'],self.hw['playback_device'])
+        fake=FakeCamilla(original)
+        fake.set_volume(0)
+        before,meta=protected_preview(self.config,self.hw['measurement_capture_device'],
+            self.hw['playback_device'],measurement_output=self.row['id'])
+        offset=meta['outputs'][self.row['physical_channel']-1]['headroom_gain_db']
+        self.assertLess(offset,0)
+        before['filters'][before['pipeline'][-1]['names'][0]]['parameters']['gain']=0.
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            transition=TrialTransition(fake,root,original)
+            for mode in ('levels','thd','spl'):
+                probe=diagnostics.make_probe(self.config,self.row,self.d,root,fake,transition,lambda:None,mode)
+                self.assertEqual(fake.config,before)
+                ceiling=probe.max_input()
+                with patch.object(diagnostics,'search_level') as search:
+                    diagnostics.confirm_level(probe,self.row,self.config,lambda _:None,lambda *a,**kw:None)
+                initial,maximum=search.call_args.args[1:3]
+                self.assertAlmostEqual(initial,min(ceiling,offset)+self.row['initial_dbfs']-self.row['measurement_max_dbfs'])
+                self.assertEqual(maximum,ceiling)
+            transition.restore()
+
     def test_loopback_capture_path_and_native_protection(self):
         native,_=protected_preview(self.config,self.hw['playback_device'],self.hw['playback_device'])
         fake=FakeCamilla(native)

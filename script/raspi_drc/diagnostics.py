@@ -149,7 +149,9 @@ def probe_settings(config,row,d,loopback=False):
 def confirm_level(probe,row,config,spend,progress):
     hw=config['hat_workflow']; limits=measurement_limits(config,[row])
     maximum=probe.max_input()
-    initial=min(maximum,maximum+row['initial_dbfs']-row['measurement_max_dbfs'])
+    # Preserve the old first acoustic peak, without reducing the search ceiling.
+    start=min(maximum,probe.config.get('initial_input_offset_db',0.))
+    initial=min(maximum,start+row['initial_dbfs']-row['measurement_max_dbfs'])
     def status(event):
         if event['state']=='testing': spend(hw['signal_seconds'])
         progress('診断レベル試験',output=row['id'],level=event)
@@ -444,11 +446,28 @@ def make_probe(config,row,d,destination,client,transition,monitor,mode,input_cha
     from .hat_workflow import HatProbe
     hw=config['hat_workflow']
     native,manifest=protected_preview(config,hw['measurement_capture_device'],hw['playback_device'],measurement_output=row['id'])
+    offset=0.
+    if mode in ('levels','thd','spl'):
+        # Dedicated, muted acoustic measurement input only. Electrical loopback
+        # and ordinary playback retain their own calibrated gain structure.
+        channel=row['physical_channel']
+        stage=native['pipeline'][-1]
+        name=stage['names'][0]
+        first=native['filters'][name]
+        last=native['filters'][stage['names'][-1]]
+        offset=manifest['outputs'][channel-1]['headroom_gain_db']
+        require(stage['channels']==[channel-1] and name.startswith(f'ch{channel}_headroom_')
+                and first['type']=='Gain' and first['parameters']=={'gain':offset}
+                and np.isfinite(offset) and offset<=0 and last['type']=='Limiter'
+                and last['parameters']['clip_limit']<=row['measurement_max_dbfs'],
+                '診断測定のゲイン・保護段不一致')
+        first['parameters']['gain']=0.
     check_configuration(native)
     transition.switch(native,'diagnostic_muted')
     atomic_json(destination/'diagnostic-configuration.json',native)
     values=probe_settings(config,row,d,mode=='loopback')
     if mode!='loopback':
+        values['initial_input_offset_db']=offset
         return HatProbe(values,[row],destination,client,monitor)
     # The measurement input is the physical ADC. CamillaDSP still owns the
     # DAC and only the selected, previously approved speaker output is active.
