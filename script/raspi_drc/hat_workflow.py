@@ -634,7 +634,7 @@ def center_v2_pair(config, options, capture):
 def measure_combined(config, rows, playback_pair, best, confirmed_peaks, destination,
                      client, transition, monitor, calibration, spend, progress, record, firs=None, delays=None,
                      paths=None, captured_groups=None, retry_measurement=None, resume_groups=None, crossover_changed=False,
-                     candidate_captures=None, baseline_only=False, group_diagnostics=None, limit_to_confirmed=False, adaptive_stimulus=True, bass_goal=None, comparison_trial=None, center_v2=False):
+                     candidate_captures=None, baseline_only=False, group_diagnostics=None, limit_to_confirmed=False, adaptive_stimulus=True, bass_goal=None, comparison_trial=None, center_v2=False, repeat_all=False):
     hw = config['hat_workflow']
     result = []
     duration = config['measurement']['duration_s']
@@ -721,6 +721,11 @@ def measure_combined(config, rows, playback_pair, best, confirmed_peaks, destina
                 if adaptive_stimulus:
                     maximum=min(maximum,*(record['input_ceiling_dbfs'] for record in details['path_records']))
                     initial=min(initial,maximum,*(record['initial_input_ceiling_dbfs'] for record in details['path_records']))
+                if repeat_all:
+                    require(name=='all' and adaptive_stimulus and len(routes)==2 and captured_groups is not None,
+                            '全体の追加比較条件不正')
+                    maximum=min(maximum,initial+3*limits['step_db'],-43.)
+                    initial=min(initial,maximum)
                 if center_v2:
                     maximum=min(maximum,-36.2)
                     # Four 5 dB steps fit the five-second group budget. Keep
@@ -749,7 +754,7 @@ def measure_combined(config, rows, playback_pair, best, confirmed_peaks, destina
                 try:
                     level = search_level(probe.probe, initial, maximum, probe.cap, level_snr_target,
                                          limits, hw['signal_seconds'], level_progress,
-                                         input_goal_dbfs=bass_goal['input_goal_dbfs'] if bass_goal else (maximum if comparison_trial or center_v2 else None),
+                                         input_goal_dbfs=bass_goal['input_goal_dbfs'] if bass_goal else (maximum if comparison_trial or center_v2 or repeat_all else None),
                                          allow_band_snr=config['quality']['snr_mode']=='engine_running',
                                          fallback_snr_db=config['quality']['snr_db'],
                                          allow_noise_recheck=limits.get('allow_noise_recheck', True))
@@ -2715,7 +2720,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                 rows=sorted(rows,key=lambda r:(r['id']!=options['reference_output'],
                     r['id'] not in options['fixed_crossover_plan']['low_outputs']))
                 stage=options.get('center_stage')
-                group_trial=bool(options.get('center_v2') and isinstance(stage,dict) and set(stage)=={'group_trial'})
+                group_trial=bool(options.get('center_v2') and isinstance(stage,dict) and set(stage) in ({'group_trial'},{'group_trial','repeat_all_from'}))
                 if group_trial:
                     from .group_search import trial_pair
                     require(position=='driver_center' and len(rows)==len(targets)==4 and not options.get('phase_door_reserve_step')
@@ -2740,10 +2745,21 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                     groups={}
                     report['group_comparisons']=[]
                     paths=dict(verification_paths(config,rows))
-                    for name in ('left','right','all'):
+                    repeat_all='repeat_all_from' in stage
+                    if repeat_all:
+                        old_id=stage['repeat_all_from']
+                        require(isinstance(old_id,str) and re.fullmatch(r'[0-9a-f]{32}',old_id),'再測定ID不正')
+                        old_path=RUNS_DIR/'hat_measurement'/old_id
+                        old=baseline_retry.read(old_path/'report.json')
+                        require(old.get('complete') and old.get('group_trial')==trial and
+                            baseline_retry.read(old_path/'resolution.json')['state']=='restored' and
+                            all(old.get(k)==report[k] for k in ('original_configuration_hash','microphone','settings_hash','calibration_sha256'))
+                            and any(x['id']=='all' and x['missing_bins'] for x in old['group_comparisons']),
+                            '全体の補足元不一致')
+                    for name in (('all',) if repeat_all else ('left','right','all')):
                         measure_combined(config,rows,pair,trial['filters'],confirmed_peaks,folder,client,transition,monitor,
                             calibration,spend,progress,lambda _:None,paths=[(name,paths[name])],captured_groups=groups,
-                            retry_measurement=retry_measurement,adaptive_stimulus=True)
+                            retry_measurement=retry_measurement,adaptive_stimulus=True,repeat_all=repeat_all)
                         data,meta=groups[name]
                         require(data is not None and len(data)==3,'合成比較の収録不足')
                         selected=[row for row in rows if row['id'] in paths[name]]
