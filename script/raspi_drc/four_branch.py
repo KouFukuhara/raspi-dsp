@@ -19,7 +19,8 @@ def validate_request(config, options):
             and all(r['measurement_max_dbfs'] <= -5 for r in rows)
             and set(config['hat_workflow']['combined_measurement_groups']) == {'left','right','all'}
             and all(options.get(k) is True for k in ('virtual_design','compare_filters','diagnostic_optimization','timing','fir'))
-            and not any(options.get(k) for k in ('input_eq_only','measurement_only','crossover','fir_only','retry_from','manual_filters'))):
+            and (options.get('retry_from') is None or options.get('same_conditions_confirmed') is True)
+            and not any(options.get(k) for k in ('input_eq_only','measurement_only','crossover','fir_only','manual_filters'))):
         raise ValueError('4ch独立設計には固定2ウェイ・4出力・測定上限−5 dBFS以下・共通基準・左右と全体の検証が必要です')
 
 
@@ -250,3 +251,46 @@ def diagnostic_tones(options):
     if tones!=sorted(set(tones)):
         return dict(options)
     return dict(options,frequencies_hz=tones)
+
+
+def interrupted_diagnostic(record):
+    diagnostic=record.get('diagnostics',{}).get('A',{})
+    return (diagnostic.get('reason')=='残りの測定時間不足・診断制約付き候補を保留'
+            or any(t.get('status')=='sync_failed' for t in diagnostic.get('thd',[])))
+
+
+def resumable_baseline(prior, options, reason):
+    """Reuse four isolated sweeps only after a diagnostic interruption or timeout."""
+    original=prior.get('options',{})
+    if not (options.get('same_conditions_confirmed') is True
+            and options.get('layout')=='single' and options.get('independent_outputs') is True
+            and original.get('independent_outputs') is True and not original.get('retry_from')
+            and prior.get('snr_mode')==options.get('snr_mode')
+            and prior.get('feedback_transaction',{}).get('state')=='restored'
+            and all(e.get('output') in ('combined-all','combined-left','combined-right')
+                    for e in prior.get('skipped_baselines',[]))
+            and len(prior.get('initial_positions',[]))==1):
+        return False
+    # The electrical check has already been performed and is verified again
+    # by continuation_source. Keep every acoustic and design option identical.
+    def acoustic(o):
+        skip={'retry_from','electrical_source_run','electrical_diagnostics','same_conditions_confirmed'}
+        return {k:v for k,v in o.items() if k not in skip and not (k=='crossover' and v is False)
+                and not (k=='crossover_plan' and v is None)}
+    if acoustic(original)!=acoustic(options):
+        return False
+    point=prior['initial_positions'][0]
+    rows=point.get('outputs',[])
+    if (point.get('position')!=options.get('position') or len(rows)!=4 or
+            len({r['id'] for r in rows})!=4 or not any(interrupted_diagnostic(r) or r.get('diagnostics',{}).get('A',{}).get('accepted') for r in rows)):
+        return False
+    if reason=='独立反復で改善する仮想候補がありません':
+        return any(interrupted_diagnostic(r) for r in rows)
+    if reason=='マイク入力上限超過':
+        # This flag is set only on a fresh, explicitly confirmed continuation.
+        return not prior.get('outputs') and not prior.get('initial_outputs')
+    if reason=='測定時間上限':
+        return True
+    return (reason=='4ch個別比較で不合格の補正があるため組み合わせを保留' and
+            any(r.get('diagnostics',{}).get('B1',{}).get('reason')=='残りの測定時間不足・診断制約付き候補を保留'
+                for r in prior.get('outputs',[])))

@@ -154,3 +154,47 @@ class BranchTest(unittest.TestCase):
                           max_filters=2,min_improvement_db=.7))
         self.assertTrue(core.fit_peq(err,band,cfg)[0])
         self.assertFalse(core.fit_peq(err,band,cfg,guard_band=np.ones_like(band))[0])
+
+    def test_resume_requires_time_stop_and_same_conditions(self):
+        o=dict(independent_outputs=True,layout='single',position='center',snr_mode='quiet',microphone_orientation_deg=90)
+        rows=[dict(id=i,diagnostics=dict(A=dict(accepted=True))) for i in self.ids]
+        p=dict(options=dict(o,electrical_diagnostics=True),snr_mode='quiet',
+               initial_positions=[dict(position='center',outputs=rows)],feedback_transaction=dict(state='restored'))
+        new=dict(o,retry_from='f'*32,same_conditions_confirmed=True)
+        def valid(reason='測定時間上限',**updates):
+            return branch.resumable_baseline(p,dict(new,**updates),reason)
+        self.assertTrue(valid())
+        self.assertFalse(valid(same_conditions_confirmed=False))
+        self.assertFalse(valid(microphone_orientation_deg=0))
+        self.assertFalse(valid('暗騒音が変動'))
+        self.assertFalse(valid('停止要求'))
+        p['skipped_baselines']=[dict(output='combined-all')]
+        self.assertTrue(valid('マイク入力上限超過'))
+        p['skipped_baselines']=[dict(output='out1')]
+        self.assertFalse(valid('マイク入力上限超過'))
+        p.pop('skipped_baselines')
+        rows.pop()
+        self.assertFalse(valid())
+
+    def test_tone_marker_rematch_requires_matching_waveforms(self):
+        from script.raspi_drc import diagnostics as dg
+        d=dict(tone_seconds=1.)
+        row=dict(measurement_hz=[500,2000])
+        x,m,t1,t2=dg.tone_signal(row,107,-28,d)
+        def check(signal):
+            return dg.aligned_tone(signal,m,t1,t2,d,dict(drift_ppm=100),audit=audit)
+        audit={}
+        # Two almost equal opposite lobes, 19 samples apart, swap maxima.
+        signal=x.copy()
+        for t,g in ((t1,.97),(t2,1.03)):
+            a=round(t*core.FS)+19
+            signal[a:a+len(m)]-=g*m
+        self.assertTrue(np.isfinite(check(signal)).all())
+        self.assertGreater(audit['recorded_marker_correlation'],.98)
+        self.assertLess(abs(audit['rematched_drift_ppm']),100)
+        start=round(t2*core.FS)
+        for damaged in (-m,np.zeros_like(m),np.roll(m,80)):
+            bad=x.copy()
+            bad[start:start+len(m)]=damaged
+            with self.assertRaises(ValueError):
+                check(bad)

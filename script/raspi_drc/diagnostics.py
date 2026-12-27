@@ -187,11 +187,27 @@ def tone_signal(row,frequency,level,d):
     return x,marker,p1,p2
 
 
-def aligned_tone(recorded,marker,p1,p2,d,quality):
+def aligned_tone(recorded,marker,p1,p2,d,quality,*,audit=None):
     a,c1,s1=core.locate(recorded,marker,p1)
     b,c2,s2=core.locate(recorded,marker,p2)
     scale=(b-a)/((p2-p1)*FS)
-    require(min(c1,c2)>=.12 and s1==s2 and abs(scale-1)*1e6<=quality['drift_ppm'],'歪み測定の同期品質不足')
+    if audit is not None:
+        audit.update(marker_correlations=[c1,c2],marker_signs=[int(s1),int(s2)],drift_ppm=float((scale-1)*1e6))
+    require(min(c1,c2)>=.12 and np.isfinite([c1,c2,scale]).all(),'歪み測定の同期品質不足')
+    if s1!=s2 or abs(scale-1)*1e6>quality['drift_ppm']:
+        # Nearby opposite lobes of the acoustic impulse can swap order.
+        # Require a positive recorded waveform match AND a same-sign peak
+        # on the original microphone track under the original clock limit.
+        try:
+            b,c2,similarity=core.rematch_marker(recorded,marker,p1,p2,a,s1,quality['drift_ppm'])
+        except ValueError as error:
+            raise ValueError('歪み測定の同期品質不足') from error
+        scale=(b-a)/((p2-p1)*FS)
+        require(np.isfinite([scale,c2,similarity]).all() and abs(scale-1)*1e6<=quality['drift_ppm'],
+                '歪み測定の同期品質不足')
+        if audit is not None:
+            audit.update(rematched_correlation=c2,recorded_marker_correlation=similarity,
+                         rematched_drift_ppm=float((scale-1)*1e6))
     # Avoid the fade and acoustic tail. Fixed origin from the two markers.
     tone_start=p1+1.2
     samples=np.arange(round((tone_start+.15)*FS),round((tone_start+d['tone_seconds']-.15)*FS))
@@ -279,7 +295,7 @@ def tone_result(probe,row,frequency,level,d,config,cal,stem,spend,progress):
     path_confirmed=False
     result={}
     try:
-        steady=aligned_tone(mono[trigger:],marker,p1,p2,d,config['quality'])
+        steady=aligned_tone(mono[trigger:],marker,p1,p2,d,config['quality'],audit=result)
         path_confirmed=True
         noise_samples=mono[noise[0]:noise[1]]
         fundamental=butter(2,[frequency*.8,frequency*1.2],fs=FS,btype='bandpass',output='sos')

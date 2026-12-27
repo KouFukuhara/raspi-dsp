@@ -129,7 +129,17 @@ def continuation_source(config, options):
             and prior.get('snr_mode') == options.get('snr_mode')
             and prior.get('recovery_policy') == recovery.settings()):
         partial_retry = True
-    require(reference_retry or partial_retry or failure.get('reason')=='補正設計に使用できる実測帯域がありません' or
+    independent_retry=options.get('independent_outputs') is True
+    if independent_retry:
+        from .four_branch import resumable_baseline
+        if failure.get('reason')=='マイク入力上限超過':
+            stopped=json.loads((folder/'progress.json').read_text())
+            require(stopped.get('stage')=='合成レベル試験' and stopped.get('level',{}).get('attempt')==1
+                    and stopped.get('output') in ('left','right','all'), '初回合成試験以外の入力過大は再利用不可')
+        require(resumable_baseline(prior,options,failure.get('reason'))
+                and prior['feedback_transaction']['conditions_hash']==fingerprint(json.loads((folder/'conditions.json').read_text())),
+                '4ch基準の再利用条件不一致')
+    require(independent_retry or reference_retry or partial_retry or failure.get('reason')=='補正設計に使用できる実測帯域がありません' or
             (baseline_only_retry and failure.get('reason') in ('暗騒音が変動','音響応答の増分が不安定')),
             '再試行対象外の停止理由')
     requested = selected_positions(config,'single',options.get('position'))
@@ -202,7 +212,8 @@ def measurement_budget(config, options):
     hw = config['hat_workflow']
     if options.get('retry_from') is not None:
         _, remaining=continuation_source(config,options)
-        return dict(max_total_signal_seconds=remaining, max_job_seconds=multipoint_comparison_settings()['max_job_seconds'])
+        seconds=hw['max_job_seconds'] if options.get('independent_outputs') else multipoint_comparison_settings()['max_job_seconds']
+        return dict(max_total_signal_seconds=remaining, max_job_seconds=seconds)
     approved = options.get('multipoint_budget')
     if approved is None:
         return {key: hw[key] for key in ('max_total_signal_seconds','max_job_seconds')}
@@ -1698,7 +1709,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
     partial_baseline=None
     if virtual_requested and continuation is not None:
         source_report=continuation[0]
-        if ('bass_groups' not in options and 'bass_outputs' not in options and not source_report.get('skipped_baselines') and source_report.get('options',{}).get('virtual_design') and source_report.get('initial_positions')
+        if ('bass_groups' not in options and 'bass_outputs' not in options and (independent or not source_report.get('skipped_baselines')) and source_report.get('options',{}).get('virtual_design') and source_report.get('initial_positions')
                 and (source_report.get('complete') or source_report.get('electrical_diagnostics'))
                 and source_report.get('snr_mode')==config['quality']['snr_mode']):
             prior_virtual=source_report
@@ -1988,12 +1999,14 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                     if report['timing'].get('accepted') is True:
                         delays = report['timing']['delay_samples']
                 atomic_json(destination/'report.json', report)
-            def individual_pass(folder, output_results, baseline_only=False, *, manual_override=None, design_advanced=True, virtual_trial=None, reused=None):
+            def individual_pass(folder, output_results, baseline_only=False, *, manual_override=None, design_advanced=True, virtual_trial=None, reused=None, supplement=None):
                 nonlocal remaining
                 for row in rows[len(output_results):]:
                     if reused and row['id'] in reused:
                         output_results.append(reused[row['id']])
                         progress('基準A再利用',output=row['id'])
+                        continue
+                    if supplement is not None and row['id'] not in supplement:
                         continue
                     chdir = folder/f'ch{row["physical_channel"]}'
                     chdir.mkdir()
@@ -2030,6 +2043,23 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                     failed_sweep = None
                     diagnostic_options=optimizer_diagnostic_options if not baseline_only or (
                         virtual_requested) else None
+                    if supplement is not None:
+                        from .partial_run_design import get_repeats
+                        saved=model_source/'initial-positions'/position/chdir.name
+                        values,masks,gain=get_repeats(saved,config,row,include_gain=True)
+                        level=baseline_retry.read(saved/'level.json')['input_dbfs']
+                        baseline_retry.verify_stimulus(saved,config,[lo,hi],level)
+                        require(gain==0.,'診断補足元のゲイン不一致')
+                        route,_=protected_preview(recorded_config,hw['measurement_capture_device'],
+                            hw['playback_device'],measurement_output=output)
+                        for filt in route['filters'].values():
+                            if filt['type']=='Gain':
+                                filt['parameters']['gain']=0.
+                        require(route==baseline_retry.read(saved/'A-configuration.json'),'診断補足元の経路不一致')
+                        initial=(values.mean(axis=0),masks.all(axis=0),np.ptp(values,axis=0),level)
+                        pending_diagnostics.append((row,route,settings,level,chdir/'diagnostic-A',
+                            initial,supplement[output]['diagnostics']))
+                        continue
                     if virtual_trial is not None and not (virtual_trial['filters'].get(output) or virtual_trial['firs'].get(output)):
                         best[output]=[]
                         output_results.append(dict(id=output,name=row['name'],accepted=False,best_filters=[],frequency_hz=[],reason='独立反復の改善候補なし'))
@@ -2713,10 +2743,26 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                 return
             if all_modes and prior_virtual is not None:
                 report['initial_positions']=prior_virtual['initial_positions']
-                report['initial_outputs']=prior_virtual['initial_outputs']
+                report['initial_outputs']=report['initial_positions'][0]['outputs'] if independent else prior_virtual['initial_outputs']
                 report['initial_source_run']=model_source.name
                 report['virtual_references']=deepcopy(prior_virtual.get('virtual_references',{}))
                 peaks_by_position.update(deepcopy(prior_virtual.get('confirmed_individual_peaks_dbfs',{})))
+                if independent:
+                    # The saved DSP description hashes the original job budget.
+                    # Reconstruct exactly that metadata for identity checks only.
+                    recorded_config=deepcopy(config)
+                    recorded_config['hat_workflow'].update(max_total_signal_seconds=prior_virtual['feedback_transaction']['max_signal_seconds'],
+                        max_job_seconds=prior_virtual['feedback_transaction']['max_job_seconds'])
+                    from .four_branch import interrupted_diagnostic
+                    require(prior_virtual.get('independent_diagnostic_settings')==optimizer_diagnostic_options,
+                            '補足元の歪み診断条件不一致')
+                    supplement={item['id']:item for item in report['initial_outputs'] if interrupted_diagnostic(item)}
+                    if supplement:
+                        folder=destination/'supplement'
+                        folder.mkdir()
+                        report['supplemented_diagnostics']=list(supplement)
+                        individual_pass(folder,[],baseline_only=True,supplement=supplement)
+                        finish_diagnostics()
                 if reference_requested and not report['virtual_references'].get(positions[0],{}).get('group_baseline_measured'):
                     from .measurement_model import load_model, _repeat, electrical_response
                     load_model(model_source,config,positions=positions,settings_hash=settings_hash)
@@ -2739,6 +2785,15 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                         require(-100<confirmed_peaks[row['id']]<=row['measurement_max_dbfs'],'仮想基準Aの確認済み出力レベル不正')
                     folder=destination/'initial-positions'/positions[0]
                     folder.mkdir(parents=True)
+                    if independent:
+                        for name,weights in verification_paths(config,rows):
+                            if name not in prior_virtual.get('combined_baseline_paths',{}).get(position,[]):
+                                continue
+                            group=baseline_folder/'shared-reference'/'groups'/('combined-'+name)
+                            created=baseline_retry.read(baseline_folder/f'ch{rows[0]["physical_channel"]}'/'A-manifest.json')['created_date']
+                            reused_groups[name]=baseline_retry.verify_group(group,recorded_config,rows,name,weights,confirmed_peaks,created)
+                            shutil.copytree(group,folder/'shared-reference'/'groups'/group.name,
+                                            ignore=shutil.ignore_patterns('phase-*'))
                     cut=options.get('common_cut_trial')
                     if options.get('polarity_trial_output') or cut:
                         normal=protected_preview(config,expected_capture,hw['playback_device'])
