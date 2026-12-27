@@ -2714,9 +2714,51 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                 rows=[r for r in rows if r['id'] in targets or r['id']==options['reference_output']]
                 rows=sorted(rows,key=lambda r:(r['id']!=options['reference_output'],
                     r['id'] not in options['fixed_crossover_plan']['low_outputs']))
-                if options.get('center_v2'):
+                stage=options.get('center_stage')
+                group_trial=bool(options.get('center_v2') and isinstance(stage,dict) and set(stage)=={'group_trial'})
+                if group_trial:
+                    from .group_search import trial_pair
+                    require(position=='driver_center' and len(rows)==len(targets)==4 and not options.get('phase_door_reserve_step')
+                            and not options.get('door_phase_trial'),'中央4ch試験の指定不正')
+                    trial=baseline_retry.read(RUNS_DIR/'group-trial.json')
+                    require(fingerprint(trial)==stage['group_trial'] and re.fullmatch(r'[0-9a-f]{32}',trial['source']),
+                            '合成試験候補の変更')
+                    source=RUNS_DIR/'hat_measurement'/trial['source']
+                    previous=baseline_retry.read(source/'report.json')
+                    require(baseline_retry.read(source/'resolution.json')['state']=='restored'
+                            and previous['microphone']==report['microphone']
+                            and previous['calibration_sha256']==report['calibration_sha256']
+                            and previous['original_configuration_hash']==report['original_configuration_hash'],
+                            '合成試験元の復元・マイク・DSP照合不一致')
+                    rows=output_plan(config)
+                    pair=trial_pair(config,trial,stage['group_trial'],previous,settings_hash,expected_capture)
+                    report['group_trial']=trial
+                elif options.get('center_v2'):
                     pair=center_v2_pair(config,options,expected_capture)
                 individual_pass(folder,report['level_checks'],baseline_only=True)
+                if group_trial:
+                    groups={}
+                    report['group_comparisons']=[]
+                    paths=dict(verification_paths(config,rows))
+                    for name in ('left','right','all'):
+                        measure_combined(config,rows,pair,trial['filters'],confirmed_peaks,folder,client,transition,monitor,
+                            calibration,spend,progress,lambda _:None,paths=[(name,paths[name])],captured_groups=groups,
+                            retry_measurement=retry_measurement,adaptive_stimulus=True)
+                        data,meta=groups[name]
+                        require(data is not None and len(data)==3,'合成比較の収録不足')
+                        selected=[row for row in rows if row['id'] in paths[name]]
+                        eq=[f for key in paths[name] for f in trial['filters'][key]]
+                        assessment=combined.compare(config,selected,data,eq,has_advanced=True)
+                        report['group_comparisons'].append(dict(assessment,**meta))
+                        atomic_json(destination/'report.json',report)
+                    transition.restore(resume=False)
+                    client.set_volume(original_volume)
+                    report['feedback_transaction']['state']='restored'
+                    report['group_decision']=combined.group_decision(report['group_comparisons'],config)
+                    report['complete']=True
+                    atomic_json(destination/'report.json',report)
+                    atomic_json(destination/'progress.json',dict(stage='中央の左右・全体の比較終了・元の構成へ復元'))
+                    return
                 if options.get('center_v2'):
                     groups={}
                     measure_combined(config,rows,pair,{},confirmed_peaks,folder,client,transition,monitor,
