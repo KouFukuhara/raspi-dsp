@@ -64,3 +64,12 @@ class BranchTest(unittest.TestCase):
         plan.return_value[2]['measurement_max_dbfs']=-4
         with self.assertRaises(ValueError):
             branch.validate_request(self.cfg,options)
+
+    def test_diagnostic_reserve_and_tones(self):
+        d=dict(maximum_thd_percent=5,minimum_tone_snr_db=25,frequencies_hz=[50,63,80,100,125])
+        self.assertEqual(branch.diagnostic_snr(d),31)
+        adjusted=branch.diagnostic_tones(d)
+        self.assertEqual(adjusted['frequencies_hz'],[50,68,80,107,125])
+        self.assertEqual(d['frequencies_hz'],[50,63,80,100,125])
+        self.assertEqual(adjusted['maximum_thd_percent'],5)
+        self.assertEqual(branch.diagnostic_tones(dict(d,frequencies_hz=[63,68]))['frequencies_hz'],[63,68])

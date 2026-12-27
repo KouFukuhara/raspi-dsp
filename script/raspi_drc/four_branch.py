@@ -122,3 +122,23 @@ def search(config, ids, positions, by_output, coherent):
         estimated_taps=taps,configuration_hash=manifest['configuration_hash'],group_scores=scores,
         reason='個別・合成の実測確認待ち' if passed else '独立反復で候補を棄却')
     return result
+
+
+def diagnostic_snr(options):
+    # Noise alone must be below the THD+N limit. Reserve 4 dB for the
+    # difference between the broadband probe and the individual tones.
+    limit=float(options['maximum_thd_percent'])
+    if not np.isfinite(limit) or not 0 < limit <= 20:
+        raise ValueError('歪み上限不正')
+    return max(options['minimum_tone_snr_db'],float(np.ceil(20*np.log10(100/limit)+4)))
+
+
+def diagnostic_tones(options):
+    # 63 Hz's second harmonic overlaps the recorded 125–126 Hz line.
+    # Offset low-frequency probes, never notch the signal or its harmonics.
+    # Preserve the original endpoints, count and all rejection thresholds.
+    offsets={63:68,100:107}
+    tones=[offsets.get(f,f) for f in options['frequencies_hz']]
+    if tones!=sorted(set(tones)):
+        return dict(options)
+    return dict(options,frequencies_hz=tones)

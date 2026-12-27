@@ -623,7 +623,7 @@ def center_v2_pair(config, options, capture):
 def measure_combined(config, rows, playback_pair, best, confirmed_peaks, destination,
                      client, transition, monitor, calibration, spend, progress, record, firs=None, delays=None,
                      paths=None, captured_groups=None, retry_measurement=None, resume_groups=None, crossover_changed=False,
-                     candidate_captures=None, baseline_only=False, group_diagnostics=None, limit_to_confirmed=False, adaptive_stimulus=False, bass_goal=None, comparison_trial=None, center_v2=False):
+                     candidate_captures=None, baseline_only=False, group_diagnostics=None, limit_to_confirmed=False, adaptive_stimulus=True, bass_goal=None, comparison_trial=None, center_v2=False):
     hw = config['hat_workflow']
     result = []
     duration = config['measurement']['duration_s']
@@ -708,7 +708,8 @@ def measure_combined(config, rows, playback_pair, best, confirmed_peaks, destina
                 maximum = probe.max_input()
                 initial = min(maximum, maximum + details['initial_dbfs']-details['cap_dbfs'])
                 if adaptive_stimulus:
-                    initial = min(initial, details['path_records'][0]['initial_input_ceiling_dbfs'])
+                    maximum=min(maximum,*(record['input_ceiling_dbfs'] for record in details['path_records']))
+                    initial=min(initial,maximum,*(record['initial_input_ceiling_dbfs'] for record in details['path_records']))
                 if center_v2:
                     maximum=min(maximum,-36.2)
                     # Four 5 dB steps fit the five-second group budget. Keep
@@ -1418,6 +1419,14 @@ def measure_timing(config, rows, best, firs, confirmed_peaks, destination, captu
             route['mixers']['routing']['mapping'][row['physical_channel']-1]['sources'][0]['channel']=1
             # No increase is needed: all paths were level-checked individually.
             level=min(0.,details['initial_dbfs']-details['cap_dbfs'])
+            # Keep the previously verified marker peak and shift attenuation
+            # to the known timing signal instead of the DSP chain.
+            gains=[route['filters'][step['names'][0]] for step in route['pipeline'] if step['type']=='Filter']
+            require(gains and all(g['type']=='Gain' and g['parameters']==gains[0]['parameters']
+                                  for g in gains) and gains[0]['parameters']['gain']<=0.,'時間基準ゲイン不一致')
+            level+=gains[0]['parameters']['gain']
+            for gain in gains:
+                gain['parameters']['gain']=0.
             marker=core.sweep(lo,hi,.45,level,.025)
             frames=np.zeros((12*FS,2))
             for i,position in enumerate(positions):
@@ -1844,6 +1853,10 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
             final_reserve=(len(rows)*3*final_sweep_cost+final_group_cost+
                            len(rows)*hw['signal_seconds']*config['measurement']['level_search']['max_attempts'])
             optimizer_diagnostic_options = dict(current_diagnostics,auto=True) if options.get('diagnostic_optimization') else None
+            if independent:
+                from .four_branch import diagnostic_tones
+                optimizer_diagnostic_options=diagnostic_tones(optimizer_diagnostic_options)
+                report['independent_diagnostic_settings']=optimizer_diagnostic_options
             diagnostic_mic_signature=diagnostics.mic_signature(hw,report['microphone'],require_controls=False) if optimizer_diagnostic_options else None
             if diagnostic_mic_signature is not None:
                 if reuse_report is not None:
@@ -1994,6 +2007,9 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                     group_size = max((len(weights) for _, weights in combined.groups(rows, hw.get('combined_measurement_groups', []))
                                       if output in weights), default=1) if reserve else 1
                     individual_snr_target = level_snr_target + 20*np.log10(group_size) if reserve else level_snr_target
+                    if independent:
+                        from .four_branch import diagnostic_snr
+                        individual_snr_target=max(individual_snr_target,diagnostic_snr(optimizer_diagnostic_options))
                     settings = dict(measurement_hz=[lo,hi], duration_s=duration,
                                     output_limit_dbfs=row['measurement_max_dbfs'],
                                     capture_device=hw['microphone_device'],
@@ -2031,7 +2047,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                         details = manifest['outputs'][row['physical_channel']-1]
                         # Baseline sweeps use a dedicated muted input. Keep the old
                         # starting SPL by scaling the generator before its level search.
-                        adaptive = baseline_only and measurement_only and label == 'A'
+                        adaptive = baseline_gain is None or baseline_gain == 0.
                         start_offset = details['headroom_gain_db'] - 3
                         if baseline_gain is None:
                             baseline_gain = 0. if adaptive else start_offset
@@ -2239,7 +2255,11 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                                 hw['playback_device'],measurement_output=output)
                             saved_gain=next(f['parameters']['gain'] for f in saved_route['filters'].values() if f['type']=='Gain')
                             baseline_gain=saved_gain
-                            require(saved_gain<=expected_manifest['outputs'][row['physical_channel']-1]['headroom_gain_db']+1e-8,
+                            if saved_gain==0.:
+                                from .partial_run_design import check_route
+                                require(check_route(baseline_folder,config,row)==saved_gain==0.,
+                                        '4ch基準Aの測定ゲイン不一致')
+                            require(saved_gain==0. or saved_gain<=expected_manifest['outputs'][row['physical_channel']-1]['headroom_gain_db']+1e-8,
                                     '仮想基準Aの出力余裕不足')
                             for filt in expected_route['filters'].values():
                                 if filt['type']=='Gain':
@@ -2368,7 +2388,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                             # uses the original fixed gain, baseline anchor and signal level.
                             _, preview = protected_preview(config,hw['measurement_capture_device'],hw['playback_device'],
                                 measurement_output=output,filters={output:best[output]},firs={output:fir})
-                            if baseline_gain <= preview['outputs'][row['physical_channel']-1]['headroom_gain_db']:
+                            if baseline_gain==0. or baseline_gain <= preview['outputs'][row['physical_channel']-1]['headroom_gain_db']:
                                 band = np.isin(core.GRID,result['frequency_hz'])
                                 a = measure('FIR-A',best[output],required_band=band)
                                 b = measure('FIR-B',best[output],fir,required_band=band)
@@ -2403,7 +2423,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                         if pure is not None:
                             _, preview = protected_preview(config,hw['measurement_capture_device'],hw['playback_device'],
                                 measurement_output=output,firs={output:pure})
-                            if baseline_gain<=preview['outputs'][row['physical_channel']-1]['headroom_gain_db']:
+                            if baseline_gain==0. or baseline_gain<=preview['outputs'][row['physical_channel']-1]['headroom_gain_db']:
                                 frequencies=np.asarray(result['frequency_hz'])
                                 residual=np.asarray(result['before'])-np.asarray(result['target'])
                                 result['pure_fir_prediction']=dict(predicted=True,
@@ -2431,7 +2451,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                                         diagnostic_options is None or wall_remaining()>=reserved_wall+final_sweep_wall+diagnostic_wall_costs[output]+extra_wall):
                                     _, preview = protected_preview(config,hw['measurement_capture_device'],hw['playback_device'],
                                         measurement_output=output,firs={output:phase_fir})
-                                    if baseline_gain<=preview['outputs'][row['physical_channel']-1]['headroom_gain_db']:
+                                    if baseline_gain==0. or baseline_gain<=preview['outputs'][row['physical_channel']-1]['headroom_gain_db']:
                                         label='FIR-PHASE-B-'+phase
                                         required=np.isin(core.GRID,frequencies)
                                         _,valid,_=measure(label,[],phase_fir,required_band=required)
@@ -2505,7 +2525,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                     future_signal,future_wall=future_reserve(future_positions)
                 group_done=False
                 missing = {e['output']:e for e in skipped_baselines if e['position']==position}
-                if missing or partial_baseline is not None or (prioritize and remaining>=reference_group_cost+future_signal and
+                if missing or partial_baseline is not None or ((prioritize or independent) and remaining>=reference_group_cost+future_signal and
                                wall_remaining()>=reference_group_wall+future_wall):
                     # Keep the exact configured routing, including signs and cancelled sources.
                     # A quality failure on a different path never removes a verified route.
@@ -2543,7 +2563,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                                     client,transition,monitor,calibration,spend,progress,lambda _:None,
                                     paths=[(name,weights)],captured_groups=captures,baseline_only=True,
                                     retry_measurement=retry_measurement if development else None,
-                                    limit_to_confirmed=bool(recovered),adaptive_stimulus=measurement_only,
+                                    limit_to_confirmed=bool(recovered),adaptive_stimulus=True,
                                     bass_goal=bass_goals.get(name))
                                 pair,metadata=captures[name]
                                 if pair is None:
@@ -2617,7 +2637,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                     measure_combined(config,rows,(normal,),{},confirmed_peaks,group_folder,client,
                         transition,monitor,calibration,spend,progress,lambda _:None,
                         paths=verification_paths(config,rows),captured_groups=captures,
-                        retry_measurement=retry_measurement,baseline_only=True,adaptive_stimulus=measurement_only)
+                        retry_measurement=retry_measurement,baseline_only=True,adaptive_stimulus=True)
                     group_done=True
                 if group_done or (development and report.get('combined_baseline_paths',{}).get(position)):
                     ref_result['group_baseline_measured']=group_done

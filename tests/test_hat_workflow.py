@@ -1141,6 +1141,28 @@ class HatWorkflowTest(unittest.TestCase):
             self.assertEqual([f['parameters']['gain'] for f in routes[0]['filters'].values() if f['type']=='Gain'],
                              [f['parameters']['gain'] for f in routes[1]['filters'].values() if f['type']=='Gain'])
 
+    def test_adaptive_comparison_no_fixed_loss(self):
+        from script.raspi_drc import combined
+        rows=hat.output_plan(self.config)
+        weights=combined.groups(rows,['all'])[0][1]
+        pair=combined.matched_playback(self.config,self.hw['playback_device'],self.hw['playback_device'],
+            {row['id']:[] for row in rows},delays={rows[0]['id']:9})
+        routes,info=combined.measurement_pair(self.config,pair,weights,rows,
+            {r['id']:-35 for r in rows},use_sweep_peak=True,use_approved_cap=True,adaptive_stimulus=True)
+        records=info['path_records']
+        self.assertEqual(len(records),2)
+        self.assertEqual(records[0]['input_ceiling_dbfs'],records[1]['input_ceiling_dbfs'])
+        for route,record in zip(routes,records):
+            check_configuration(route)
+            for out in record['outputs']:
+                self.assertEqual(out['headroom_gain_db'],0.)
+                self.assertLessEqual(out['peak_bound_before_group_dbfs']+record['input_ceiling_dbfs'],info['cap_dbfs']-3)
+            for f in route['filters'].values():
+                if f['type']=='Gain':
+                    self.assertEqual(f['parameters']['gain'],0.)
+                if f['type']=='Limiter':
+                    self.assertEqual(f['parameters']['clip_limit'],info['cap_dbfs'])
+
     def test_adaptive_baseline_preserves_route_and_output_cap(self):
         from script.raspi_drc import combined
         rows = hat.output_plan(self.config)

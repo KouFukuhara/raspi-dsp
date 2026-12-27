@@ -133,7 +133,7 @@ def measurement_pair(config, playback_pair, weights, rows, confirmed_peaks, *, u
     from .measurement_model import electrical_response, compare_electrical_paths, _filter_response
     playback_pair = match_playback_paths(playback_pair)
     if adaptive_stimulus:
-        require(len(playback_pair)==1 and waveforms, '合成基準Aには既知の単一測定経路が必要です')
+        require(playback_pair and waveforms, '合成測定には既知の試験波形が必要です')
     routes = []
     bounds = []
     path_records = []
@@ -268,8 +268,11 @@ def measurement_pair(config, playback_pair, weights, rows, confirmed_peaks, *, u
         # HatProbe also checks each actual waveform before unmuting.
         previous_start = start_offset + attenuation + initial - cap
         attenuation = 0.
-        path_records[0]['adaptive_stimulus'] = True
-        path_records[0]['initial_input_ceiling_dbfs'] = previous_start
+        # Compute one safe stimulus ceiling across A and every B. Never
+        # let the baseline alone determine the level of a louder candidate.
+        for item in path_records:
+            item.update(adaptive_stimulus=True,initial_input_ceiling_dbfs=previous_start,
+                        input_ceiling_dbfs=float(min(0.,cap-3.05-max(bounds))))
     for route in routes:
         for row in active:
             step=output_step(route,row['physical_channel']-1)
