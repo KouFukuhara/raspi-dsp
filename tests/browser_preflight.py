@@ -35,6 +35,8 @@ def exercise(browser,width):
     preview=server.hat_target_selection(['standard'],options)
     state=dict(revision=fingerprint(cfg),running=False,booting=False,pending=None)
     live=dict(available=True,muted=True,state='Running',output_channels=8,clipped_samples=0)
+    sources=[dict(id='c'*32,positions=['driver_center'],created_at=2),
+             dict(id='b'*32,positions=options['positions'],created_at=1)]
     posts=[]
     errors=[]
     dialogs=[]
@@ -47,7 +49,7 @@ def exercise(browser,width):
         if path in ('/','/app.js','/style.css'):
             return route.fulfill(path=WEB/(path[1:] or 'index.html'))
         data={'/api/hat/options':options,'/api/settings':cfg,'/api/live':live,
-              '/api/hat/offline-sources':[dict(id='b'*32,positions=options['positions'],created_at=1)],
+              '/api/hat/offline-sources':sources,
               '/api/hat/target-preview':preview,'/api/hat/status':state,
               '/api/measurement/filter-profile/manual':dict(profile=dict(outputs=[]),limits=dict(frequency_hz=[100,2000],gain_db=[-6,0],q=[1,3],max_filters=3)),
               '/api/hat/history':[],'/api/hat/slots':[],'/api/measurement/status':dict(busy=False)}.get(path,{})
@@ -76,7 +78,16 @@ def exercise(browser,width):
     try:
         page.goto('http://mock.invalid/#measure')
         page.wait_for_function('hatOptions!==null && !!hatTargetPreview && !!hatRevision')
-        page.select_option('#hat-purpose','development')
+        assert page.input_value('#hat-purpose')=='development'
+        assert page.locator('#capture-positions li').count()==3
+        assert not page.is_visible('#hat-offline-start')
+        page.click('[data-work=other]')
+        page.select_option('#hat-purpose','baseline')
+        page.select_option('#hat-layout','driver_center')
+        assert page.is_visible('#hat-acoustic-diagnostic')
+        page.click('[data-work=capture]')
+        assert not page.is_visible('#hat-acoustic-diagnostic')
+        assert not any(path=='/api/hat/start' for path,_ in posts)
         page.wait_for_selector('#hat-start:enabled')
         assert page.eval_on_selector('#hat-layout','el=>el.disabled && el.value==="multi"')
         assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
@@ -94,8 +105,11 @@ def exercise(browser,width):
         page.click('#hat-stop')
         page.wait_for_function("document.getElementById('hat-measure-status').textContent.includes('復元済み')")
         assert [path for path,_ in posts].count('/api/stop')==1
-        page.click('#hat-offline-design > summary')
+        page.click('[data-work=saved]')
+        assert not page.is_visible('#hat-start')
         page.wait_for_selector('#hat-offline-start:enabled')
+        assert page.input_value('#hat-offline-source')=='b'*32
+        assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
         page.click('#hat-offline-start')
         page.wait_for_selector('#hat-offline-results canvas',state='attached')
         assert page.locator('#hat-offline-results canvas').count()==2
@@ -105,6 +119,13 @@ def exercise(browser,width):
         assert '群遅延' in page.inner_text('#hat-offline-results')
         assert '反復間の変動' in page.inner_text('#hat-offline-results')
         assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
+        assert [p['id'] for path,p in posts if path=='/api/hat/offline-design']==['b'*32]
+        sources.clear()
+        page.click('#hat-offline-refresh')
+        page.wait_for_function("document.getElementById('hat-offline-status').textContent.includes('ありません')")
+        assert page.is_disabled('#hat-offline-start')
+        assert not page.locator('#hat-offline-results canvas').count()
+        assert [path for path,_ in posts].count('/api/hat/start')==1
         assert not errors,errors
         print(width,'px approval, reload, resume, stop and offline charts OK')
     except Exception:

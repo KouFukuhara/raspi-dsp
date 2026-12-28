@@ -1190,6 +1190,8 @@ function hatSelectedTargets(){
 async function refreshHatTargetPreview(){
     const request=++hatTargetRequest;
     hatTargetPreview=null;
+    $('hat-offline-results').replaceChildren();
+    updateOfflineButton();
     const canvas=$('hat-target-preview'),ctx=canvas.getContext('2d');
     ctx.clearRect(0,0,canvas.width,canvas.height);
     $('hat-target-preview-status').textContent='合成曲線を確認中';
@@ -1199,6 +1201,7 @@ async function refreshHatTargetPreview(){
         const result=await api('/api/hat/target-preview?'+query);
         if(request!==hatTargetRequest)return;
         hatTargetPreview=result;
+        updateOfflineButton();
         $('hat-target-preview-status').textContent=result.name+' · 合成目標曲線（相対 dB）';
         const left=48,right=canvas.width-20,top=14,bottom=canvas.height-32;
         const limits=hatOptions.target_limits;
@@ -1258,6 +1261,7 @@ async function refreshHatOptions(){
         renderDesignFields();
         hatOptions=state;
         updatePurpose();
+        captureGuide(state.development);
         $('hat-options-status').textContent=state.advanced?'FIR '+state.advanced.fir_taps+'タップ · 時間補正上限 '+state.advanced.timing_max_ms+' ms':'高度補正設定なし';
         await refreshHatTargetPreview();
     }catch(e){$('hat-options-status').textContent=e.message;}
@@ -1267,8 +1271,53 @@ function crossDescription(trial){
     return trial.frequency_hz+' Hz / '+(trial.family==='linkwitz_riley'?'Linkwitz-Riley':'Butterworth')+' '+trial.order+'次（'+(6*trial.order)+' dB/oct）';
 }
 let beforeDevelopment=null;
+let workMode='capture', lastPurpose='auto', sourceRequest=0, loadingSources=false;
+const workButtons=document.querySelectorAll('#measure [data-work]');
+function selectWork(mode){
+    if(hatStarting||hatOfflineBusy)return;
+    if(workMode==='other')lastPurpose=$('hat-purpose').value;
+    workMode=mode;
+    for(const button of workButtons)button.setAttribute('aria-pressed',String(button.dataset.work===mode));
+    $('capture-overview').hidden=mode!=='capture';
+    $('other-options').hidden=$('hat-acoustic-diagnostic').hidden=mode!=='other';
+    $('design-preferences').hidden=mode==='capture';
+    $('hat-offline-design').hidden=$('design-actions').hidden=mode!=='saved';
+    $('measurement-actions').hidden=mode==='saved';
+    $('hat-purpose').value=mode==='other'?lastPurpose:'development';
+    $('hat-confirm').checked=false;
+    updatePurpose();
+    updateStartState();
+    if(mode==='saved')refreshOfflineSources();
+    if(mode==='other'&&$('hat-input-reuse').checked)refreshOfflineSources();
+}
+for(const button of workButtons)button.onclick=()=>selectWork(button.dataset.work);
+function followMeasureLink(){
+    const id=location.hash.slice(1);
+    if(!['target-editor','hat-offline-design','hat-acoustic-diagnostic','hat-crossover-editor'].includes(id))return;
+    selectWork(['target-editor','hat-offline-design'].includes(id)?'saved':'other');
+    if($(id).tagName==='DETAILS')$(id).open=true;
+    $(id).scrollIntoView({block:'start'});
+}
+window.addEventListener('hashchange',followMeasureLink);
+function captureGuide(plan){
+    $('capture-positions').replaceChildren(...(plan?.positions||[]).map(p=>node('li',hatPositionName(p))));
+    $('capture-guide').textContent=plan?
+        [Math.ceil((plan.estimated_with_moves_seconds||plan.estimated_seconds)/60)+'分程度',
+         $('hat-snr-mode').selectedOptions[0].textContent,crossDescription(plan.fixed_crossover_trial)].join(' · '):
+        developmentSummary(null);
+    $('capture-detail').textContent=developmentSummary(plan);
+}
+function updateOfflineButton(){
+    const locked=hatStarting||hatRunning||hatOfflineBusy||busy;
+    $('hat-offline-start').disabled=locked||loadingSources||workMode!=='saved'||
+        !$('hat-offline-source').value||!hatTargetPreview||!hatRevision;
+    $('hat-offline-refresh').disabled=locked||loadingSources;
+    $('hat-offline-source').disabled=locked||loadingSources;
+    for(const button of workButtons)button.disabled=locked;
+}
+
 function developmentSummary(plan){
-    if(!plan)return hatOptions?.development_unavailable||'開発用の測定条件を確認できません。';
+    if(!plan)return hatOptions?.development_unavailable||'3点測定の条件を確認できません。機器設定を確認してください。';
     const paths=plan.outputs.length+plan.groups.length;
     const band=(plan.joint_ranges_hz||[]).map(([lo,hi])=>lo.toFixed(1)+'〜'+hi.toFixed(1)+' Hz').join('、');
     const short=Object.keys(plan.unsupported_ranges_hz||{});
@@ -1314,7 +1363,7 @@ function updatePurpose(){
         baseline:'基準 A と共通時間基準・合成応答を収録し、開始前の構成へ復元します。',
         input:'出力条件を固定し、左右の入力 EQ を共同設計します。各地点で L・R・同時の応答を検証します。'
     }[purpose];
-    $('hat-start').textContent={auto:'自動補正を開始',branches:'4ch独立測定・設計を開始',baseline:'基準 A を測定',development:'開発用の基準 A を測定',input:'入力 EQ の測定・検証を開始'}[purpose];
+    $('hat-start').textContent={auto:'自動補正を開始',branches:'4ch独立測定・設計を開始',baseline:'基準 A を測定',development:'条件を確認して3点測定へ',input:'入力 EQ の測定・検証を開始'}[purpose];
     const specified=['manual','fixed'].includes(cross.value);
     for(const key of ['frequency','order','family'])$('hat-cross-'+key).parentElement.hidden=!specified;
     $('hat-cross-description').hidden=cross.value!=='auto';
@@ -1339,7 +1388,7 @@ for(const id of ['hat-purpose','hat-layout','hat-cross-mode','hat-input-reuse','
 function updateStartState(){
     const rows=hatConfig?.outputs.filter(r=>r.enabled&&!r.muted&&r.approved)||[];
     const multi=$('hat-layout').value==='multi', input=$('hat-purpose').value==='input';
-    const reason=hatRunning?'測定または起動処理が進行中です。':hatStarting?'開始処理中です。':
+    const reason=workMode==='saved'?'保存データで設計中です。':hatRunning?'測定または起動処理が進行中です。':hatStarting?'開始処理中です。':
         hatPending?'結果・適用画面で現在の候補を採用または復元してください。':
         busy||hatSettingsBusy||sourceBusy||hatOfflineBusy?'他の処理が完了するまでお待ちください。':
         !hatOptions||!hatTargetPreview||!hatRevision?'設計条件とターゲットの読み込みを確認してください。':
@@ -1351,6 +1400,7 @@ function updateStartState(){
         !liveState?.available?'DSPとの接続を確認してください。':liveState.muted!==true?'再生画面で測定モードに切り替えてください。':'';
     $('hat-ready').textContent=reason||'開始前に条件を確認します。測定中は画面を開いたまま監視してください。';
     $('hat-start').disabled=Boolean(reason);
+    updateOfflineButton();
     $('prepare-link').hidden=liveState?.muted===true;
 }
 $('hat-start').onclick=async()=>{
@@ -1430,25 +1480,43 @@ $('hat-start').onclick=async()=>{
         sendHatHeartbeat();
         hatRunning=true;$('hat-confirm').checked=false;$('hat-combined-confirm').checked=false;$('hat-engine-confirm').checked=false;
         $('hat-history').value='';hatSelectedReport=null;
+        $('hat-progress').hidden=false;
         $('hat-progress').scrollIntoView();
     }catch(e){hatAlert(e.message);}
     finally{hatStarting=false;updateStartState();}
 };
 async function refreshOfflineSources(){
     const select=$('hat-offline-source'), old=select.value;
+    const request=++sourceRequest;
+    loadingSources=true;
+    $('hat-offline-status').textContent='現在の設定で使える測定を確認しています。';
+    updateOfflineButton();
     try{
         const sources=await api('/api/hat/offline-sources');
+        if(request!==sourceRequest)return;
         const reuse=$('hat-reuse-source'), prior=reuse.value;
         const triples=sources.filter(row=>row.positions.length===3);
         reuse.replaceChildren(new Option(triples.length?'基準 A を選択':'対応する3地点の基準 A なし',''),
             ...triples.map(row=>new Option(new Date(row.created_at*1000).toLocaleString()+' · '+row.id.slice(0,8),row.id)));
         if(triples.some(row=>row.id===prior))reuse.value=prior;
         updateStartState();
-        select.replaceChildren(...sources.map(row=>new Option(new Date(row.created_at*1000).toLocaleString()+' · '+row.positions.join(' / ')+' · '+row.id.slice(0,8),row.id)));
+        const ordered=[...triples,...sources.filter(row=>row.positions.length!==3)];
+        select.replaceChildren(...ordered.map(row=>new Option(row.positions.length+'点 · '+
+            new Date(row.created_at*1000).toLocaleString('ja-JP')+' · '+row.positions.map(hatPositionName).join(' / ')+' · '+row.id.slice(0,8),row.id)));
         if(sources.some(row=>row.id===old))select.value=old;
-        $('hat-offline-start').disabled=!sources.length||hatRunning;
-        $('hat-offline-status').textContent=sources.length?'基準Aを選択できます':'現在の設定に対応する基準Aがありません';
-    }catch(error){$('hat-offline-status').textContent=error.message;}
+        if(old!==select.value)$('hat-offline-results').replaceChildren();
+        $('hat-offline-status').textContent=ordered.length?
+            '利用できる測定 '+sources.length+'件（3点測定 '+triples.length+'件）。測定品質は設計時に確認します。':
+            '現在の設定に合う測定がありません。初回は「3点を測定」を選んでください。';
+    }catch(error){
+        if(request!==sourceRequest)return;
+        select.replaceChildren();
+        $('hat-reuse-source').replaceChildren();
+        $('hat-offline-results').replaceChildren();
+        $('hat-offline-status').textContent=error.message;
+    }finally{
+        if(request===sourceRequest){loadingSources=false;updateStartState();}
+    }
 }
 function renderOptimizationDetails(report,container){
     const fixed=value=>Number.isFinite(value)?value.toFixed(2):'—';
@@ -1674,16 +1742,26 @@ function renderOfflinePrediction(report,container=$('hat-offline-results')){
     container.append(download);
 }
 $('hat-offline-refresh').onclick=refreshOfflineSources;
-$('hat-offline-design').addEventListener('toggle',()=>{if($('hat-offline-design').open)refreshOfflineSources();});
+$('hat-offline-source').onchange=()=>{
+    $('hat-offline-results').replaceChildren();
+    $('hat-offline-status').textContent='測定を選択しました。音質を確認して設計してください。';
+    updateOfflineButton();
+};
 $('hat-offline-start').onclick=async()=>{
-    const button=$('hat-offline-start');button.disabled=true;hatOfflineBusy=true;
+    updateOfflineButton();
+    if($('hat-offline-start').disabled)return;
+    hatOfflineBusy=true;
+    updateOfflineButton();
+    $('hat-offline-results').replaceChildren();
     $('hat-offline-status').textContent='基準Aから候補を探索しています';
     try{
+        const targets=JSON.stringify(hatSelectedTargets());
         const report=await api('/api/hat/offline-design',{revision:hatRevision,target_revision:hatOptions.revision,targets:hatSelectedTargets(),id:$('hat-offline-source').value},120000);
+        if(JSON.stringify(hatSelectedTargets())!==targets)throw Error('音質条件が変更されました。再度設計してください。');
         renderOfflinePrediction(report);
         $('hat-offline-status').textContent='仮想比較完了（実機未適用）';
     }catch(error){$('hat-offline-status').textContent=error.message;}
-    finally{hatOfflineBusy=false;button.disabled=hatRunning||!$('hat-offline-source').value;}
+    finally{hatOfflineBusy=false;updateStartState();}
 };
 $('hat-stop').onclick=async()=>{
     try{await api('/api/stop',{});hatAlert('');}
@@ -2299,7 +2377,7 @@ async function hatPoll(){
         }).join(' ｜ '):'有効な出力の測定条件を設定してください。';
         updateDiagnosticControls(rows,multipoint);
         updateStartState();
-        $('hat-offline-start').disabled=hatRunning||hatStarting||hatOfflineBusy||!$('hat-offline-source').value||!hatTargetPreview;
+        $('hat-progress').hidden=!hatRunning&&!state.failure&&!state.progress;
         const progress=state.progress;
         hatResumeRequest=hatRunning&&!state.failure&&progress?.confirmation?{id:state.id,position:progress.position,confirmation:progress.confirmation}:null;
         $('hat-position-wait').hidden=!hatResumeRequest;
@@ -2357,6 +2435,7 @@ async function hatPoll(){
         }
         updateReportControls();
     }catch(e){
+        $('hat-progress').hidden=false;
         $('hat-measure-status').textContent='測定状態の確認に失敗しました。'+e.message;
         $('hat-mode-status').textContent='状態未確認';
         hatRevision=null;
@@ -2636,3 +2715,5 @@ $('hat-report-html').onclick=async()=>{
         link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
     }catch(error){$('hat-history-status').textContent=error.message;}
 };
+
+followMeasureLink();
