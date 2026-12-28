@@ -2717,3 +2717,43 @@ $('hat-report-html').onclick=async()=>{
 };
 
 followMeasureLink();
+
+const optURL='/api/hat/optimization';
+let optBusy=false,optTimer;
+async function optimization(action,extra={}){
+    if(optBusy)return;
+    optBusy=true;
+    clearTimeout(optTimer);
+    const start=$('opt-start'),box=$('opt-actions'),status=$('opt-state');
+    start.disabled=true;
+    try{
+        const data=await api(optURL,action?{action,confirmed:true,...extra}:undefined,60000);
+        box.replaceChildren();
+        status.textContent=data.stage?data.source.slice(0,8)+' · '+data.stage:'';
+        if(data.running){optTimer=setTimeout(()=>optimization(),2500);return;}
+        if(data.verified){
+            const s=data.summary;
+            status.textContent+=' ｜ '+(s.phase?'時間補正あり':'時間補正なし（共通基準不足または改善なし）')+' ｜ 目標偏差の予測 '+s.outputs.map((k,i)=>k+' '+s.before[i].toFixed(2)+' → '+s.after[i].toFixed(2)+' dB').join(' / ');
+            const select=node('select');
+            for(const [k,name] of Object.entries(data.slots))select.add(new Option(k+' · '+name,k));
+            const save=node('button','スロットに登録');
+            save.onclick=()=>{if(confirm('検証済み候補で登録先を更新しますか？ '+select.selectedOptions[0].textContent))optimization('register',{id:data.id,revision:data.revision,slot:Number(select.value)});};
+            box.append(select,save);
+            if(data.entry){
+                const apply=node('button','スロット '+data.slot+' をDSPに適用');
+                apply.onclick=()=>{if(confirm('ミュート中にDSPと起動設定を更新しますか？ ミュートは維持します。'))optimization('apply',{id:data.id,entry:data.entry});};
+                box.append(apply);
+            }
+            if(action)refreshSlots();
+        }
+        start.disabled=false;
+    }catch(e){status.textContent=e.message;start.disabled=false;}
+    finally{optBusy=false;}
+}
+$('opt-start').onclick=()=>{
+    updateOfflineButton();
+    if($('hat-offline-start').disabled){$('opt-state').textContent='測定データと設計条件を確認してください';return;}
+    if(confirm('選択した保存測定で総合設計と電気検証を開始しますか？'))optimization('start',{revision:hatRevision,target_revision:hatOptions.revision,targets:hatSelectedTargets(),id:$('hat-offline-source').value});
+};
+document.querySelector('[data-work=saved]').addEventListener('click',()=>optimization());
+if(workMode==='saved')optimization();

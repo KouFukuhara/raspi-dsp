@@ -1,0 +1,325 @@
+"""Saved measurements -> robust refinement -> file-only electrical verification."""
+from copy import deepcopy
+from datetime import date
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import uuid
+
+import numpy as np
+from scipy.io import wavfile
+
+from . import (advanced, camilla, combined, development_baseline, diagnostics, four_branch,
+               hat_profile as hp, input_design, measurement_model as mm, model, optimization,
+               parallel_input, robust_search, virtual_design)
+from .measurement import output_plan
+from .numerics import core
+from .paths import RUNS_DIR
+
+ROOT = RUNS_DIR/'web_design'
+read, write, digest = hp.read, model.atomic_json, model.fingerprint
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def refine(config, measured, mode, coherent):
+    """Refine real PEQ gains jointly with stereo balance, retaining validated FIR and timing."""
+    rows = output_plan(config)
+    ids = measured.outputs
+    freq = core.GRID
+    outputs = mode['outputs']
+    groups = four_branch.group_data(config, coherent, measured.positions)
+    valid = np.all(measured.valid, axis=2)
+    errors = []
+    for j, row in enumerate(rows):
+        key = row['id']
+        if key in outputs:
+            valid[:, j] &= np.isin(freq, outputs[key]['frequency_hz'])
+        else:
+            lo, hi = row['correction_hz']
+            valid[:, j] &= (freq >= lo) & (freq <= hi)
+        require(np.all(valid[:, j].sum(axis=1) > 0), '有効な帯域が不足しています')
+        data = measured.magnitude[:, j]
+        anchor = np.array([core.errors(y[:-1].mean(axis=0)[None], mask, config)[1][0]
+                           for y, mask in zip(data, valid[:, j])])
+        errors.append(data-anchor[:, None, None]-core.target(config))
+    errors = np.stack(errors, axis=1)
+    pairs = [(j, k, valid[:, j] & valid[:, k]) for j, a in enumerate(rows)
+             for k, b in enumerate(rows) if a['route']==[1,0] and b['route']==[0,1]
+             and a['protection_hz']==b['protection_hz'] and (valid[:, j]&valid[:, k]).any(axis=1).all()]
+    def rms(v, mask):
+        return np.sqrt(np.sum(np.where(mask, v*v, 0), axis=-1)/mask.sum(axis=-1))
+
+    def metrics(response, test):
+        db = core.db(response)
+        data = errors[:, :, -1] if test else errors[:, :, :-1].mean(axis=2)
+        corrected = data + db
+        terms = list(rms(corrected, valid).T)
+        for j, k, mask in pairs:
+            # A shared level reference is necessary for actual left/right balance.
+            raw = measured.magnitude
+            diff = raw[:, j]-raw[:, k]
+            diff = diff[:, -1] if test else diff[:, :-1].mean(axis=1)
+            terms.append(rms(diff+db[j]-db[k], mask))
+        return np.array(terms).T
+
+    params = [(key, i) for key in ids for i in range(len(mode['filters'][key]))]
+    def candidate(v):
+        filters = deepcopy(mode['filters'])
+        for (key, i), value in zip(params, v):
+            eq = filters[key][i]
+            eq['gain_db'] *= 1-.4*abs(float(value))
+        h = np.stack([input_design.filter_response(filters[k], mode['firs'].get(k), config['sample_rate'])
+                      for k in ids])
+        for j, row in enumerate(rows):
+            key = row['id']
+            h[j] *= np.exp(-2j*np.pi*freq*mode.get('delays', {}).get(key, 0)/config['sample_rate'])
+            if mode.get('polarities', {}).get(key, row.get('polarity', 1)) != row.get('polarity', 1):
+                h[j] *= -1
+        return filters, h
+
+    original = candidate(np.zeros(len(params)))[1]
+    policy = optimization.settings()['joint']
+    def scorer(test):
+        base = metrics(original, test)
+        weights = [1.]*len(ids)+[2.]*len(pairs)
+        limits = [.035]*len(ids)+[.01]*len(pairs)
+        def evaluate(batch):
+            result = []
+            for v in batch:
+                _, h = candidate(v)
+                scores = four_branch.score_groups(groups, h, test)
+                values = metrics(h, test)
+                if scores is None or any(s['gain_db'] < 0 for s in scores) or any(
+                    np.mean(outputs[k]['validation_before_db']-values[:, j]) < config['quality']['improvement_db']
+                    for j, k in enumerate(ids) if test and k in outputs):
+                    result.append(np.inf)
+                else:
+                    result.append(robust_search.loss(values[None], base, weights, np.ones(len(weights)),
+                                                     limits, policy['worst_position_weight'])[0])
+            return np.array(result)
+        return evaluate
+    final = original
+    filters = mode['filters']
+    if params:
+        train = scorer(False)
+        winner = min((robust_search.refine(train, len(params), seed=seed, batches=24, batch_size=12)
+                      for seed in (3, 17)), key=lambda trial: trial.loss)
+        confirmed = robust_search.confirm(winner, scorer(True))
+        filters, final = candidate(confirmed.parameters)
+    before = metrics(np.ones_like(final), True)
+    after = metrics(final, True)
+    return filters, dict(positions=measured.positions, phase=bool(mode.get('timing_verification_required')),
+                         modes=mode.get('branch_modes', {}), trials=576 if params else 0,
+                         refined=filters != mode['filters'], outputs=ids,
+                         before=before[:, :len(ids)].mean(axis=0).tolist(),
+                         after=after[:, :len(ids)].mean(axis=0).tolist())
+
+
+def line_recordings():
+    found = {}
+    for summary in sorted((RUNS_DIR/'hat_measurement').glob('*/diagnostic-summary.json'),
+                          key=lambda p:p.stat().st_mtime, reverse=True):
+        item = read(summary)
+        key = item.get('output')
+        if item.get('mode')!='loopback' or key not in diagnostics.LOOPBACK_PORTS or key in found:
+            continue
+        folder = hp.directory(summary.parent.name)
+        report = read(folder/'report.json')
+        diag = report.get('diagnostics', {})
+        port = diagnostics.LOOPBACK_PORTS[key]
+        if not (report.get('complete') and report.get('diagnostic_only') and diag.get('output')==key
+                and diag.get('input_channel')==port and diag.get('mode')=='loopback'
+                and diag.get('levels') and diag['levels'][0].get('valid')):
+            continue
+        wav = folder/'level-response-1-1-recording.wav'
+        if not wav.is_file():
+            continue
+        route = read(folder/'diagnostic-configuration.json')['mixers']['routing']['mapping']
+        if [r['dest']+1 for r in route if not r['mute']] != [port]:
+            continue
+        found[key] = (port, wav)
+    require(len(found)==2, '有効な保存電気測定（OUT 7・8 → IN 7・8）が必要です')
+    return sorted(found.values())
+
+
+def verify(config, native, manifest):
+    hp.check_slot_path(config, manifest, native)
+    camilla.check_configuration(native)
+    devices = native['devices']
+    channels = devices['capture']['channels']
+    signals = []
+    lines = line_recordings()
+    for port, path in lines:
+        fs, data = wavfile.read(path, mmap=True)
+        require(fs==config['sample_rate'] and data.ndim==2 and data.shape[1]>=port and
+                data.dtype==np.int32 and 0<len(data)<=fs*30, '電気測定波形の形式不一致')
+        signal = data[:, port-1].astype(float)/2**31
+        require(0<np.max(abs(signal))<.999 and
+                np.argmax(np.mean(data[::16].astype(float)**2, axis=0))==port-1, '電気測定入力不正')
+        signals.append(signal)
+    frames = max(map(len, signals))+fs//2
+    size = devices['chunksize']
+    frames = ((frames+size-1)//size)*size
+    rows = [r for r in manifest['outputs'] if not r['muted']]
+    active = [r['physical_channel']-1 for r in rows]
+    limits = 10**(np.array([r['cap_dbfs'] for r in rows])/20)
+    results = []
+    with tempfile.TemporaryDirectory(dir='/dev/shm') as folder:
+        folder = Path(folder)
+        test = deepcopy(native)
+        test['devices'].update(enable_rate_adjust=False,
+            capture=dict(type='RawFile', channels=channels, filename=str(folder/'in'), format='F64_LE'),
+            playback=dict(type='File', channels=config['physical_outputs'], filename=str(folder/'out'), format='F64_LE'))
+        write(folder/'config.json', test)
+        inputs = [config['input_channels'] if config['source']=='rca' else [1,2]]
+        if 'parallel_rca' in manifest:
+            inputs.append(manifest['parallel_rca']['profile']['inputs'])
+        for pair in inputs+[None]:
+            x = np.zeros((frames if pair else 64*size, channels))
+            if pair:
+                for ch, signal in zip(pair, signals):
+                    x[:len(signal),ch-1] = signal
+            else:
+                x[:,np.array(inputs).flatten()-1] = np.random.default_rng(45).uniform(-.99,.99,(len(x),2*len(inputs)))
+            x.astype('<f8').tofile(folder/'in')
+            subprocess.run(['camilladsp','-l','error','-g','0',str(folder/'config.json')],
+                           check=True, timeout=45, cwd=folder)
+            y = np.fromfile(folder/'out', dtype='<f8').reshape(len(x), config['physical_outputs'])
+            peak = np.max(abs(y[:, active]), axis=0)
+            require(np.all(np.isfinite(y)) and not np.delete(y, active, axis=1).any()
+                    and np.all(peak<=limits+1e-7), '電気検証で上限または未使用出力が不正です')
+            if pair:
+                error = float(abs(mm.render_linear(native, x)-y).max())
+                require(error<1e-8 and np.all(peak>0), '電気検証で信号経路が一致しません')
+                results.append(error)
+    return dict(lines=[p.parent.name for _,p in lines], max_error=max(results), stress=True)
+
+
+def run(folder):
+    request = read(folder/'request.json')
+    def stage(text, **data):
+        write(folder/'status.json', dict(stage=text, **data))
+    try:
+        with hp.hardware_lock(), tempfile.TemporaryDirectory(dir='/dev/shm') as tmp:
+            original = model.load()
+            require(digest(original)==request['revision'], '設定が変更されました')
+            source = hp.directory(request['id'])
+            cfg = development_baseline.offline_config(original, source)
+            cfg['target_points'] = request['target']
+            stage('保存測定の解析・独立フィルター探索')
+            result = virtual_design.from_run(source,cfg,settings_hash=digest(original),
+                                             independent=True,destination=Path(tmp)/'analysis')
+            require(result['selected']=='independent','独立反復で合格する候補がありません')
+            mode = result['modes']['independent']
+            stage('左右差と反復誤差の最適化')
+            measured = mm.load_model(source,cfg,settings_hash=digest(original))
+            filters, summary = refine(cfg, measured, mode, mm.validate_coherent_model(source,cfg,measured.positions))
+            cfg = four_branch.timed_config(cfg, mode.get('polarities',{}))
+            for row in output_plan(cfg):
+                row['cap_dbfs'] = min(row['cap_dbfs'], -5)
+            device = cfg['hat_workflow']['playback_device']
+            capture = device if cfg['source']=='rca' else cfg['hat_workflow']['airplay_capture_device']
+            native, manifest = combined.unity_playback(*camilla.protected_preview(cfg,capture,device,
+                filters=filters,firs=mode['firs'],delays=mode.get('delays')))
+            manifest.update(settings_hash=digest(original),provisional=True)
+            native,manifest = parallel_input.playback(original,native,manifest)
+            stage('保存電気波形でCamillaDSPを検証')
+            summary['electrical'] = verify(original,native,manifest)
+            report = dict(selected_filters=filters,selected_firs=mode['firs'],selected_delays=mode.get('delays',{}),
+                          target_points=cfg['target_points'],positions=measured.positions,source_run=source.name,
+                          provisional=True,complete=False,manual_design=True,verification=summary)
+            files = dict(candidate=native,manifest=manifest,report=report)
+            for name,value in files.items():
+                write(folder/(name+'.json'),value)
+            stage('電気検証合格・未適用',verified=True,summary=summary,hash=digest(files))
+    except Exception as exc:
+        stage(str(exc) if isinstance(exc,ValueError) else '設計・検証失敗 '+type(exc).__name__,failed=True)
+        raise
+
+
+def register(folder, slot, revision):
+    with hp.hardware_lock():
+        config = model.load()
+        require(not hp.pending() and digest(config)==read(folder/'request.json')['revision'], '設定または試聴状態を確認してください')
+        state = read(folder/'status.json')
+        files = {k:read(folder/(k+'.json')) for k in ('candidate','manifest','report')}
+        require(state.get('verified') and state['hash']==digest(files),'検証結果が一致しません')
+        entries = hp.slots()
+        require(type(slot) is int and str(slot) in entries and revision==digest(entries),'スロットを再確認してください')
+        dest = RUNS_DIR/'hat_measurement'/uuid.uuid4().hex
+        dest.mkdir()
+        for key,value in files.items():
+            write(dest/(key+'.json'),value)
+        entry = hp.snapshot_entry(dest,str(date.today())+' 総合最適化 '+folder.name[:6],config)
+        require(read(hp.directory(entry['id'])/'candidate.json')==files['candidate'],'検証構成が変更されました')
+        write(folder/'previous.json',entries)
+        entries[str(slot)] = entry
+        write(RUNS_DIR/'hardware_check/filter_slots.json',entries)
+        state.update(slot=slot,entry=entry['id'],stage='登録済み')
+        write(folder/'status.json',state)
+
+
+if __name__=='__main__':
+    os.nice(10)
+    run(ROOT/sys.argv[1])
+
+
+def latest():
+    return max(ROOT.glob('*/request.json'),key=lambda p:p.stat().st_mtime_ns,default=None)
+
+
+def status(server):
+    request = latest()
+    if not request:
+        return {}
+    folder = request.parent
+    state = read(folder/'status.json')
+    slots = hp.slots()
+    active = (server.job_kind=='optimization' and server.destination==folder and server.job.poll() is None)
+    if not active and not state.get('verified') and not state.get('failed'):
+        state.update(failed=True,stage='中断しました。再実行してください')
+    state.update(id=folder.name,source=read(request)['id'],running=active,revision=digest(slots),
+                 slots={k:v['name'] if v else '空き' for k,v in slots.items()})
+    return state
+
+
+def command(server, body):
+    from .server import hat_design_options, hat_target_selection
+    require(body.get('confirmed') is True and not hp.pending(),'操作の確認が必要です')
+    if body.get('action')=='start':
+        config = model.load()
+        available = hat_design_options(config)
+        require(body['revision']==digest(config) and body['target_revision']==available['revision'],'設定を再確認してください')
+        source = hp.directory(body['id'])
+        target = hat_target_selection(body['targets'],available)
+        folder = ROOT/uuid.uuid4().hex
+        folder.mkdir(parents=True)
+        write(folder/'status.json',dict(stage='準備中'))
+        write(folder/'request.json',dict(id=source.name,target=target['target_points'],revision=digest(config)))
+        server.job = subprocess.Popen([sys.executable,'-m','script.raspi_drc.web_design',folder.name],
+            cwd=Path(__file__).resolve().parents[2],env={**os.environ,'OPENBLAS_NUM_THREADS':'1','OMP_NUM_THREADS':'1'},
+            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        server.destination,server.job_kind=folder,'optimization'
+    else:
+        state=status(server)
+        require(state.get('verified') and state['id']==body['id'],'検証済み候補を再確認してください')
+        folder=ROOT/state['id']
+        if body['action']=='register':
+            register(folder,body['slot'],body['revision'])
+        elif body['action']=='apply':
+            slot=state['slot']
+            entry=hp.slots()[str(slot)]
+            require(entry and entry['id']==state['entry']==body['entry'] and
+                    entry['settings_hash']==digest(model.load()),'スロットまたは設定が変更されました')
+            hp.activate_slot(slot,model.load())
+            server.hat_audition_token=None
+            write(folder/'status.json',dict(read(folder/'status.json'),stage='適用済み・ミュート維持'))
+        else:
+            raise ValueError('操作不正')
+    return status(server)

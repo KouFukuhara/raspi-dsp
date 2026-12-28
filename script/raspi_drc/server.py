@@ -615,6 +615,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.json({'error': str(error)}, 400)
         elif self.path == '/api/hat/slots':
             self.json(hat_profile.slots())
+        elif self.path == '/api/hat/optimization':
+            from . import web_design
+            self.json(web_design.status(self.server))
         elif self.path == '/api/hat/offline-sources':
             config = load()
             rows=active_outputs(config)
@@ -1073,6 +1076,10 @@ class Handler(BaseHTTPRequestHandler):
                             raise
                         finally:
                             client.close()
+                elif self.path == '/api/hat/optimization':
+                    from . import web_design
+                    self.json(web_design.command(self.server,body))
+                    return
                 elif self.path == '/api/hat/offline-design':
                     if running:
                         raise ValueError('測定・適用ジョブの終了を待ってください')
