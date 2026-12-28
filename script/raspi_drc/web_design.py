@@ -13,7 +13,7 @@ from scipy.io import wavfile
 
 from . import (advanced, camilla, combined, development_baseline, diagnostics, four_branch,
                hat_profile as hp, input_design, measurement_model as mm, model, optimization,
-               parallel_input, robust_search, virtual_design)
+               parallel_input, robust_search, spatial, crossover, virtual_design)
 from .measurement import output_plan
 from .numerics import core
 from .paths import RUNS_DIR
@@ -27,7 +27,7 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def refine(config, measured, mode, coherent):
+def refine(config, measured, mode, coherent, batches=24, progress=None):
     """Joint PEQ/FIR depth search on the training repeats with a single held-out check."""
     rows = output_plan(config)
     ids = measured.outputs
@@ -118,8 +118,12 @@ def refine(config, measured, mode, coherent):
     final, filters, firs = original, mode['filters'], deepcopy(mode['firs'])
     if dimensions:
         train = scorer(False)
-        winner = min((robust_search.refine(train, dimensions, seed=seed, batches=24, batch_size=12)
-                      for seed in (3, 17)), key=lambda trial: trial.loss)
+        trials = []
+        for seed in (3,17):
+            trials.append(robust_search.refine(train, dimensions, seed=seed, batches=batches, batch_size=12))
+            if progress:
+                progress(len(trials)*batches*12,2*batches*12)
+        winner = min(trials,key=lambda trial:trial.loss)
         confirmed = robust_search.confirm(winner, scorer(True))
         filters, final, mix = candidate(confirmed.parameters)
         for k, amount in mix.items():
@@ -136,7 +140,7 @@ def refine(config, measured, mode, coherent):
     before = metrics(np.ones_like(final), True)
     after = metrics(final, True)
     return filters, firs, dict(positions=measured.positions, phase=bool(mode.get('timing_verification_required')),
-                         modes=mode.get('branch_modes', {}), trials=576 if dimensions else 0,
+                         modes=mode.get('branch_modes', {}), trials=batches*24 if dimensions else 0,
                          refined=filters != mode['filters'] or digest(firs)!=digest(mode['firs']), outputs=ids,
                          before=before[:, :len(ids)].mean(axis=0).tolist(),
                          after=after[:, :len(ids)].mean(axis=0).tolist())
@@ -224,8 +228,10 @@ def verify(config, native, manifest):
 
 def run(folder):
     request = read(folder/'request.json')
+    import time
+    started = time.time()
     def stage(text, **data):
-        write(folder/'status.json', dict(stage=text, **data))
+        write(folder/'status.json', dict(stage=text, started=started,elapsed=round(time.time()-started), **data))
     try:
         with hp.hardware_lock(), tempfile.TemporaryDirectory(dir='/dev/shm') as tmp:
             original = model.load()
@@ -234,6 +240,9 @@ def run(folder):
             require(read(source/'report.json').get('simulated') is False, '実測データが必要です')
             cfg = development_baseline.offline_config(original, source)
             cfg['target_points'] = request['target']
+            quality = request.get('quality','normal')
+            supplement = request.get('spatial')
+            data = spatial.load(original, source.name, supplement) if supplement else None
             stage('保存測定の解析・独立フィルター探索')
             result = virtual_design.from_run(source,cfg,settings_hash=digest(original),
                                              independent=True,destination=Path(tmp)/'analysis')
@@ -241,19 +250,56 @@ def run(folder):
             mode = result['modes']['independent']
             stage('左右差と反復誤差の最適化')
             measured = mm.load_model(source,cfg,settings_hash=digest(original))
-            filters, firs, summary = refine(cfg, measured, mode, mm.validate_coherent_model(source,cfg,measured.positions))
+            filters, firs, summary = refine(cfg, measured, mode, mm.validate_coherent_model(source,cfg,measured.positions),
+                hp.read(spatial.POLICY)['batches'][quality],lambda done,total: stage(f'PEQ・FIR 探索 {done} / {total} 案'))
             cfg = four_branch.timed_config(cfg, mode.get('polarities',{}))
             for row in output_plan(cfg):
                 row['cap_dbfs'] = min(row['cap_dbfs'], -5)
             device = cfg['hat_workflow']['playback_device']
             capture = device if cfg['source']=='rca' else cfg['hat_workflow']['airplay_capture_device']
-            native, manifest = combined.unity_playback(*camilla.protected_preview(cfg,capture,device,
-                filters=filters,firs=firs,delays=mode.get('delays')))
-            manifest.update(settings_hash=digest(original),provisional=True)
-            native,manifest = parallel_input.playback(original,native,manifest)
+            delays = mode.get('delays') or {}
+            def render(option,d,taps):
+                n,m = combined.unity_playback(*camilla.protected_preview(option,capture,device,
+                    filters=filters,firs=taps,delays=d))
+                m.update(settings_hash=digest(original),provisional=True)
+                return parallel_input.playback(original,n,m)
+            native,manifest = render(cfg,delays,firs)
+            summary['quality'] = quality
+            if data is not None:
+                stage('3地点の低域と中央の位相・群遅延を照合')
+                choices = [((cfg,firs),spatial.response(native,cfg))]
+                opts = crossover.search_options(cfg,output_plan(cfg))
+                for trial in opts['trials']:
+                    if trial['family']!='linkwitz_riley' or trial['order']!=4 or not 68<=trial['frequency_hz']<=135:
+                        continue
+                    alt = crossover.candidate_config(cfg,trial,opts)
+                    if alt!=cfg:
+                        try:
+                            candidate,_ = render(alt,delays,firs)
+                        except ValueError:
+                            continue
+                        choices.append(((alt,firs),spatial.response(candidate,alt)))
+                if quality!='quick':
+                    for bank in spatial.phase_bank(data,cfg,filters,firs,choices[0][1]):
+                        try:
+                            variant,_ = render(cfg,delays,bank)
+                        except ValueError:
+                            continue
+                        choices.append(((cfg,bank),spatial.response(variant,cfg)))
+                stage(f'位相・遅延・クロスオーバーの探索（{len(choices)} 構成）')
+                (cfg,selected),delays,expected,count,reason = spatial.search(data,cfg,choices,delays,quality)
+                summary['mixed_phase'] = selected is not firs
+                firs = selected
+                native,manifest = render(cfg,delays,firs)
+                require(np.allclose(spatial.response(native,cfg),expected,rtol=1e-6,atol=1e-8),'探索と実装の伝達関数が異なります')
+                comparison = spatial.compare(data,original | {'target_points':request['target']},native,hp.slots())
+                write(folder/'comparison.json',comparison)
+                summary.update(comparison_hash=digest(comparison),spatial=supplement,timing_trials=count,
+                    timing_result=reason,delays=delays,phase=summary['phase'] or reason=='confirmed',
+                    crossover=manifest['outputs'][0]['crossover'])
             stage('保存電気波形でCamillaDSPを検証')
             summary['electrical'] = verify(original,native,manifest)
-            report = dict(selected_filters=filters,selected_firs=firs,selected_delays=mode.get('delays',{}),
+            report = dict(selected_filters=filters,selected_firs=firs,selected_delays=delays,
                           target_points=cfg['target_points'],positions=measured.positions,source_run=source.name,
                           provisional=True,complete=False,manual_design=True,verification=summary)
             files = dict(candidate=native,manifest=manifest,report=report)
@@ -311,7 +357,9 @@ def status(server):
         if not current or current['id'] != state['entry']:
             state.pop('entry')
             state['stage'] = '登録先が変更されました'
-    state.update(id=folder.name,source=read(request)['id'],targets=read(request).get('targets'),running=active,revision=digest(slots),
+    request_data = read(request)
+    state.update(id=folder.name,source=request_data['id'],targets=request_data.get('targets'),running=active,
+                 spatial=request_data.get('spatial'),quality=request_data.get('quality','normal'),revision=digest(slots),
                  slots={k:v['name'] if v else '空き' for k,v in slots.items()})
     return state
 
@@ -326,10 +374,16 @@ def command(server, body):
         require(body['revision']==digest(config) and body['target_revision']==available['revision'],'設定を再確認してください')
         source = hp.directory(body['id'])
         target = hat_target_selection(body['targets'],available)
+        key = body.get('spatial')
+        quality = body.get('quality','normal')
+        require(quality in ('quick','normal','deep'), '探索精度が不正です')
+        if key is not None:
+            spatial.load(config,source.name,key)
         folder = ROOT/uuid.uuid4().hex
         folder.mkdir(parents=True)
         write(folder/'status.json',dict(stage='準備中'))
-        write(folder/'request.json',dict(id=source.name,target=target['target_points'],revision=digest(config)))
+        write(folder/'request.json',dict(id=source.name,target=target['target_points'],targets=body['targets'],
+            revision=digest(config),spatial=key,quality=quality))
         server.job = subprocess.Popen([sys.executable,'-m','script.raspi_drc.web_design',folder.name],
             cwd=Path(__file__).resolve().parents[2],env={**os.environ,'OPENBLAS_NUM_THREADS':'1','OMP_NUM_THREADS':'1'},
             stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)

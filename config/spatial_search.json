@@ -1,0 +1,14 @@
+{
+  "low_hz": [67.66, 136],
+  "doors_hz": [350, 1730],
+  "max_phase_repeat_deg": 15,
+  "max_repeat_db": 1.5,
+  "min_snr_db": 15,
+  "delay_samples": {"quick": 3, "normal": 10, "deep": 24},
+  "batches": {"quick": 6, "normal": 24, "deep": 72},
+  "max_bass_delta_db": 0.5,
+  "max_sum_regression_db": 0.1,
+  "min_improvement": 0.001,
+  "scales": [1, 1, 30, 1, 30],
+  "weights": [1, 1, 2, 1, 1]
+}
