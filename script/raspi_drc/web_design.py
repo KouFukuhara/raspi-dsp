@@ -28,7 +28,7 @@ def require(ok, message):
 
 
 def refine(config, measured, mode, coherent):
-    """Refine real PEQ gains jointly with stereo balance, retaining validated FIR and timing."""
+    """Joint PEQ/FIR depth search on the training repeats with a single held-out check."""
     rows = output_plan(config)
     ids = measured.outputs
     freq = core.GRID
@@ -69,21 +69,32 @@ def refine(config, measured, mode, coherent):
         return np.array(terms).T
 
     params = [(key, i) for key in ids for i in range(len(mode['filters'][key]))]
+    # Linear/mixed phase taps have explicit latency compensation. Never blend
+    # them with a zero-delay impulse. Cache FIR responses across proposals.
+    blend = [k for k in mode['firs'] if mode['branch_modes'][k] in ('fir', 'hybrid')]
+    fixed = {k:input_design.filter_response([], fir, config['sample_rate'])
+             for k, fir in mode['firs'].items()}
+    dimensions = len(params)+len(blend)
+
     def candidate(v):
         filters = deepcopy(mode['filters'])
         for (key, i), value in zip(params, v):
             eq = filters[key][i]
             eq['gain_db'] *= 1-.4*abs(float(value))
-        h = np.stack([input_design.filter_response(filters[k], mode['firs'].get(k), config['sample_rate'])
+        h = np.stack([input_design.filter_response(filters[k], None, config['sample_rate'])
                       for k in ids])
+        mix = dict(zip(blend, .4*np.abs(v[len(params):])))
         for j, row in enumerate(rows):
             key = row['id']
+            if key in fixed:
+                amount = mix.get(key, 0.)
+                h[j] *= (1-amount)*fixed[key]+amount
             h[j] *= np.exp(-2j*np.pi*freq*mode.get('delays', {}).get(key, 0)/config['sample_rate'])
             if mode.get('polarities', {}).get(key, row.get('polarity', 1)) != row.get('polarity', 1):
                 h[j] *= -1
-        return filters, h
+        return filters, h, mix
 
-    original = candidate(np.zeros(len(params)))[1]
+    original = candidate(np.zeros(dimensions))[1]
     policy = optimization.settings()['joint']
     def scorer(test):
         base = metrics(original, test)
@@ -92,7 +103,7 @@ def refine(config, measured, mode, coherent):
         def evaluate(batch):
             result = []
             for v in batch:
-                _, h = candidate(v)
+                _, h, _ = candidate(v)
                 scores = four_branch.score_groups(groups, h, test)
                 values = metrics(h, test)
                 if scores is None or any(s['gain_db'] < 0 for s in scores) or any(
@@ -104,19 +115,29 @@ def refine(config, measured, mode, coherent):
                                                      limits, policy['worst_position_weight'])[0])
             return np.array(result)
         return evaluate
-    final = original
-    filters = mode['filters']
-    if params:
+    final, filters, firs = original, mode['filters'], deepcopy(mode['firs'])
+    if dimensions:
         train = scorer(False)
-        winner = min((robust_search.refine(train, len(params), seed=seed, batches=24, batch_size=12)
+        winner = min((robust_search.refine(train, dimensions, seed=seed, batches=24, batch_size=12)
                       for seed in (3, 17)), key=lambda trial: trial.loss)
         confirmed = robust_search.confirm(winner, scorer(True))
-        filters, final = candidate(confirmed.parameters)
+        filters, final, mix = candidate(confirmed.parameters)
+        for k, amount in mix.items():
+            taps = np.asarray(firs[k])*(1-amount)
+            taps[0] += amount
+            firs[k] = taps.tolist()
+    for j, row in enumerate(rows):
+        key = row['id']
+        if key in firs:
+            advanced.validate_fir(config, row, firs[key], filters[key])
+            stats = advanced.impulse_metrics(firs[key], filters[key], freq, config['sample_rate'])
+            require(stats['pre_energy_db'] <= optimization.settings()['fir']['max_pre_energy_db'],
+                    'FIRの先行エネルギーが上限を超えました')
     before = metrics(np.ones_like(final), True)
     after = metrics(final, True)
-    return filters, dict(positions=measured.positions, phase=bool(mode.get('timing_verification_required')),
-                         modes=mode.get('branch_modes', {}), trials=576 if params else 0,
-                         refined=filters != mode['filters'], outputs=ids,
+    return filters, firs, dict(positions=measured.positions, phase=bool(mode.get('timing_verification_required')),
+                         modes=mode.get('branch_modes', {}), trials=576 if dimensions else 0,
+                         refined=filters != mode['filters'] or digest(firs)!=digest(mode['firs']), outputs=ids,
                          before=before[:, :len(ids)].mean(axis=0).tolist(),
                          after=after[:, :len(ids)].mean(axis=0).tolist())
 
@@ -210,6 +231,7 @@ def run(folder):
             original = model.load()
             require(digest(original)==request['revision'], '設定が変更されました')
             source = hp.directory(request['id'])
+            require(read(source/'report.json').get('simulated') is False, '実測データが必要です')
             cfg = development_baseline.offline_config(original, source)
             cfg['target_points'] = request['target']
             stage('保存測定の解析・独立フィルター探索')
@@ -219,19 +241,19 @@ def run(folder):
             mode = result['modes']['independent']
             stage('左右差と反復誤差の最適化')
             measured = mm.load_model(source,cfg,settings_hash=digest(original))
-            filters, summary = refine(cfg, measured, mode, mm.validate_coherent_model(source,cfg,measured.positions))
+            filters, firs, summary = refine(cfg, measured, mode, mm.validate_coherent_model(source,cfg,measured.positions))
             cfg = four_branch.timed_config(cfg, mode.get('polarities',{}))
             for row in output_plan(cfg):
                 row['cap_dbfs'] = min(row['cap_dbfs'], -5)
             device = cfg['hat_workflow']['playback_device']
             capture = device if cfg['source']=='rca' else cfg['hat_workflow']['airplay_capture_device']
             native, manifest = combined.unity_playback(*camilla.protected_preview(cfg,capture,device,
-                filters=filters,firs=mode['firs'],delays=mode.get('delays')))
+                filters=filters,firs=firs,delays=mode.get('delays')))
             manifest.update(settings_hash=digest(original),provisional=True)
             native,manifest = parallel_input.playback(original,native,manifest)
             stage('保存電気波形でCamillaDSPを検証')
             summary['electrical'] = verify(original,native,manifest)
-            report = dict(selected_filters=filters,selected_firs=mode['firs'],selected_delays=mode.get('delays',{}),
+            report = dict(selected_filters=filters,selected_firs=firs,selected_delays=mode.get('delays',{}),
                           target_points=cfg['target_points'],positions=measured.positions,source_run=source.name,
                           provisional=True,complete=False,manual_design=True,verification=summary)
             files = dict(candidate=native,manifest=manifest,report=report)
@@ -253,7 +275,7 @@ def register(folder, slot, revision):
         entries = hp.slots()
         require(type(slot) is int and str(slot) in entries and revision==digest(entries),'スロットを再確認してください')
         dest = RUNS_DIR/'hat_measurement'/uuid.uuid4().hex
-        dest.mkdir()
+        dest.mkdir(parents=True)
         for key,value in files.items():
             write(dest/(key+'.json'),value)
         entry = hp.snapshot_entry(dest,str(date.today())+' 総合最適化 '+folder.name[:6],config)
@@ -284,7 +306,12 @@ def status(server):
     active = (server.job_kind=='optimization' and server.destination==folder and server.job.poll() is None)
     if not active and not state.get('verified') and not state.get('failed'):
         state.update(failed=True,stage='中断しました。再実行してください')
-    state.update(id=folder.name,source=read(request)['id'],running=active,revision=digest(slots),
+    if state.get('entry'):
+        current = slots.get(str(state['slot']))
+        if not current or current['id'] != state['entry']:
+            state.pop('entry')
+            state['stage'] = '登録先が変更されました'
+    state.update(id=folder.name,source=read(request)['id'],targets=read(request).get('targets'),running=active,revision=digest(slots),
                  slots={k:v['name'] if v else '空き' for k,v in slots.items()})
     return state
 
@@ -292,6 +319,7 @@ def status(server):
 def command(server, body):
     from .server import hat_design_options, hat_target_selection
     require(body.get('confirmed') is True and not hp.pending(),'操作の確認が必要です')
+    require(not (RUNS_DIR/'usb_filter_trials'/'active.json').exists(), '試聴中の候補を先に復元してください')
     if body.get('action')=='start':
         config = model.load()
         available = hat_design_options(config)
@@ -308,18 +336,24 @@ def command(server, body):
         server.destination,server.job_kind=folder,'optimization'
     else:
         state=status(server)
-        require(state.get('verified') and state['id']==body['id'],'検証済み候補を再確認してください')
+        require(state.get('verified') and not state['running'] and state['id']==body['id'],'検証済み候補を再確認してください')
         folder=ROOT/state['id']
         if body['action']=='register':
             register(folder,body['slot'],body['revision'])
         elif body['action']=='apply':
+            require(state.get('entry'), '検証済み候補を登録してください')
             slot=state['slot']
             entry=hp.slots()[str(slot)]
             require(entry and entry['id']==state['entry']==body['entry'] and
                     entry['settings_hash']==digest(model.load()),'スロットまたは設定が変更されました')
-            hp.activate_slot(slot,model.load())
+            pinned = hp.directory(entry['id'])
+            verified = {k:read(folder/(k+'.json')) for k in ('candidate','manifest','report')}
+            require(digest(verified)==state['hash'] and read(pinned/'candidate.json')==verified['candidate']
+                    and verified['manifest'].get('parallel_rca',{}).get('profile')==
+                    parallel_input.profile(model.load(),verified['manifest']), '電気検証後に構成が変更されました')
+            hp.activate_slot(slot,model.load(),client_factory=hp.CamillaControl)
             server.hat_audition_token=None
-            write(folder/'status.json',dict(read(folder/'status.json'),stage='適用済み・ミュート維持'))
+            write(folder/'status.json',dict(read(folder/'status.json'),stage='適用操作完了（適用時はミュート）'))
         else:
             raise ValueError('操作不正')
     return status(server)

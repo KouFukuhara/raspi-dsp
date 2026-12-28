@@ -88,6 +88,10 @@ function showActiveSlot(s){
         const text=(selected?'✓ 適用中　':'')+button.dataset.caption;
         if(button.textContent!==text)button.textContent=text;
     }
+    $('slot-guide').textContent=!s?.available?'接続を確認しています。':
+        !s.muted?'切り替えるには先に「即時ミュート」を押してください。':
+        hatPending?'結果・適用で試聴中の候補を採用または復元してください。':
+        busy||hatRunning?'実行中の処理が終わるまで切り替えできません。':'';
     if(!slotLoading&&Date.now()-slotCheckedAt>15000)refreshSlots();
 }
 // The cabin trace is bound to the saved DSP hash. Never sum electrical dB curves to infer it.
@@ -1271,6 +1275,7 @@ function crossDescription(trial){
     return trial.frequency_hz+' Hz / '+(trial.family==='linkwitz_riley'?'Linkwitz-Riley':'Butterworth')+' '+trial.order+'次（'+(6*trial.order)+' dB/oct）';
 }
 let beforeDevelopment=null;
+let optBusy=false,optTimer,optData=null;
 let workMode='capture', lastPurpose='auto', sourceRequest=0, loadingSources=false;
 const workButtons=document.querySelectorAll('#measure [data-work]');
 function selectWork(mode){
@@ -1313,7 +1318,8 @@ function updateOfflineButton(){
         !$('hat-offline-source').value||!hatTargetPreview||!hatRevision;
     $('hat-offline-refresh').disabled=locked||loadingSources;
     $('hat-offline-source').disabled=locked||loadingSources;
-    for(const button of workButtons)button.disabled=locked;
+    for(const button of workButtons)button.disabled=hatStarting||hatOfflineBusy||hatRunning;
+    syncOptimization();
 }
 
 function developmentSummary(plan){
@@ -1432,7 +1438,7 @@ $('hat-start').onclick=async()=>{
             $('hat-delay-manual').checked?'手動の遅延・ゲイン・極性を試験':'',
             $('hat-peq-manual').checked?'手動の PEQ を試験':'',
             $('hat-purpose').value==='input'&&$('hat-input-reuse').checked?'再利用する基準 A　'+$('hat-reuse-source').value.slice(0,8):'',
-            '測定帯域と測定時の出力上限　'+$('hat-measure-conditions').textContent,
+            '測定帯域と測定時の出力上限　'+Array.from($('hat-measure-conditions').children,row=>row.textContent).join(' ｜ '),
             '最大 '+limits.max_job_seconds/60+' 分、累積音出し '+limits.max_total_signal_seconds/60+' 分',
             baseline?'候補の試験適用なし・電気ループバック測定なし':'候補の試験適用と復元を含みます。フィードバックは初回を含め最大2回です。',
             '停車中に音源を停止し、配線・アンプ音量・マイク位置'+(baseline?'':'・OUT7/IN7 と OUT8/IN8 のライン接続')+'を確認してください。'+microphoneCondition,
@@ -1505,6 +1511,7 @@ async function refreshOfflineSources(){
             new Date(row.created_at*1000).toLocaleString('ja-JP')+' · '+row.positions.map(hatPositionName).join(' / ')+' · '+row.id.slice(0,8),row.id)));
         if(sources.some(row=>row.id===old))select.value=old;
         if(old!==select.value)$('hat-offline-results').replaceChildren();
+        if(select.selectedOptions.length)select.title=select.selectedOptions[0].textContent;
         $('hat-offline-status').textContent=ordered.length?
             '利用できる測定 '+sources.length+'件（3点測定 '+triples.length+'件）。測定品質は設計時に確認します。':
             '現在の設定に合う測定がありません。初回は「3点を測定」を選んでください。';
@@ -1743,6 +1750,7 @@ function renderOfflinePrediction(report,container=$('hat-offline-results')){
 }
 $('hat-offline-refresh').onclick=refreshOfflineSources;
 $('hat-offline-source').onchange=()=>{
+    $('hat-offline-source').title=$('hat-offline-source').selectedOptions[0]?.textContent||'';
     $('hat-offline-results').replaceChildren();
     $('hat-offline-status').textContent='測定を選択しました。音質を確認して設計してください。';
     updateOfflineButton();
@@ -2370,11 +2378,15 @@ async function hatPoll(){
         if(!combinedEnabled)$('hat-timing').checked=false;
         $('hat-combined-confirm-row').hidden=true;
         $('hat-combined-confirm').disabled=hatRunning||busy;
-        $('hat-measure-conditions').textContent=measurementReady?rows.map(r=>{
+        const conditions=measurementReady?rows.map(r=>{
             const l=hatOptions?.approved_levels?.[r.id];
             if(!l)return r.name+' 条件未取得';
             return r.name+'（'+({none:'直結',unknown:'不明'}[l.network]||'ネットワークあり')+'） '+r.measurement_hz.join('–')+' Hz · 初期 '+l.initial_dbfs+' / 上限 '+l.cap_dbfs+' dBFS · 増音 '+l.step_db+' dB/段 · 最大 '+l.max_attempts+'回 / '+l.max_signal_seconds+'秒';
-        }).join(' ｜ '):'有効な出力の測定条件を設定してください。';
+        }):['有効な出力の測定条件を設定してください。'];
+        if($('hat-measure-conditions').dataset.last!==conditions.join('|')){
+            $('hat-measure-conditions').replaceChildren(...conditions.map(text=>node('li',text)));
+            $('hat-measure-conditions').dataset.last=conditions.join('|');
+        }
         updateDiagnosticControls(rows,multipoint);
         updateStartState();
         $('hat-progress').hidden=!hatRunning&&!state.failure&&!state.progress;
@@ -2529,15 +2541,16 @@ async function refreshSlots(){
                 catch(e){$('hat-slot-status').textContent=e.message;}
             };
             buttons.append(button);
-            const option=node('option','スロット '+number);option.value=number;select.append(option);
+            const option=node('option','スロット '+number+' · '+(entry?.name||'空き'));option.value=number;select.append(option);
         }
-        if(previous)select.value=previous;
+        if(previous&&Object.hasOwn(slots,previous))select.value=previous;
+        else select.value=Object.keys(slots).find(k=>!slots[k])||select.value;
     }catch(e){slotEntries=null;$('hat-slot-status').textContent=e.message;}
     finally{slotCheckedAt=Date.now();slotLoading=false;showActiveSlot(liveState);}
 }
 $('hat-slot-save').onclick=async()=>{
     const id=displayedHatReport()?.id;
-    if(!id||!canSaveSlot(displayedHatReport())||!confirm('スロット '+$('hat-slot-select').value+' に表示中の構成 '+id.slice(0,8)+' を登録しますか？ 実測の合否にかかわらず保存し、現在の入力で呼び出します。'))return;
+    if(!$('hat-slot-select').value||!id||!canSaveSlot(displayedHatReport())||!confirm($('hat-slot-select').selectedOptions[0].textContent+' に表示中の構成 '+id.slice(0,8)+' を登録しますか？ 実測の合否にかかわらず保存し、現在の入力で呼び出します。'))return;
     try{await api('/api/hat/slot-save',{id,slot:Number($('hat-slot-select').value),name:$('hat-slot-name').value,confirmed:true},20000);$('slot-save-status').textContent='スロットを保存しました。再生画面で選択できます。';await refreshSlots();}
     catch(e){$('slot-save-status').textContent=e.message;}
 };
@@ -2719,41 +2732,95 @@ $('hat-report-html').onclick=async()=>{
 followMeasureLink();
 
 const optURL='/api/hat/optimization';
-let optBusy=false,optTimer;
+
+function optMatches(){
+    return optData?.source===$('hat-offline-source').value&&
+        JSON.stringify(optData.targets)===JSON.stringify(hatSelectedTargets());
+}
+function syncOptimization(){
+    const start=$('opt-start');
+    const locked=optBusy||optData?.running||hatRunning||hatStarting||busy||hatOfflineBusy||hatPending;
+    start.disabled=Boolean(locked||$('hat-offline-start').disabled);
+    $('opt-refresh').disabled=optBusy;
+    if(!optData?.verified)return;
+    const matches=optMatches();
+    const guide=$('opt-guide');
+    if(guide)guide.textContent=!matches?'表示中の候補と測定または音質が異なります。元の条件を選ぶか、再設計してください。':
+        optData.entry&&liveState?.muted!==true?'適用するには上部の「即時ミュート」を押してください。':
+        optData.entry?'適用すると起動設定も更新されます。ミュートは維持されます。':'登録だけではDSPは変わりません。';
+    if($('opt-save'))$('opt-save').disabled=Boolean(locked||!matches);
+    if($('opt-apply'))$('opt-apply').disabled=Boolean(locked||!matches||liveState?.muted!==true||liveState?.state!=='Running');
+}
+function showOptimization(data){
+    const box=$('opt-actions'),review=$('opt-review');
+    box.replaceChildren();review.replaceChildren();
+    $('opt-state').textContent=data.stage?'測定 '+data.source.slice(0,8)+' · '+data.stage:'';
+    if(data.running){
+        const stop=node('button','最適化を中止');
+        stop.className='danger';
+        stop.onclick=()=>optimization('cancel',{id:data.id});
+        box.append(stop);
+        return;
+    }
+    if(!data.verified)return;
+    const s=data.summary;
+    review.append(node('p',s.positions.map(hatPositionName).join(' / ')+' · '+(data.targets||[]).join(' + ')),
+        node('p',s.phase?'共通時間基準で遅延を探索しました。':'共通基準不足または改善が見込めないため、遅延は変更していません。'),
+        node('h4','目標からのずれ（予測・小さいほど良好）'));
+    const table=node('table'),head=table.createTHead().insertRow(),body=table.createTBody();
+    for(const title of ['出力','方式','補正前','補正後'])head.append(node('th',title));
+    s.outputs.forEach((k,i)=>{
+        const row=body.insertRow();
+        const mode={off:'補正なし',hybrid:'併用',fir_linear:'線形FIR',fir_mixed:'混合FIR'}[s.modes[k]]||s.modes[k]?.toUpperCase();
+        for(const label of [k.toUpperCase(),mode,s.before[i].toFixed(2)+' dB',s.after[i].toFixed(2)+' dB'])row.insertCell().textContent=label;
+    });
+    const wrap=node('div');wrap.className='tablewrap';wrap.append(table);
+    const guide=node('p');guide.id='opt-guide';
+    review.append(wrap,node('p','電気検証合格 · 保存済み IN 7・8 波形と同時入力の負荷試験。車内での補正後実測は未実施です。'),guide);
+    const select=node('select');select.setAttribute('aria-label','登録先スロット');
+    for(const [k,name] of Object.entries(data.slots))select.add(new Option('スロット '+k+' · '+name,k));
+    select.value=String(data.entry?data.slot:Object.keys(data.slots).find(k=>data.slots[k]==='空き')||select.value);
+    const save=node('button','スロットに登録');save.id='opt-save';
+    save.onclick=()=>{
+        syncOptimization();
+        if(!save.disabled&&confirm(select.selectedOptions[0].textContent+' の登録内容を検証済み候補で更新しますか？'))
+            optimization('register',{id:data.id,revision:data.revision,slot:Number(select.value)});
+    };
+    box.append(select,save);
+    if(data.entry){
+        const apply=node('button','登録済みのスロット '+data.slot+' をDSPに適用');apply.id='opt-apply';
+        apply.onclick=()=>{
+            syncOptimization();
+            if(!apply.disabled&&confirm('登録済みのスロット '+data.slot+' をミュート中にDSPと起動設定に適用しますか？'))
+                optimization('apply',{id:data.id,entry:data.entry});
+        };
+        const playback=node('a','再生画面で確認 →');playback.href='#playback';
+        box.append(apply,playback);
+    }
+}
 async function optimization(action,extra={}){
     if(optBusy)return;
-    optBusy=true;
-    clearTimeout(optTimer);
-    const start=$('opt-start'),box=$('opt-actions'),status=$('opt-state');
-    start.disabled=true;
+    optBusy=true;clearTimeout(optTimer);syncOptimization();
+    $('opt-error').hidden=true;
+    if(action)$('opt-state').textContent='処理中です…';
     try{
-        const data=await api(optURL,action?{action,confirmed:true,...extra}:undefined,60000);
-        box.replaceChildren();
-        status.textContent=data.stage?data.source.slice(0,8)+' · '+data.stage:'';
-        if(data.running){optTimer=setTimeout(()=>optimization(),2500);return;}
-        if(data.verified){
-            const s=data.summary;
-            status.textContent+=' ｜ '+(s.phase?'時間補正あり':'時間補正なし（共通基準不足または改善なし）')+' ｜ 目標偏差の予測 '+s.outputs.map((k,i)=>k+' '+s.before[i].toFixed(2)+' → '+s.after[i].toFixed(2)+' dB').join(' / ');
-            const select=node('select');
-            for(const [k,name] of Object.entries(data.slots))select.add(new Option(k+' · '+name,k));
-            const save=node('button','スロットに登録');
-            save.onclick=()=>{if(confirm('検証済み候補で登録先を更新しますか？ '+select.selectedOptions[0].textContent))optimization('register',{id:data.id,revision:data.revision,slot:Number(select.value)});};
-            box.append(select,save);
-            if(data.entry){
-                const apply=node('button','スロット '+data.slot+' をDSPに適用');
-                apply.onclick=()=>{if(confirm('ミュート中にDSPと起動設定を更新しますか？ ミュートは維持します。'))optimization('apply',{id:data.id,entry:data.entry});};
-                box.append(apply);
-            }
-            if(action)refreshSlots();
-        }
-        start.disabled=false;
-    }catch(e){status.textContent=e.message;start.disabled=false;}
-    finally{optBusy=false;}
+        optData=await api(optURL,action?{action,confirmed:true,...extra}:undefined,60000);
+        showOptimization(optData);
+        if(optData.running)optTimer=setTimeout(()=>optimization(),2500);
+        if(action==='register'||action==='apply'){await refreshSlots();await live();}
+    }catch(e){
+        $('opt-state').textContent='';
+        $('opt-error').hidden=false;$('opt-error').textContent=e.message+' 「状態を再確認」で最新の状態を取得できます。';
+        optData=null;$('opt-review').replaceChildren();$('opt-actions').replaceChildren();
+    }finally{optBusy=false;syncOptimization();}
 }
+$('opt-refresh').onclick=()=>optimization();
 $('opt-start').onclick=()=>{
     updateOfflineButton();
-    if($('hat-offline-start').disabled){$('opt-state').textContent='測定データと設計条件を確認してください';return;}
-    if(confirm('選択した保存測定で総合設計と電気検証を開始しますか？'))optimization('start',{revision:hatRevision,target_revision:hatOptions.revision,targets:hatSelectedTargets(),id:$('hat-offline-source').value});
+    if($('opt-start').disabled)return;
+    if(confirm($('hat-offline-source').selectedOptions[0].textContent+' で総合設計と電気検証を開始しますか？ 登録と適用は別途確認します。'))
+        optimization('start',{revision:hatRevision,target_revision:hatOptions.revision,targets:hatSelectedTargets(),id:$('hat-offline-source').value});
 };
 document.querySelector('[data-work=saved]').addEventListener('click',()=>optimization());
 if(workMode==='saved')optimization();
+window.addEventListener('hashchange',()=>{if(workMode==='saved'&&!$('measure').hidden)optimization();});

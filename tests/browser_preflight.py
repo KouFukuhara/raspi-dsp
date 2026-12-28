@@ -37,6 +37,7 @@ def exercise(browser,width):
     live=dict(available=True,muted=True,state='Running',output_channels=8,clipped_samples=0)
     sources=[dict(id='c'*32,positions=['driver_center'],created_at=2),
              dict(id='b'*32,positions=options['positions'],created_at=1)]
+    optimization={}
     posts=[]
     errors=[]
     dialogs=[]
@@ -49,13 +50,27 @@ def exercise(browser,width):
         if path in ('/','/app.js','/style.css'):
             return route.fulfill(path=WEB/(path[1:] or 'index.html'))
         data={'/api/hat/options':options,'/api/settings':cfg,'/api/live':live,
-              '/api/hat/offline-sources':sources,
+              '/api/hat/offline-sources':sources,'/api/hat/optimization':optimization,
               '/api/hat/target-preview':preview,'/api/hat/status':state,
               '/api/measurement/filter-profile/manual':dict(profile=dict(outputs=[]),limits=dict(frequency_hz=[100,2000],gain_db=[-6,0],q=[1,3],max_filters=3)),
               '/api/hat/history':[],'/api/hat/slots':[],'/api/measurement/status':dict(busy=False)}.get(path,{})
         if route.request.method=='POST':
             payload=route.request.post_data_json
             posts.append((path,payload))
+            if path=='/api/hat/optimization':
+                assert payload['confirmed'] is True
+                if payload['action']=='start':
+                    optimization.update(stage='検証済み', verified=True, slots={'1':'既存','2':'空き'},
+                        source=payload['id'], targets=payload['targets'], id='d'*32,revision='test',
+                        summary=dict(positions=options['positions'],phase=False,modes=dict(out1='hybrid'),
+                                     outputs=['out1'],before=[3.0],after=[1.5]))
+                elif payload['action']=='register':
+                    assert payload['slot']==2
+                    optimization.update(slot=2, entry='e'*32, stage='登録済み')
+                elif payload['action']=='apply':
+                    assert payload['entry']==optimization['entry']
+                    optimization.update(stage='適用操作完了')
+                data=optimization
             if path=='/api/hat/offline-design':
                 data=offline_fixture()
             if path=='/api/hat/start':
@@ -120,6 +135,18 @@ def exercise(browser,width):
         assert '反復間の変動' in page.inner_text('#hat-offline-results')
         assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
         assert [p['id'] for path,p in posts if path=='/api/hat/offline-design']==['b'*32]
+        page.click('#opt-start')
+        page.wait_for_selector('#opt-save:enabled')
+        assert '1.50 dB' in page.inner_text('#opt-review')
+        page.select_option('#hat-offline-source','c'*32)
+        assert page.is_disabled('#opt-save')
+        page.select_option('#hat-offline-source','b'*32)
+        page.click('#opt-save')
+        page.wait_for_selector('#opt-apply:enabled')
+        assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
+        page.click('#opt-apply')
+        page.wait_for_function("document.getElementById('opt-state').textContent.includes('適用操作完了')")
+        assert [p['action'] for path,p in posts if path=='/api/hat/optimization']==['start','register','apply']
         sources.clear()
         page.click('#hat-offline-refresh')
         page.wait_for_function("document.getElementById('hat-offline-status').textContent.includes('ありません')")
@@ -139,6 +166,6 @@ if __name__=='__main__':
     with sync_playwright() as playwright:
         browser=playwright.chromium.launch(headless=True,args=['--disable-background-networking'])
         print('Chromium',browser.version)
-        for width in (390,1280):
+        for width in (360,390,1280):
             exercise(browser,width)
         browser.close()

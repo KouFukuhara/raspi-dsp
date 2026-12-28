@@ -818,6 +818,14 @@ class Handler(BaseHTTPRequestHandler):
                     finally:
                         client.close()
                     self.server.hat_audition_token = None
+                elif self.path == '/api/hat/optimization' and body.get('action')=='cancel':
+                    if (body.get('confirmed') is not True or not running or self.server.job_kind!='optimization'
+                            or self.server.destination.name!=body.get('id') or job.poll() is not None):
+                        raise ValueError('指定の最適化は実行中ではありません')
+                    job.terminate()
+                    from . import web_design
+                    self.json(web_design.status(self.server))
+                    return
                 elif self.path == '/api/stop':
                     if job is not None and job.poll() is None:
                         job.terminate()

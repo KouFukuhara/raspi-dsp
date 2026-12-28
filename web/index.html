@@ -20,8 +20,8 @@
 <div id="active-slot" role="status">スロット確認中</div>
 <section id="source-control"><div class="section-heading"><h2>入力音源・運用モード</h2></div><div class="controls"><select id="source" aria-label="入力音源" disabled><option value="rca">RCA アナログ入力</option><option value="airplay">AirPlay 受信</option></select><button class="secondary" id="source-save" disabled>入力音源を切替</button></div><p id="source-status" role="status">音源設定を読込中</p><div id="hat-mode"><div class="controls"><button id="hat-mode-play" disabled>音楽を再生</button><button class="secondary" id="hat-mode-measure" disabled>測定モードへ</button></div><p id="hat-mode-guide" role="status">DSP状態を読み込んでいます。</p></div></section>
 <section id="hat-preset-slots"><h2>フィルタースロット</h2>
-<p>ミュート中に選択して、確認後に起動設定を切り替えます。<a href="#results">結果から登録</a></p>
-<p id="hat-comparison-status" hidden></p><div id="hat-slots" class="controls"></div><p id="hat-slot-status" role="status"></p></section>
+<p>ミュート中に選択して、確認後に起動設定を切り替えます。<a href="#hat-offline-design">保存測定から設計</a>　<a href="#save-slot">結果から登録</a></p>
+<p id="hat-comparison-status" hidden></p><p id="slot-guide"></p><div id="hat-slots" class="controls"></div><p id="hat-slot-status" role="status"></p></section>
 <div id="limiter-review"></div>
 <div class="cards"><article><small>DSP状態</small><strong id="dsp-state">—</strong></article><article><small>出力</small><strong id="dsp-channels">—</strong></article><article><small>クリップ</small><strong id="dsp-clips">—</strong></article></div>
 <section id="hat-active-response" hidden></section>
@@ -97,16 +97,17 @@
 <div class="controls target-editor-actions"><button id="target-add-point" class="secondary" disabled>制御点を追加</button><button id="target-save" disabled>手動ターゲットを保存</button><button id="target-save-design" hidden disabled>保存して設計する</button></div><p id="target-editor-status" role="status">設定を読込中</p></details>
 </div>
 <div id="design-actions" hidden>
-<section><h3>総合最適化</h3><p>保存した測定から4出力を独立設計し、保存電気波形で検証します。音出しなし。登録と適用は個別に確認します。</p><button id="opt-start" disabled>総合設計・電気検証</button><p id="opt-state" role="status"></p><div id="opt-actions" class="controls"></div></section>
-<button id="hat-offline-start" disabled>フィルターを設計・比較</button>
-<p>保存した測定から補正後の特性を予測します。DSPやスロットは変更しません。</p>
+<section id="optimization-panel"><div class="section-heading"><h3>総合最適化</h3><button class="secondary" id="opt-refresh">状態を再確認</button></div><p>保存した測定から4出力を独立設計し、保存電気波形で検証します。音出しなし。登録と適用は個別に確認します。</p><button id="opt-start" disabled>総合設計・電気検証</button><p id="opt-state" role="status"></p>
+<p id="opt-error" role="alert" hidden></p><div id="opt-review"></div><div id="opt-actions" class="controls"></div></section>
+<button id="hat-offline-start" class="secondary" disabled>予測グラフだけを比較</button>
+<p>こちらは別の比較計算です。総合最適化の候補やスロットは変更しません。</p>
 <div id="hat-offline-results"></div>
 </div>
 <div id="measurement-actions">
 <label class="confirmation" hidden><input id="hat-diagnostic-optimization" type="checkbox"> 自動補正にTHD・音量別周波数特性の制約と候補再測定を追加（固定1点・追加音出し）</label>
 <label id="hat-engine-confirm-row" class="confirmation" hidden><input id="hat-engine-confirm" type="checkbox"> 停車し安全な換気環境で、エンジン回転数・送風・アンプ音量を一定に保ちます。</label>
 <h3>測定時の保護条件</h3>
-<p id="hat-measure-conditions"></p>
+<ul id="hat-measure-conditions"></ul>
 <label id="hat-retry-box" hidden>欠測地点の補足 <select id="hat-retry"><option value="">新規測定</option></select></label>
 <label class="confirmation" hidden><input id="hat-confirm" type="checkbox"> 配線・アンプ音量・UMIK-1 本体ラベルの番号 7129322（90°校正）・測定位置・測定時の出力上限を確認しました。音源を停止し、現場で監視します。</label>
 <label id="hat-combined-confirm-row" class="confirmation" hidden><input id="hat-combined-confirm" type="checkbox"> 複数出力の同時測定を承認します。各出力の承認済み測定上限から同時出力数に応じて共通上限を設定し、低レベルから音響反応と出力を確認して段階的に試験します。</label>
@@ -131,7 +132,7 @@
 </div>
 <div id="results" class="view" hidden>
 <section id="report-view"><div class="section-heading"><h2>測定結果と履歴</h2><a id="candidate-jump" href="#current-candidate" hidden>試聴・採用・復元へ ↓</a></div>
-<div class="controls"><label>測定結果 <select id="hat-history"><option value="">現在の測定</option></select></label><button id="hat-history-refresh" class="secondary">履歴更新</button><button id="hat-report-html" class="secondary" disabled>フィルターレポート</button><button id="hat-export" class="secondary" disabled>結果をダウンロード</button><button id="hat-export-filters" class="secondary" disabled>フィルターをダウンロード</button></div>
+<p><a href="#hat-offline-design">保存測定からフィルターを設計・登録・適用 →</a></p><div class="controls"><label>測定結果 <select id="hat-history"><option value="">現在の測定</option></select></label><button id="hat-history-refresh" class="secondary">履歴更新</button><button id="hat-report-html" class="secondary" disabled>フィルターレポート</button><button id="hat-export" class="secondary" disabled>結果をダウンロード</button><button id="hat-export-filters" class="secondary" disabled>フィルターをダウンロード</button></div>
 <p id="hat-history-status" role="status"></p><p id="report-context"></p>
 <details id="exchange">
 <summary>miniDSP・Dirac Live に書き出す</summary>
@@ -181,9 +182,9 @@
 </section>
 <section id="protection-section"><div class="section-heading"><h2>配線・スピーカー保護設定</h2><button id="hat-settings-refresh" class="secondary">設定再読込</button></div>
 <div class="hardware-grid"><div><small>物理入出力（設定）</small><strong id="hat-physical">—</strong></div><div><small>有効予定出力</small><strong id="hat-enabled">—</strong></div><div><small>保護帯域設定済み</small><strong id="hat-protected">—</strong></div></div>
-<p id="hat-input-map">入力割当を確認中</p>
+<p><a href="#hat-routing">入出力の経路図へ ↓</a>　<a href="#devices-section">接続機器へ ↓</a></p><p id="hat-input-map">入力割当を確認中</p>
 <p>再生周波数レンジは測定・補正にも使用します。IN 7・8 と OUT 7・8 は電気測定専用です。RCA通常再生中の IN 3・4 は音響補正を通さず、帯域分割と保護を維持します。</p>
-<div class="tablewrap"><table class="hat-output-table"><thead><tr><th>物理DAC</th><th>出力・機種</th><th>有効</th><th>再生周波数レンジ（Hz）</th></tr></thead><tbody id="hat-outputs"></tbody></table></div>
+<p class="scroll-hint">表を左右にスクロールして、各出力の保護条件を確認できます。</p><div class="tablewrap" tabindex="0" aria-label="出力別保護条件"><table class="hat-output-table"><thead><tr><th>物理DAC</th><th>出力・機種</th><th>有効</th><th>再生周波数レンジ（Hz）</th></tr></thead><tbody id="hat-outputs"></tbody></table></div>
 <p id="hat-settings-status" role="status">設定を読込中</p>
 </section>
 <section id="hat-routing"><div class="section-heading"><h2>入出力ルーティング</h2><span id="hat-routing-status" class="filter-state-badge">確認中</span></div><div id="hat-routing-diagram"></div><p id="hat-routing-spare"></p></section>
