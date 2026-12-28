@@ -22,7 +22,7 @@ from .usb_level_check import FS, require, decode
 
 
 MODES = ('thd','levels','spl','spl_reference','loopback')
-LOOPBACK_PORTS = {'out7': 3, 'out8': 4}
+LOOPBACK_PORTS = {'out7': 7, 'out8': 8}
 
 
 def loopback_config(config, output):
@@ -31,7 +31,7 @@ def loopback_config(config, output):
     cfg = deepcopy(config)
     require(not set(cfg['input_channels']) & set(LOOPBACK_PORTS.values()), '専用ADCが音楽入力に割り当てられています')
     row = next(r for r in cfg['outputs'] if r['id'] == output)
-    require(row['physical_channel'] == LOOPBACK_PORTS[output]+4 and not row['enabled'],
+    require(row['physical_channel'] == LOOPBACK_PORTS[output] and not row['enabled'],
             '専用DACがスピーカー出力に割り当てられています')
     row.update(name='ラインループバック OUT '+str(row['physical_channel']), model='RASPIAUDIO line',
                enabled=True, muted=False, approved=True, route=[1,0], network='none',

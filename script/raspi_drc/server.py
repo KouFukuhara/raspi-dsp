@@ -179,6 +179,22 @@ def live_dsp():
                                   muted=bool(row.get('mute') or not any(not source.get('mute') and
                                       (source.get('scale')!='linear' or source['gain']!=0) for source in row['sources'])))
                              for row in mixer['mapping']]
+        comparison_inputs = []
+        if 'comparison_sum' in (config.get('mixers') or {}):
+            # Internal mixer buses are not physical DAC channels.
+            expanded = {r['channel']-1:r for r in output_routes}
+            output_routes = []
+            for row in config['mixers']['comparison_sum']['mapping']:
+                sources = []
+                for bus in row['sources']:
+                    if bus.get('mute') or expanded[bus['channel']]['muted']:
+                        continue
+                    for src in expanded[bus['channel']]['sources']:
+                        dry = bus['channel']>=devices['playback']['channels']
+                        if dry:
+                            comparison_inputs.append(src['channel']+1)
+                        sources.append(dict(src,comparison=dry))
+                output_routes.append(dict(channel=row['dest']+1,sources=sources,muted=bool(row.get('mute') or not sources)))
         applied = []
         for step in pipeline:
             if step.get('type') != 'Filter' or step.get('bypassed'):
@@ -212,11 +228,11 @@ def live_dsp():
         from .level_review import input_limiter
         volume, muted = client.command('GetVolume'), client.command('GetMute')
         peaks = client.command('GetCaptureSignalPeak')
-        return dict(available=True, title=config['title'], state=client.command('GetState'),
+        return dict(available=True, title=config.get('title'), state=client.command('GetState'),
                     volume_db=volume, muted=muted, input_limiter=input_limiter(config,peaks,volume,muted),
                     clipped_samples=client.command('GetClippedSamples'),
                     input_peak_dbfs=peaks,
-                    active_input_channels=active_inputs,
+                    active_input_channels=active_inputs, comparison_inputs=sorted(set(comparison_inputs)),
                     output_peak_dbfs=client.command('GetPlaybackSignalPeak'),
                     sample_rate=devices['samplerate'], capture=devices['capture']['device'],
                     playback=devices['playback']['device'], output_channels=devices['playback']['channels'],
@@ -228,6 +244,47 @@ def live_dsp():
     finally:
         if client is not None:
             client.close()
+
+
+def playback_response(server, expected_hash):
+    """Only expose curves for the active configuration. Cache one set in RAM."""
+    from .measurement_model import pipeline_responses
+    import numpy as np
+    with server.response_lock:
+        client = Camilla()
+        try:
+            native = json.loads(client.command('GetConfigJson'))
+            if client.command('GetState') != 'Running' or fingerprint(native) != expected_hash:
+                raise ValueError('DSP構成が変更されました')
+        finally:
+            client.close()
+        cached = server.response_cache
+        if cached and cached['configuration_hash'] == expected_hash:
+            return cached
+        rate = native['devices']['samplerate']
+        frequency = np.geomspace(20, min(20000, rate*.49), 1000)
+        routing = native['mixers']['routing']['mapping']
+        inputs = sorted({s['channel']+1 for row in routing if not row.get('mute')
+                         for s in row['sources'] if not s.get('mute')})
+        paths = []
+        for channel in inputs:
+            matrix = pipeline_responses(native, channel, frequency)
+            for output, transfer in enumerate(matrix, 1):
+                if not np.any(transfer):
+                    continue
+                gain = 20*np.log10(np.maximum(abs(transfer), 1e-12))
+                if not np.isfinite(gain).all():
+                    raise ValueError('周波数応答が不正です')
+                paths.append(dict(input=channel, output=output, db=gain.round(3).tolist()))
+        paths.sort(key=lambda row: (row['output'],row['input']))
+        result = dict(configuration_hash=expected_hash, frequency_hz=frequency.tolist(), paths=paths)
+        path = RUNS_DIR/'hardware_check'/'playback_curves'/(expected_hash+'.json')
+        if path.is_file():
+            curve = hat_profile.read(path)
+            if curve['configuration_hash']==expected_hash:
+                result['cabin'] = curve
+        server.response_cache = result
+        return result
 
 
 def real_status(server):
@@ -287,6 +344,8 @@ class Server(ThreadingHTTPServer):
     def __init__(self, port, host='0.0.0.0'):
         super().__init__((host, port), Handler)
         self.lock = threading.Lock()
+        self.response_lock = threading.Lock()
+        self.response_cache = None
         self.boot_pending = threading.Event()
         self.boot_cancel = threading.Event()
         self.boot_complete = threading.Event()
@@ -499,6 +558,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(dict(available=False, booting=True, state='Starting'))
             else:
                 self.json(live_dsp())
+        elif urlsplit(self.path).path == '/api/hat/response':
+            try:
+                query = parse_qs(urlsplit(self.path).query, max_num_fields=1)
+                self.json(playback_response(self.server, query['hash'][0]))
+            except (OSError, ValueError, KeyError, IndexError, TypeError, RuntimeError):
+                self.json({'error':'現在のDSP構成の周波数特性を取得できません'}, 409)
         elif self.path == '/api/measurement/settings':
             try:
                 config = measurement_settings()
@@ -1042,6 +1107,8 @@ class Handler(BaseHTTPRequestHandler):
                         if not isinstance(diagnostic_request,dict):
                             raise ValueError('診断測定条件不正')
                         diagnostic_request=diagnostics.request(config,**diagnostic_request)
+                        if diagnostic_request['mode']=='loopback' and diagnostic_request['output'] not in diagnostics.LOOPBACK_PORTS:
+                            raise ValueError('電気測定は専用のOUT 7・8を選択してください')
                         if diagnostic_request['mode']=='loopback' and body.get('loopback_confirmed') is not True:
                             raise ValueError('アンプ切離し・ラインループバック配線の明示承認が必要です')
                         if diagnostic_request['mode']=='spl_reference' and body.get('reference_confirmed') is not True:

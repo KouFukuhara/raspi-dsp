@@ -1068,7 +1068,7 @@ class RaspiDrcTest(unittest.TestCase):
         if executable is None or 'CamillaDSP 4.1.3 ' not in subprocess.check_output([executable,'--version'],text=True):
             self.skipTest('CamillaDSP 4.1.3が未導入')
         configurations = ((4, 'rca'), (6, 'airplay'), (8, 'rca'))
-        for count, source, peak_limit in ((count, source, mode) for count, source in configurations for mode in (False, True)):
+        for count, source, peak_limit in ((count, source, mode) for count, source in configurations for mode in (False, True, 'final_only')):
             with self.subTest(count=count,source=source,peak_limit=peak_limit), tempfile.TemporaryDirectory() as folder:
                 config = copy.deepcopy(self.config)
                 template = config['outputs'][0]
@@ -1082,10 +1082,14 @@ class RaspiDrcTest(unittest.TestCase):
                 for row in config['outputs'][4:count]:
                     row.update(protection_hz=[3000,20000], measurement_hz=[4000,16000], correction_hz=[5000,12000])
                 filt = dict(type='PK', frequency_hz=800, gain_db=-2, q=1.4)
+                legacy=peak_limit is True
                 preview, manifest = protected_preview(config,'hw:CARD=Mock,DEV=0','hw:CARD=Mock,DEV=0',
-                                                       filters=None if peak_limit else {'out1': [filt]},
-                                                       limit_playback_input=peak_limit)
-                self.assertEqual(manifest['mode'], 'protected_playback' if peak_limit else 'protected_peq')
+                                                       filters=None if legacy else {'out1': [filt]},
+                                                       limit_playback_input=legacy)
+                self.assertEqual(manifest['mode'], 'protected_playback' if legacy else 'protected_peq')
+                if peak_limit=='final_only':
+                    from script.raspi_drc.combined import unity_playback
+                    preview,manifest=unity_playback(preview,manifest)
                 with self.assertRaises(ValueError):
                     protected_preview(config,'hw:CARD=Mock,DEV=0','hw:CARD=Mock,DEV=0',
                                       filters={'out1': [dict(filt, gain_db=2)]})
@@ -1111,17 +1115,25 @@ class RaspiDrcTest(unittest.TestCase):
                         self.assertFalse(np.any(y[:,index]))
                     else:
                         sos = protection_sos(row, config['sample_rate'])
-                        if row['id'] == 'out1' and not peak_limit:
+                        if row['id'] == 'out1' and not legacy:
                             numerator, denominator = peak_coefficients(filt, config['sample_rate'])
                             sos = np.vstack((sos, np.asarray([*numerator, *denominator])/denominator[0]))
                         routed = x[:,indices] @ row['route']
-                        if peak_limit:
+                        if legacy:
                             limit = 10**(details['input_limit_dbfs']/20)
                             self.assertLess(np.max(abs(routed[:len(x)//2])), limit)
                             self.assertGreater(np.max(abs(routed[len(x)//2:])), limit)
                             self.assertEqual(details['headroom_gain_db'], 0.)
                             routed = np.clip(routed, -limit, limit)
                         expected = sosfilt(sos, routed * 10**(details['headroom_gain_db']/20))
+                        if peak_limit=='final_only':
+                            self.assertEqual(details['headroom_gain_db'],0.)
+                            cap=10**(row['cap_dbfs']/20)
+                            expected=np.clip(expected,-cap,cap)
+                            if index==0:
+                                old=10**(-19.6/20)
+                                clipped=np.clip(sosfilt(sos,np.clip(routed,-old,old)),-cap,cap)
+                                self.assertGreater(np.max(abs(expected-clipped)),1e-3)
                         np.testing.assert_allclose(y[:,index],expected,rtol=0,atol=1e-7)
                         self.assertLessEqual(np.max(abs(y[:,index])),10**(row['cap_dbfs']/20))
 

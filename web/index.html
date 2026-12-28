@@ -21,9 +21,10 @@
 <section id="source-control"><div class="section-heading"><h2>入力音源・運用モード</h2></div><div class="controls"><select id="source" aria-label="入力音源" disabled><option value="rca">RCA アナログ入力</option><option value="airplay">AirPlay 受信</option></select><button class="secondary" id="source-save" disabled>入力音源を切替</button></div><p id="source-status" role="status">音源設定を読込中</p><div id="hat-mode"><div class="controls"><button id="hat-mode-play" disabled>音楽を再生</button><button class="secondary" id="hat-mode-measure" disabled>測定モードへ</button></div><p id="hat-mode-guide" role="status">DSP状態を読み込んでいます。</p></div></section>
 <section id="hat-preset-slots"><h2>フィルタースロット</h2>
 <p>ミュート中に選択して、確認後に起動設定を切り替えます。<a href="#results">結果から登録</a></p>
-<div id="hat-slots" class="controls"></div><p id="hat-slot-status" role="status"></p></section>
+<p id="hat-comparison-status" hidden></p><div id="hat-slots" class="controls"></div><p id="hat-slot-status" role="status"></p></section>
 <div id="limiter-review"></div>
 <div class="cards"><article><small>DSP状態</small><strong id="dsp-state">—</strong></article><article><small>出力</small><strong id="dsp-channels">—</strong></article><article><small>クリップ</small><strong id="dsp-clips">—</strong></article></div>
+<section id="hat-active-response" hidden></section>
 <section id="hat-filter-application"><div class="section-heading"><h2>フィルター適用状態</h2><span id="hat-filter-application-badge" class="filter-state-badge">確認中</span></div><p id="hat-filter-application-guide" role="status">DSP構成を読み込んでいます。</p><div id="hat-filter-application-channels" class="hat-filter-channels"></div><a class="more" href="#results">測定履歴・フィルターの詳細へ →</a></section>
 <section id="hat-playback-report" hidden></section>
 
@@ -127,7 +128,7 @@
 </details>
 <div id="hat-results"></div>
 <details id="save-slot"><summary>表示中の結果をスロットに登録</summary>
-<p>実測合格済みの構成が対象です。登録後は再生画面から切り替えられます。</p>
+<p>手動設計・実測前の候補も登録できます。再生画面で選ぶと、現在の入力に合わせてミュート中に適用します。</p>
 <div class="controls"><label>保存先 <select id="hat-slot-select"></select></label><label>名前 <input id="hat-slot-name" maxlength="40" placeholder="例：標準・運転席"></label><button id="hat-slot-save" class="secondary" disabled>表示中の候補を保存</button></div>
 <p id="slot-save-status" role="status"></p></details>
 </section>
@@ -151,7 +152,7 @@
 <section id="protection-section"><div class="section-heading"><h2>配線・スピーカー保護設定</h2><button id="hat-settings-refresh" class="secondary">設定再読込</button></div>
 <div class="hardware-grid"><div><small>物理入出力（設定）</small><strong id="hat-physical">—</strong></div><div><small>有効予定出力</small><strong id="hat-enabled">—</strong></div><div><small>保護帯域設定済み</small><strong id="hat-protected">—</strong></div></div>
 <p id="hat-input-map">入力割当を確認中</p>
-<p>再生周波数レンジは測定・補正にも使用します。OUT 7・8 は電気測定専用です。</p>
+<p>再生周波数レンジは測定・補正にも使用します。IN 7・8 と OUT 7・8 は電気測定専用です。RCA通常再生中の IN 3・4 は音響補正を通さず、帯域分割と保護を維持します。</p>
 <div class="tablewrap"><table class="hat-output-table"><thead><tr><th>物理DAC</th><th>出力・機種</th><th>有効</th><th>再生周波数レンジ（Hz）</th></tr></thead><tbody id="hat-outputs"></tbody></table></div>
 <p id="hat-settings-status" role="status">設定を読込中</p>
 </section>

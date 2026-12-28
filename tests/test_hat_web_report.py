@@ -61,3 +61,40 @@ class WebReportTest(unittest.TestCase):
         self.assertIn('実測 A', html)
         self.assertNotIn('実測 B', html)
         self.assertNotIn('復元 A2', html)
+
+
+class PlaybackResponseTest(unittest.TestCase):
+    def test_live_paths_and_missing_or_mismatched_cabin(self):
+        import json
+        import threading
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from script.raspi_drc import server
+        server_state = SimpleNamespace(response_lock=threading.Lock(), response_cache=None)
+        native = dict(devices=dict(samplerate=48000, capture=dict(channels=8)),
+                      filters={'eq':dict(type='Conv',parameters=dict(type='Values',values=[.5]))},
+                      mixers={'routing':dict(channels={'out':8},mapping=[
+                          dict(dest=0,sources=[dict(channel=2,scale='linear',gain=1)]),
+                          dict(dest=1,sources=[dict(channel=3,scale='linear',gain=1)]),
+                          dict(dest=2,mute=True,sources=[dict(channel=2,scale='linear',gain=1)])])},
+                      pipeline=[dict(type='Filter',channels=[2],names=['eq']),dict(type='Mixer',name='routing')])
+        digest=server.fingerprint(native)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(server,'RUNS_DIR',Path(tmp)), patch.object(server,'Camilla') as cam:
+            client=cam.return_value
+            client.command.side_effect=lambda name: {'GetConfigJson':json.dumps(native),'GetState':'Running'}[name]
+            response=server.playback_response(server_state,digest)
+            self.assertNotIn('cabin',response)
+            self.assertEqual([(r['input'],r['output']) for r in response['paths']],[(3,1),(4,2)])
+            self.assertAlmostEqual(response['paths'][0]['db'][0],-6.021,places=3)
+            self.assertEqual(response['paths'][1]['db'][0],0)
+            with self.assertRaises(ValueError):
+                server.playback_response(server_state,'stale')
+            path=Path(tmp)/'hardware_check'/'playback_curves'/(digest+'.json')
+            for key in ('stale',digest):
+                server.atomic_json(path,dict(configuration_hash=key,series=[]))
+                server_state.response_cache=None
+                self.assertEqual('cabin' in server.playback_response(server_state,digest),key==digest)
+            native['filters']['eq']['parameters']['values']=[1]
+            with self.assertRaises(ValueError):
+                server.playback_response(server_state,digest)

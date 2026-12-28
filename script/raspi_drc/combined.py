@@ -65,7 +65,51 @@ def match_playback_paths(paths, *, fixed_gain=None):
 
 
 def unity_playback(candidate, manifest):
-    """Replace fixed measurement attenuation with an equivalent peak bound for music."""
+    """Use the approved final limiter only. Leave measurement and archived paths intact."""
+    require(manifest.get('mode') in ('protected_baseline','protected_peq','protected_playback')
+            and manifest['configuration_hash']==fingerprint(candidate), '通常再生への変換元が不正です')
+    candidate, manifest = deepcopy(candidate), deepcopy(manifest)
+    archived = manifest.get('playback_gain_mode') == 'unity_with_input_limit'
+    active = [row for row in manifest['outputs'] if not row['muted']]
+    require(bool(active), '再生出力がありません')
+    for row in active:
+        ch = row['physical_channel']
+        step = output_step(candidate,ch-1)
+        names = step['names']
+        filters = candidate['filters']
+        cap = row['cap_dbfs']
+        require(not step.get('bypassed') and len(names)>=3 and names[1].startswith(f'ch{ch}_protect_')
+                and filters[names[1]]['type']=='Biquad'
+                and not any(filters[n]['type']=='Limiter' for n in names[1:-1])
+                and np.isfinite(cap) and cap<=0 and filters[names[-1]]['type']=='Limiter'
+                and filters[names[-1]]['parameters']==dict(clip_limit=cap,soft_clip=False),
+                '常用再生の保護段または最終上限が不正です')
+        first = filters[names[0]]
+        if archived:
+            require(names[0].startswith(f'ch{ch}_input_limit_') and first['type']=='Limiter'
+                    and first['parameters']==dict(clip_limit=row['input_limit_dbfs'],soft_clip=False)
+                    and row['headroom_gain_db']==0, '保存済み前段リミッター不一致')
+            del row['input_limit_dbfs']
+            row.pop('required_input_limit_dbfs',None)
+        else:
+            require(names[0].startswith(f'ch{ch}_headroom_') and first['type']=='Gain'
+                    and first['parameters']==dict(gain=row['headroom_gain_db']), '測定ゲイン構成不正')
+            row['measurement_headroom_gain_db'] = row['headroom_gain_db']
+        del filters[names.pop(0)]
+        # The pre-limiter bound can exceed full scale. It is not an output guarantee.
+        bound = row['impulse_l1_bound'] * row.get('routed_input_l1_bound',sum(map(abs,row['route'])))
+        require(np.isfinite(bound) and bound>0, '通常再生のピーク予測が不正です')
+        raw = float(20*np.log10(bound))
+        row.update(headroom_gain_db=0.,pre_final_peak_bound_dbfs=raw,
+                   predicted_peak_bound_dbfs=min(raw,cap),linear_main_max_db=min(0.,cap-raw))
+    if 'common_safety_db' in manifest:
+        manifest['measurement_common_safety_db'] = manifest.pop('common_safety_db')
+    manifest.update(playback_gain_mode='unity_final_only', configuration_hash=fingerprint(candidate))
+    return candidate, manifest
+
+
+def legacy_unity_playback(candidate, manifest):
+    """Reconstruct historical candidates for identity checks only."""
     candidate, manifest = deepcopy(candidate), deepcopy(manifest)
     active = [row for row in manifest['outputs'] if not row['muted']]
     threshold = min(row['headroom_gain_db'] + 20*np.log10(row.get('routed_input_l1_bound',sum(abs(weight) for weight in row['route'])))
@@ -125,7 +169,7 @@ def measurement_pair(config, playback_pair, weights, rows, confirmed_peaks, *, u
     measurement_hz = [min(row['measurement_hz'][0] for row in active),
                       max(row['measurement_hz'][1] for row in active)]
     waveforms = []
-    if use_sweep_peak and not stereo_input:
+    if use_sweep_peak and (not stereo_input or adaptive_stimulus):
         lo, hi = measurement_hz
         tone = core.sweep(lo, hi, hw['signal_seconds'], 0, .15)
         waveforms = [np.pad(tone, (core.FS//4, core.FS//4)),
@@ -239,6 +283,8 @@ def measurement_pair(config, playback_pair, weights, rows, confirmed_peaks, *, u
             if stereo_input:
                 expected=sum((electrical_response(normal,index+1,input_channel=ch+1) for ch,enabled in
                               zip(normal_inputs,enabled_sides) if enabled),np.zeros(len(core.GRID),complex))
+                if adaptive_stimulus:
+                    expected = expected / (10**(start_offset/20))
                 # Evaluate the complete candidate route including the split mixer.
                 comparison_route={**route,'pipeline':[*steps,step]}
                 comparison=compare_electrical_paths(electrical_response(comparison_route,index+1,input_channel=1),
@@ -255,6 +301,16 @@ def measurement_pair(config, playback_pair, weights, rows, confirmed_peaks, *, u
                                        peak_bound_before_group_dbfs=float(peak_bound)))
             steps.append(step)
         route['pipeline'] = steps
+        if stereo_input and adaptive_stimulus:
+            # Cross-check the input L1 bound against the full split stereo sweep.
+            from .measurement_model import render_linear
+            for waveform in waveforms:
+                mono=np.pad(waveform,(0,core.FS))
+                signal=render_linear(route,np.column_stack((mono,np.zeros_like(mono))))
+                for record in output_records:
+                    peak=np.max(np.abs(signal[:,record['physical_channel']-1]))
+                    require(0 < peak <= 10**(record['peak_bound_before_group_dbfs']/20)+1e-8,
+                            '入力FIR合成測定のピーク上限不一致')
         names = {name for step in steps if step['type']=='Filter' for name in step['names']}
         route['filters'] = {name: filt for name, filt in route['filters'].items() if name in names}
         routes.append(route)

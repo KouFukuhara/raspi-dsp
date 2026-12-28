@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from .backend import active_outputs
+from . import parallel_input
 from .camilla import check_configuration, muted_preview, protected_preview
 from .model import atomic_json, fingerprint
 from .measurement import output_plan
@@ -171,14 +172,17 @@ def measured_candidate(destination, config):
                 and transaction.get('candidate_id')==manifest['configuration_hash']==transaction.get('best_measured_candidate_id'),
                 '実測採用判定または候補IDが不正です')
         if 'measured_path_id' in transaction:
-            from .combined import unity_playback
+            from .combined import unity_playback, legacy_unity_playback
             path=destination/'best-measured.json'
             require(path.is_file(),'最良実測経路の記録がありません')
             measured=read(path)
             require(measured.get('iteration')==transaction.get('best_iteration')
                     and fingerprint(measured['candidate'])==measured['manifest']['configuration_hash']==transaction['measured_path_id'],
                     '最良実測経路の試行番号または構成IDが不正です')
-            playback,_=unity_playback(measured['candidate'],measured['manifest'])
+            convert = legacy_unity_playback if manifest.get('playback_gain_mode')=='unity_with_input_limit' else unity_playback
+            playback,converted=convert(measured['candidate'],measured['manifest'])
+            if manifest.get('parallel_rca'):
+                playback,_=parallel_input.playback(config,playback,converted)
             require(playback==candidate,'最良実測経路から変換した通常再生候補と一致しません')
     if len(report['outputs']) > 1 and config['hat_workflow'].get('combined_measurement_groups'):
         require(report.get('combined', {}).get('complete') is True and report['combined'].get('accepted') is True,
@@ -278,6 +282,7 @@ def apply_provisional(source, config, client_factory=CamillaControl):
     hw = config['hat_workflow']
     capture = hw['playback_device'] if config['source'] == 'rca' else config['airplay_capture_device']
     _, (candidate, manifest) = matched_playback(design, capture, hw['playback_device'], best, firs, delays)
+    candidate,manifest=parallel_input.playback(config,candidate,manifest)
     manifest.update(settings_hash=fingerprint(config), provisional=True, source_run=source.name,
                     audition_input_idle_max_dbfs=PROVISIONAL_INPUT_IDLE_MAX_DBFS)
     check_configuration(candidate)
@@ -344,7 +349,8 @@ def protected_playback(config, *, delta=None, client_factory=CamillaControl):
     hw = config['hat_workflow']
     capture = hw['playback_device'] if config['source'] == 'rca' else config['airplay_capture_device']
     if delta is None:
-        target, manifest = protected_preview(config, capture, hw['playback_device'], limit_playback_input=True)
+        from .combined import unity_playback
+        target, manifest = parallel_input.playback(config,*unity_playback(*protected_preview(config, capture, hw['playback_device'])))
         check_configuration(target)
     with hardware_lock():
         require(pending() is None, '試験候補を保存または復元してください')
@@ -559,10 +565,14 @@ def switch_input(previous, selected, client_factory=CamillaControl):
                     and report['configuration_hash'] == saved['configuration_hash']
                     and manifest['settings_hash'] == report['settings_hash'] == saved['settings_hash'],
                     '登録済み補正構成の整合性不良')
+            target, manifest = parallel_input.primary(target,manifest)
             # Change only the logical stereo input mapping and ALSA clock/device.
             device = muted_preview(selected, capture, hw['playback_device'])['devices']
             old_indices = [0, 1] if previous['source'] == 'airplay' else [ch-1 for ch in previous['input_channels']]
             new_indices = [0, 1] if selected['source'] == 'airplay' else [ch-1 for ch in selected['input_channels']]
+            if manifest.get('comparison_inputs'):
+                require(selected['source']=='rca','通常スロットに戻してから音源を切り替えてください')
+                old_indices=new_indices=slot_inputs(selected,manifest)
             channel_map = dict(zip(old_indices, new_indices))
             target['devices']['capture'] = device['capture']
             target['devices']['enable_rate_adjust'] = device['enable_rate_adjust']
@@ -571,6 +581,7 @@ def switch_input(previous, selected, client_factory=CamillaControl):
             target['description'] = 'raspi-drc source transfer '+fingerprint(selected)
             manifest.update(source=selected['source'], capture_channels=device['capture']['channels'],
                             settings_hash=fingerprint(selected), configuration_hash=fingerprint(target))
+            target, manifest = parallel_input.playback(selected,target,manifest)
             report.update(settings_hash=fingerprint(selected), source_transfer=dict(
                 from_profile=prior.name, from_source=previous['source'], to_source=selected['source'],
                 measurement_profile=report.get('source_transfer', {}).get('measurement_profile', prior.name)))
@@ -674,53 +685,162 @@ def slots():
 def save_slot(index, run_id, name, config):
     require(type(index) is int and 1<=index<=SLOT_COUNT, 'スロット番号不正')
     require(isinstance(name,str) and 1<=len(name.strip())<=40, 'スロット名は1〜40文字')
-    destination=directory(run_id)
-    report,candidate=measured_candidate(destination,config)
+    with hardware_lock():
+        entries=slots()
+        entries[str(index)]=snapshot_entry(directory(run_id),name.strip(),config)
+        atomic_json(RUNS_DIR/'hardware_check'/'filter_slots.json',entries)
+        return entries
+
+
+def slot_inputs(config, manifest):
+    if manifest.get('comparison_inputs') is not None:
+        require(config['source']=='rca' and manifest['comparison_inputs']==[3,4]
+                and config['physical_inputs']>=4 and not set(config['input_channels']) & {3,4},
+                'IN 3・4 比較用スロットはRCA入力で選択してください')
+        return [2,3]
+    return [0,1] if config['source']=='airplay' else [v-1 for v in config['input_channels']]
+
+
+def check_slot_path(config, manifest, native):
+    """Bind a replayable path to the current physical speaker protections."""
+    from .filters import protection_sos
+    from .camilla import output_step, routing_step
+    registered_caps(config,manifest)
+    if 'parallel_rca' in manifest:
+        primary,details=parallel_input.primary(native,manifest)
+        expected,_=parallel_input.playback(config,primary,details)
+        require(expected==native, '比較入力の経路・保護または合成後の制限が不正です')
+        native=primary
+    hw=config['hat_workflow']
+    devices=native['devices']
+    require(devices['samplerate']==config['sample_rate'] and
+            devices['playback']['device']==hw['playback_device'] and
+            devices['playback']['channels']==config['physical_outputs']
+            and devices.get('volume_limit',0)==0, 'スロットの出力機器またはレートが不一致です')
+    active={r['physical_channel']:r for r in active_outputs(config)}
+    mixer=routing_step(native)
+    require(not mixer.get('bypassed') and sum(step['type']=='Mixer' for step in native['pipeline'])==1,
+            '出力ミキサー構成不正')
+    channels=slot_inputs(config,manifest)
+    mapping=native['mixers']['routing']['mapping']
+    require(sorted(m['dest'] for m in mapping)==list(range(config['physical_outputs'])), '物理出力経路不一致')
+    for route in mapping:
+        channel=route['dest']+1
+        if channel not in active:
+            require(route.get('mute') and not route['sources'], '未使用出力に信号があります')
+            continue
+        row=active[channel]
+        item=next(m for m in manifest['outputs'] if m['physical_channel']==channel)
+        require(all(row[k]==item[k] for k in ('route','order','protection_hz')), 'スピーカー配線または保護帯域が異なります')
+        expected=[dict(channel=ch,gain=abs(v),inverted=v<0,scale='linear')
+                  for ch,v in zip(channels,row['route']) if v]
+        require(not route.get('mute') and route['sources']==expected,'入力配線とスロットの割当が異なります')
+        stage=output_step(native,channel-1)
+        require(not stage.get('bypassed'), '出力保護が無効です')
+        chain=[native['filters'][n] for n in stage['names']]
+        limit=chain[-1]
+        require(limit['type']=='Limiter' and limit['parameters']==dict(soft_clip=False,clip_limit=item['cap_dbfs']),
+                '最終出力リミッターが登録値と異なります')
+        protection=[v for n,v in zip(stage['names'],chain) if '_protect_' in n]
+        sos=protection_sos(row,config['sample_rate'])
+        require(len(protection)==len(sos),'保護段数が異なります')
+        for stage,(b0,b1,b2,a0,a1,a2) in zip(protection,sos):
+            params=stage['parameters']
+            require(stage['type']=='Biquad' and params['type']=='Free' and
+                    np.allclose([params[k] for k in ('b0','b1','b2','a1','a2')],
+                                np.array([b0,b1,b2,a1,a2])/a0,rtol=0,atol=1e-10),'保護係数が異なります')
+
+
+def snapshot_entry(source,name,config,client_factory=None):
+    """Copy the compiled playback path, independent of measurement workflow and history."""
+    from .camilla import rebind_inputs
+    manifest=read(source/'manifest.json')
+    candidate=read(source/'candidate.json')
+    require(manifest['configuration_hash']==fingerprint(candidate),'保存フィルターが破損しています')
+    require(manifest['source'] in ('rca','airplay'),'測定専用経路は再生できません')
+    candidate,manifest=parallel_input.primary(candidate,manifest)
+    hw=config['hat_workflow']
+    capture=hw['playback_device'] if config['source']=='rca' else hw['airplay_capture_device']
+    devices=muted_preview(config,capture,hw['playback_device'])['devices']
+    old=[0,1] if manifest['source']=='airplay' else [v-1 for v in config['input_channels']]
+    new=slot_inputs(config,manifest)
+    if manifest.get('comparison_inputs'):
+        old=new
+    require(candidate['devices']['capture']['channels']==manifest['capture_channels'],
+            '入力チャンネル数が保存した構成と異なります')
+    candidate['devices']['capture']=devices['capture']
+    candidate['devices']['enable_rate_adjust']=devices['enable_rate_adjust']
+    rebind_inputs(candidate,dict(zip(old,new)),devices['capture']['channels'])
+    from datetime import datetime
+    now=datetime.now().astimezone()
+    manifest.update(source=config['source'],capture_channels=devices['capture']['channels'],
+                    configuration_hash=fingerprint(candidate),created_date=now.date().isoformat())
+    candidate,manifest=parallel_input.playback(config,candidate,manifest)
+    check_slot_path(config,manifest,candidate)
     check_configuration(candidate)
-    entries=slots()
-    entries[str(index)]=dict(id=run_id,name=name.strip(),configuration_hash=report['configuration_hash'],
-                             settings_hash=report['settings_hash'])
-    atomic_json(RUNS_DIR/'hardware_check'/'filter_slots.json',entries)
-    return entries
+    client=(client_factory or CamillaControl)()
+    try:
+        native_hash=fingerprint(client.validate_config(candidate))
+    finally:
+        client.close()
+    key=uuid.uuid4().hex
+    path=source.parent/key
+    path.mkdir()
+    settings=fingerprint(config)
+    manifest.update(settings_hash=settings,provisional=True)
+    original=read(source/'report.json') if (source/'report.json').is_file() else {}
+    report={k:original[k] for k in ('selected_filters','selected_delays','selected_firs','selected_crossovers',
+            'selected_input_eq','target_points','position','positions','outputs','door_allpass_hz','door_allpass_q',
+            'playback_prediction') if k in original}
+    report.update(manual_design=True,provisional=True,registered_by_user=True,complete=False,simulated=original.get("simulated",False),
+                  confirmation_measurement_skipped=True,individual_verified=False,combined_verified=False,
+                  center_verified=False,manual_source_id=source.name,registered_at=now.isoformat(),
+                  source_run=source.name,configuration_hash=native_hash,settings_hash=settings)
+    entry=dict(id=key,name=name,configuration_hash=native_hash,settings_hash=settings,manual_snapshot=True)
+    for title,data in [('report',report),('manifest',manifest),('candidate',candidate)]:
+        atomic_json(path/(title+'.json'),data)
+    atomic_json(RUNS_DIR/'hardware_check'/'manual_slots'/f'{key}.json',
+                dict(entry,manifest_hash=fingerprint(manifest),candidate_hash=fingerprint(candidate),
+                     report_hash=fingerprint(report)))
+    slot_candidate(path,entry,config)
+    return entry
 
 
 def slot_candidate(destination, entry, config):
-    """Measured path by default. Only locally pinned, operator-approved
-    snapshots may be recalled as unverified presets. Never promote a trial.
-    """
     if entry.get('manual_snapshot') is not True:
         return measured_candidate(destination, config)
-    # No web endpoint writes these pins. Bind both the unparsed candidate
-    # and Camilla's normalized representation to the approval.
     pin = read(RUNS_DIR/'hardware_check'/'manual_slots'/f'{destination.name}.json')
     report = read(destination/'report.json')
     manifest = read(destination/'manifest.json')
     candidate = read(destination/'candidate.json')
-    require(pin['id'] == entry['id'] == destination.name
-            and pin['settings_hash'] == fingerprint(config) == manifest['settings_hash'] == report['settings_hash']
-            and pin['manifest_hash'] == fingerprint(manifest)
-            and pin['report_hash'] == fingerprint(report)
-            and pin['candidate_hash'] == fingerprint(candidate) == manifest['configuration_hash']
-            and pin['configuration_hash'] == entry['configuration_hash'] == report['configuration_hash']
-            and report.get('manual_design') is True and report.get('provisional') is True
-            and report.get('registered_by_user') is True and report.get('complete') is False
-            and report.get('confirmation_measurement_skipped') is True
-            and report.get('simulated') is False, '手動登録スロットの整合性不良')
-    registered_caps(config, manifest)
-    return report, candidate
+    require(pin['id']==entry['id']==destination.name and pin['manifest_hash']==fingerprint(manifest)
+            and pin['candidate_hash']==fingerprint(candidate)==manifest['configuration_hash']
+            and pin['configuration_hash']==entry['configuration_hash']==report['configuration_hash'],
+            'スロットの保存構成が変更されています。元の候補から再登録してください')
+    registered_caps(config,manifest)
+    return report,candidate
 
 
 def activate_slot(index, config, client_factory=CamillaControl):
-    """Select a measured preset while muted and atomically publish its boot config."""
+    """Recall the saved filters on the currently selected input while muted."""
     require(type(index) is int and 1<=index<=SLOT_COUNT, 'スロット番号不正')
-    entry=slots().get(str(index))
+    entries=slots()
+    entry=entries.get(str(index))
     require(entry is not None, '未登録のスロットです')
     destination=directory(entry['id'])
+    stored=read(destination/'manifest.json')
+    refresh=stored.get('parallel_rca',{}).get('profile')!=parallel_input.profile(config,stored)
+    if entry['settings_hash']!=fingerprint(config) or not entry.get('manual_snapshot') or refresh:
+        if entry.get('manual_snapshot'):
+            slot_candidate(destination,entry,config)
+        entry=snapshot_entry(destination,entry['name'],config,client_factory)
+        destination=directory(entry['id'])
     report,candidate=slot_candidate(destination,entry,config)
-    require(entry['settings_hash']==fingerprint(config) and entry['configuration_hash']==report['configuration_hash'],
-            '設定またはスロット候補の整合性不良')
+    require(entry['configuration_hash']==report['configuration_hash'],'スロットの構成IDが一致しません')
+    check_slot_path(config,read(destination/'manifest.json'),candidate)
     check_configuration(candidate)
     with hardware_lock():
+        require(slots()==entries,'スロットが更新されました。再読込してください')
         require(pending() is None and not (RUNS_DIR/'usb_filter_trials'/'active.json').exists(),'試験候補を保存または復元してください')
         client=client_factory()
         transition=None
@@ -733,10 +853,9 @@ def activate_slot(index, config, client_factory=CamillaControl):
             require(client.command('GetMute') is True and client.command('GetState')=='Running', 'スロット切替前にミュートしてください')
             current=json.loads(client.command('GetConfigJson'))
             volume=client.command('GetVolume')
-            if entry.get('manual_snapshot'):
-                require(fingerprint(client.validate_config(candidate)) == entry['configuration_hash']
-                        and client.command('GetClippedSamples') == 0,
-                        '手動設定の構成またはクリップ状態が不正です')
+            require(fingerprint(client.validate_config(candidate)) == entry['configuration_hash']
+                    and client.command('GetClippedSamples') == 0,
+                    'スロット構成またはクリップ状態が不正です')
             client.set_volume(0)
             transition=TrialTransition(client,folder,current)
             atomic_json(folder/'previous_startup.json',previous)
@@ -747,14 +866,16 @@ def activate_slot(index, config, client_factory=CamillaControl):
             registered_caps(config,read(destination/'manifest.json'))
             check_configuration(native)
             record=dict(startup_hash=fingerprint(native),configuration_hash=configuration_hash,settings_hash=fingerprint(config))
-            if entry.get('manual_snapshot'):
-                record.update({key:report[key] for key in (
+            record.update({key:report.get(key,False) for key in (
                     'manual_design','provisional','registered_by_user','individual_verified',
                     'combined_verified','center_verified','confirmation_measurement_skipped',
                     'manual_source_id','registered_at')})
             client.set_volume(-60)
             atomic_json(destination/'adoption.json',record)
             atomic_json(boot,native)
+            if entry!=entries[str(index)]:
+                entries[str(index)]=entry
+                atomic_json(RUNS_DIR/'hardware_check'/'filter_slots.json',entries)
             return dict(record,id=destination.name,slot=index)
         except BaseException:
             try:

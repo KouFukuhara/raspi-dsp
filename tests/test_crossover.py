@@ -9,7 +9,7 @@ from unittest.mock import patch
 import numpy as np
 from scipy.signal import sosfreqz
 
-from script.raspi_drc import acoustics, advanced, combined, crossover, hat_profile, hat_workflow as hat
+from script.raspi_drc import acoustics, advanced, combined, crossover, hat_profile, hat_workflow as hat, parallel_input
 from script.raspi_drc.camilla import check_configuration, protected_preview
 from script.raspi_drc.filters import protection_sos, signal_sos
 from script.raspi_drc.model import atomic_json, fingerprint, load
@@ -182,10 +182,23 @@ class CrossoverTest(unittest.TestCase):
                 atomic_json(hat_profile.startup_path(),baseline)
                 atomic_json(destination/'report.json',report);atomic_json(destination/'manifest.json',manifest);atomic_json(destination/'candidate.json',native)
                 client=FakeCamilla(baseline)
-                hat_profile.save_slot(1,run_id,'試験',self.config)
+                report.update(complete=False,simulated=True)
+                atomic_json(destination/'report.json',report)
+                with patch.object(hat_profile,'CamillaControl',return_value=client):
+                    hat_profile.save_slot(1,run_id,'試験',self.config)
+                (destination/'report.json').unlink()
                 hat_profile.activate_slot(1,self.config,lambda:client)
                 self.assertTrue(client.muted);self.assertEqual(client.volume,-60)
-                self.assertEqual(fingerprint(hat_profile.read(hat_profile.startup_path())),fingerprint(native))
+                startup=hat_profile.read(hat_profile.startup_path())
+                expected,_=parallel_input.playback(self.config,native,manifest)
+                self.assertEqual(startup,expected)
+                self.assertIn('comparison_sum',startup['mixers'])
+                saved=hat_profile.directory(hat_profile.saved_candidate()['id'])
+                primary,_=parallel_input.primary(startup,hat_profile.read(saved/'manifest.json'))
+                self.assertEqual(primary,native)
                 changed=deepcopy(self.config);changed['quality']['improvement_db']=.4
+                hat_profile.activate_slot(1,changed,lambda:client)
+                self.assertEqual(hat_profile.saved_candidate()['settings_hash'],fingerprint(changed))
+                changed['outputs'][0]['cap_dbfs']=-40
                 with self.assertRaises(ValueError):
                     hat_profile.activate_slot(1,changed,lambda:client)

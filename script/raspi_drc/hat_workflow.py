@@ -20,6 +20,7 @@ import numpy as np
 from scipy.signal import butter, sosfilt, fftconvolve
 from scipy.io import wavfile
 
+from . import parallel_input
 from .camilla import protected_preview, check_configuration, output_step, input_steps
 from .feedback import optimize, InsufficientBand
 from . import combined, advanced, crossover, diagnostics, recovery, baseline_review, baseline_retry, development_baseline, collection_quality
@@ -579,12 +580,54 @@ def door_phase_pair(pair, rows):
     return combined.match_playback_paths(pair,fixed_gain=gain)
 
 
+def phase_fir_comparison(config, options, capture):
+    """Center A/B/A. Validate the pinned stereo FIR and the saved baseline."""
+    import hashlib
+    from .measurement_model import electrical_response
+    from .hat_profile import saved_candidate, directory
+    from .camilla import check_configuration
+    from .input_design import validate_input_eq
+    opts=deepcopy(options)
+    require(opts['center_stage'].pop('phase_fir')=='phase-lr-v1' and opts.get('door_phase_trial')
+            and config['source']=='airplay','FIR比較指定不正')
+    reg='260afe533b724f4aa45ee0fdc7064350'
+    require((saved_candidate() or {}).get('id')==reg,'常用設定不一致')
+    folder=RUNS_DIR/'offline-door-v1'/'phase-lr-v1'
+    def pinned(name,checksum):
+        raw=(folder/name).read_bytes()
+        require(hashlib.sha256(raw).hexdigest()==checksum,'FIR候補の変更')
+        return json.loads(raw)
+    eq=pinned('phase-lr.json','159af5ed601f87a637a9f70b44015a7adcaae9b5c982bc628bc794c7e6a4a420')
+    ref=pinned('offline-candidate.json','5365cca26845acadcd61fa38b2477798627ef03559b5c0896af961829306a119')
+    baseline=center_v2_pair(config,opts,capture)[1]
+    active=[r for r in baseline[1]['outputs'] if not r['muted']]
+    require([r['route'] for r in active]==[[1,0],[0,1]]*2,'FIR左右割当不一致')
+    filters={r['id']:r['peq'] for r in active}
+    validate_input_eq(config,eq,filters)
+    plan=opts['fixed_crossover_plan']
+    target=crossover.candidate_config(config,dict(plan['trials'][0],frequency_hz=95),plan)
+    pair=combined.matched_playback(config,capture,config['hat_workflow']['playback_device'],filters,
+        input_eq=eq,
+        delays={r['id']:r['delay_samples'] for r in active},candidate_config=target)
+    alternative=door_phase_pair(pair,output_plan(config))[1]
+    for path, expected in [(baseline,json.loads((directory(reg)/'candidate.json').read_text())),(alternative,ref)]:
+        native,_=combined.unity_playback(*deepcopy(path))
+        check_configuration(native)
+        for ch in range(1,5):
+            for side in (1,2):
+                require(np.allclose(electrical_response(native,ch,input_channel=side),
+                    electrical_response(expected,ch,input_channel=side),rtol=1e-7,atol=1e-9),'FIR常用電気応答不一致')
+    return baseline,alternative
+
+
 def center_v2_pair(config, options, capture):
     # Keep the pinned comparison capped even with full-scale playback.
     config = deepcopy(config)
     for row in config['outputs']:
         if row.get('enabled') and not row.get('muted'):
             row['cap_dbfs'] = min(row['cap_dbfs'], row['measurement_max_dbfs'])
+    if isinstance(options.get('center_stage'),dict) and 'phase_fir' in options['center_stage']:
+        return phase_fir_comparison(config,options,capture)
     """Pinned, measurement-only low-frequency design. Never install as playback."""
     from .filters import validate_filters
     raw=(RUNS_DIR/'offline-driver-design-v2'/'candidate-v2.json').read_bytes()
@@ -658,8 +701,9 @@ def measure_combined(config, rows, playback_pair, best, confirmed_peaks, destina
                     and len(selected)==4 and repeats==2 and captured_groups is not None,'中央比較経路不正')
             alternative, other=combined.measurement_pair(config,playback_pair[1:],weights,rows,confirmed_peaks,
                 use_sweep_peak=True,use_approved_cap=True,group_name=name,adaptive_stimulus=True)
-            require(len(alternative)==1 and all(details[k]==other[k] for k in details if k!='path_records'),
+            require(len(alternative)==1 and all(details[k]==other[k] for k in details if k not in ('path_records','input_side_eq')),
                     '比較保護条件不一致')
+            details['comparison_input_eq']=other['input_side_eq']
             routes.extend(alternative)
             details['path_records'].extend(other['path_records'])
         if comparison_trial:
@@ -3354,7 +3398,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                         return
                     report['feedback_transaction'].update(measured_path_id=pair[1][1]['configuration_hash'],
                         best_iteration=report['best_input_eq_iteration'])
-                    candidate,manifest=combined.unity_playback(*pair[1])
+                    candidate,manifest=parallel_input.playback(config,*combined.unity_playback(*pair[1]))
                     report['selected_input_eq']=eq
                     report['combined']=dict(complete=True,accepted=True,reason='全9経路の入力EQ比較合格')
                     manifest['settings_hash']=settings_hash
@@ -3902,7 +3946,7 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                 report['target_search']=search_target_curves(config,measured_points)
             if all_modes and report['feedback_transaction'].get('best_iteration'):
                 report['feedback_transaction']['measured_path_id']=manifest['configuration_hash']
-            candidate, manifest = combined.unity_playback(candidate, manifest)
+            candidate, manifest = parallel_input.playback(config,*combined.unity_playback(candidate, manifest))
             report['playback_gain_mode'] = manifest['playback_gain_mode']
             report['selected_filters'] = best
             report['selected_firs'] = firs

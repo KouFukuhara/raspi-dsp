@@ -63,6 +63,14 @@ def electrical_response(native, physical_channel, frequencies=core.GRID, *, inpu
         from .camilla import output_step
         step = output_step(native,channel)
         return _filter_response(native, step['names'], frequencies)
+    responses = pipeline_responses(native, input_channel, frequencies)
+    if not 0 <= channel < len(responses):
+        raise ValueError('経路の出力チャンネル不正')
+    return responses[channel]
+
+
+def pipeline_responses(native, input_channel, frequencies):
+    """Complex transfer from one physical input to all outputs in one pass."""
     count = native['devices']['capture']['channels']
     if not 1 <= input_channel <= count:
         raise ValueError('経路の入力チャンネル不正')
@@ -89,9 +97,7 @@ def electrical_response(native, physical_channel, frequencies=core.GRID, *, inpu
             responses[step['channels']] *= _filter_response(native, step['names'], frequencies)
         else:
             raise ValueError('モデル化できないDSP経路')
-    if not 0 <= channel < len(responses):
-        raise ValueError('経路の出力チャンネル不正')
-    return responses[channel]
+    return responses
 
 
 def render_linear(native, frames):

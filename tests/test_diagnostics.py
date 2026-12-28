@@ -28,6 +28,7 @@ class DiagnosticsTest(unittest.TestCase):
     def test_permanent_loopback_ports_are_isolated(self):
         config = load()
         original = fingerprint(config)
+        self.assertEqual(diagnostics.LOOPBACK_PORTS, {'out7':7,'out8':8})
         for output, adc in diagnostics.LOOPBACK_PORTS.items():
             self.assertEqual(diagnostics.request(config, 'loopback', output, adc)['input_channel'], adc)
             with self.assertRaises(ValueError):
@@ -35,8 +36,8 @@ class DiagnosticsTest(unittest.TestCase):
             temporary = diagnostics.loopback_config(config, output)
             native, manifest = protected_preview(temporary, self.hw['measurement_capture_device'],
                 self.hw['playback_device'], measurement_output=output)
-            self.assertEqual([row['physical_channel'] for row in manifest['outputs'] if not row['muted']], [adc+4])
-            self.assertEqual(manifest['outputs'][adc+3]['cap_dbfs'], -5)
+            self.assertEqual([row['physical_channel'] for row in manifest['outputs'] if not row['muted']], [adc])
+            self.assertEqual(manifest['outputs'][adc-1]['cap_dbfs'], -5)
             check_configuration(native)
             self.assertEqual(fingerprint(config), original)
 
@@ -236,7 +237,7 @@ class DiagnosticsTest(unittest.TestCase):
         available=server.hat_design_options(c)
         data=dict(confirmed=True,revision=fingerprint(c),options=dict(target_revision=available['revision'],
             targets=['standard'],layout='single',snr_mode='quiet',diagnostic_request=dict(
-                mode='loopback',output=self.row['id'],input_channel=2)))
+                mode='loopback',output='out7',input_channel=7)))
         def handler(payload):
             h=server.Handler.__new__(server.Handler)
             h.headers=Message();h.headers['Host']='192.168.1.2:8765';h.headers['Origin']='http://192.168.1.2:8765'
@@ -260,7 +261,7 @@ class DiagnosticsTest(unittest.TestCase):
                 popen.assert_called_once()
                 worker=accepted.server.destination
                 options=json.loads((worker/'conditions.json').read_text())['options']
-                self.assertEqual(options['diagnostic_request']['input_channel'],2)
+                self.assertEqual(options['diagnostic_request']['input_channel'],7)
                 self.assertEqual(options['diagnostics_revision'],fingerprint(available['diagnostics']))
 
     def test_capture_calibration_reference_persists_measured_rms(self):

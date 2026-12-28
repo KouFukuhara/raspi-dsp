@@ -104,8 +104,8 @@ class HatWorkflowTest(unittest.TestCase):
             self.assertFalse(record['outputs'][0]['peq'])
             names = self.client.config['pipeline'][1]['names']
             stages = [self.client.config['filters'][name]['type'] for name in names]
-            self.assertEqual(stages[0], 'Limiter')
-            self.assertTrue(stages[1:-1] and all(stage == 'Biquad' for stage in stages[1:-1]))
+            self.assertNotIn('input_limit_dbfs',record['outputs'][0])
+            self.assertTrue(stages[:-1] and all(stage == 'Biquad' for stage in stages[:-1]))
             self.assertEqual(stages[-1], 'Limiter')
             self.assertFalse(any(path.name == 'hat_measurement' for path in Path(folder).iterdir()))
             hat_profile.protected_playback(self.config, delta=-1, client_factory=lambda: self.client)
@@ -421,7 +421,7 @@ class HatWorkflowTest(unittest.TestCase):
             self.assertEqual(measure_electrical.call_count,2)
             report = hat_profile.read(destination/'report.json')
             self.assertEqual([(entry['output'],entry['input_channel']) for entry in report['electrical_diagnostics']],
-                             [('out7',3),('out8',4)])
+                             [('out7',7),('out8',8)])
             self.assertEqual([item['position'] for item in report['initial_positions']], ['driver_center','driver_left'])
             self.assertEqual(set(report['multipoint_modes']), {'iir','fir','hybrid'})
             self.assertTrue(report['multipoint']['accepted'])
@@ -1252,7 +1252,7 @@ class HatWorkflowTest(unittest.TestCase):
                 combined.measurement_pair(config, pair, weights, rows, dict(peaks, **{selected[0]['id']: 0.}),
                                           use_sweep_peak=True, use_approved_cap=True)
 
-    def test_unity_playback_keeps_verified_filter_bound(self):
+    def test_unity_playback_keeps_final_limit_without_input_clipping(self):
         from script.raspi_drc import combined
         config = deepcopy(self.config)
         config['outputs'][0]['route'] = [0.5, 0.]
@@ -1268,7 +1268,22 @@ class HatWorkflowTest(unittest.TestCase):
             if row['muted']:
                 continue
             self.assertEqual(row['headroom_gain_db'], 0.)
-            self.assertLessEqual(row['predicted_peak_bound_dbfs'], old_row['predicted_peak_bound_dbfs']+1e-8)
+            self.assertNotIn('input_limit_dbfs',row)
+            self.assertLessEqual(row['predicted_peak_bound_dbfs'],row['cap_dbfs'])
+            self.assertAlmostEqual(row['pre_final_peak_bound_dbfs'],
+                old_row['predicted_peak_bound_dbfs']-old_row['headroom_gain_db'])
+            step=combined.output_step(native,row['physical_channel']-1)
+            self.assertEqual([native['filters'][n]['type'] for n in step['names']].count('Limiter'),1)
+            self.assertEqual(native['filters'][step['names'][-1]]['parameters'],
+                             dict(clip_limit=row['cap_dbfs'],soft_clip=False))
+        archived=combined.legacy_unity_playback(original,old)
+        self.assertEqual(combined.unity_playback(*archived),(native,manifest))
+        self.assertTrue(any('_input_limit_' in n for n in archived[0]['filters']))
+        step=combined.output_step(original,0)
+        original['filters'][step['names'][-1]]['parameters']['clip_limit']=0.
+        old['configuration_hash']=fingerprint(original)
+        with self.assertRaisesRegex(ValueError,'最終上限'):
+            combined.unity_playback(original,old)
 
     def test_balanced_peq_uses_measured_common_band_and_cut_only(self):
         from script.raspi_drc import combined

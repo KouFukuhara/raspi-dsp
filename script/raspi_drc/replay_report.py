@@ -46,7 +46,7 @@ strong{display:block;padding:1em;background:#ffefd1;color:#693e04}small{overflow
         '<strong>実機未適用　'+escape(reason)+'</strong>',
         f"""<p>測定時は {escape(registered['baseline_source'].upper())}、常用は {escape(registered['source'].upper())}。
         測定時のターゲットと固定ゲイン {registered['matched_gain_db']:.2f} dB で比較。
-        入力ピーク 0 dBFS での常用前段の線形範囲は主音量 {registered['linear_main_max_db']:.2f} dB 以下（定常時）。
+        入力ピーク 0 dBFS での常用経路の線形動作の目安は主音量 {registered['linear_main_max_db']:.2f} dB 以下（定常時）。
         通常再生中の超過頻度は未測定です。</p>
         <h2>1　候補の判定</h2><p>単体の予測改善幅を {selection['final_threshold_db']:.2f} dB まで検討。
         実測採用には最低 {max(.35,report['threshold_db']):.2f} dB の改善と各経路での検証が必要です。</p>""",
