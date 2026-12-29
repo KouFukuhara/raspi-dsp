@@ -549,7 +549,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         files = {'/': ('index.html', 'text/html; charset=utf-8'), '/app.js': ('app.js', 'text/javascript'),
                  '/style.css': ('style.css', 'text/css'), '/mock': ('mock.html', 'text/html; charset=utf-8'),
-                 '/mock.js': ('mock.js', 'text/javascript')}
+                 '/mock.js': ('mock.js', 'text/javascript'),
+                 '/language.js': ('language.js', 'text/javascript'),
+                 '/en.js': ('en.js', 'text/javascript')}
         if self.path in files:
             name, kind = files[self.path]
             self.send_bytes((WEB_DIR/name).read_bytes(), kind)

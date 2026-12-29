@@ -6,6 +6,6 @@ if [ ! -x .venv/bin/python ]; then
 fi
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 if command -v node >/dev/null 2>&1; then
-    node --check web/app.js || exit 1
+    for file in web/*.js; do node --check "$file" || exit 1; done
 fi
 exec .venv/bin/python -m unittest discover -s tests -v "$@"

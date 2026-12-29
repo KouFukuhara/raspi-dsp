@@ -56,7 +56,7 @@ def exercise(browser,width):
         if url.hostname!='mock.invalid':
             errors.append('external request')
             return route.abort()
-        if path in ('/','/app.js','/style.css'):
+        if path in ('/','/app.js','/style.css','/en.js','/language.js'):
             return route.fulfill(path=WEB/(path[1:] or 'index.html'))
         data={'/api/hat/options':options,'/api/settings':cfg,'/api/live':live,
               '/api/hat/offline-sources':sources,'/api/hat/optimization':optimization,
@@ -110,6 +110,16 @@ def exercise(browser,width):
         assert page.input_value('#hat-purpose')=='development'
         assert page.locator('#capture-positions li').count()==3
         assert not page.is_visible('#hat-offline-start')
+        page.select_option('#ui-language','en')
+        assert page.inner_text('#hat-mode-mute')=='Mute now'
+        assert page.input_value('#hat-purpose')=='development'
+        assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
+        page.reload()
+        page.wait_for_function('hatOptions!==null && !!hatTargetPreview && !!hatRevision')
+        assert page.input_value('#ui-language')=='en'
+        assert page.inner_text('nav a[href="#design"]')=='Design'
+        page.select_option('#ui-language','ja')
+        assert page.inner_text('#hat-mode-mute')=='即時ミュート'
         page.click('[data-work=other]')
         page.select_option('#hat-purpose','baseline')
         page.select_option('#hat-layout','driver_center')

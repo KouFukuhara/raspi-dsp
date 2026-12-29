@@ -349,3 +349,15 @@ header a{color:#abb9c8;font-size:13px;text-decoration:none}header a:hover{color:
 #library .chart-zoomed svg, #design .chart-zoomed svg { min-width:1400px; }
 #spatial-info>label { display:flex; align-items:center; gap:8px; }
 #library-detail details p { overflow-wrap:anywhere; }
+#ui-language { flex:0 0 auto; width:auto; max-width:100px; min-height:36px; font-size:14px; padding:5px; }
+:lang(en) .mast nav { gap:10px; }
+html[lang=en] .console :is(button, label, p, td, th, summary) { overflow-wrap:anywhere; }
+html[lang=en] .console button { white-space:normal; }
+@media(max-width:720px){
+ .mast .topbar { flex-wrap:wrap; gap:6px; }
+ html[lang=en] .mast nav { gap:3px; align-items:center; }
+ html[lang=en] .mast nav a { font-size:12px; text-align:center; padding:8px 2px; white-space:normal; }
+ html[lang=en] .measure-paths button { grid-template-columns:1fr; }
+ html[lang=en] .measure-paths span { text-align:left; }
+ .mast #ui-language { font-size:12px; min-height:32px; }
+}
