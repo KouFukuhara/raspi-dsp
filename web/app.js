@@ -90,7 +90,7 @@ function showActiveSlot(s){
     }
     $('slot-guide').textContent=!s?.available?'接続を確認しています。':
         !s.muted?'切り替えるには先に「即時ミュート」を押してください。':
-        hatPending?'結果・適用で試聴中の候補を採用または復元してください。':
+        hatPending?'比較・履歴で試聴中の候補を採用または復元してください。':
         busy||hatRunning?'実行中の処理が終わるまで切り替えできません。':'';
     if(!slotLoading&&Date.now()-slotCheckedAt>15000)refreshSlots();
 }
@@ -101,7 +101,7 @@ function playbackSvg(chart, electrical=false){
     const colors=electrical?['#008388','#234eaa','#c75415','#853cb2','#4d7920','#9e344f','#17566a','#675339']:['#d05b16','#007f86','#4d667d','#875ac3'];
     const rows=chart.series, f=chart.frequency_hz;
     const top=114+38*Math.ceil(rows.length/4),bottom=top+480;
-    const values=rows.flatMap(row=>row.db.filter(Number.isFinite));
+    const values=(chart.axisRows||rows).flatMap(row=>row.db.filter(Number.isFinite));
     const min=electrical?-60:Math.min(-15,5*Math.floor(Math.min(...values)/5));
     const max=Math.max(10,5*Math.ceil(Math.max(...values)/5));
     const low=electrical?20:30, high=20000;
@@ -1279,9 +1279,11 @@ let optBusy=false,optTimer,optData=null;
 let workMode='capture', lastPurpose='auto', sourceRequest=0, loadingSources=false;
 const workButtons=document.querySelectorAll('#measure [data-work]');
 function selectWork(mode){
-    if(hatStarting||hatOfflineBusy)return;
     if(workMode==='other')lastPurpose=$('hat-purpose').value;
     workMode=mode;
+    if(mode==='saved')$('design-actions').before($('design-preferences'));
+    else $('measurement-preferences').append($('design-preferences'));
+    $('tone-heading').hidden=mode!=='saved';
     for(const button of workButtons)button.setAttribute('aria-pressed',String(button.dataset.work===mode));
     $('capture-overview').hidden=mode!=='capture';
     $('other-options').hidden=$('hat-acoustic-diagnostic').hidden=mode!=='other';
@@ -1292,14 +1294,20 @@ function selectWork(mode){
     $('hat-confirm').checked=false;
     updatePurpose();
     updateStartState();
-    if(mode==='saved')refreshOfflineSources();
+    if(mode==='saved'&&!hatOfflineBusy)refreshOfflineSources();
     if(mode==='other'&&$('hat-input-reuse').checked)refreshOfflineSources();
 }
-for(const button of workButtons)button.onclick=()=>selectWork(button.dataset.work);
+for(const button of workButtons)button.onclick=()=>{
+    if(button.dataset.work==='saved'){location.hash='design';return;}
+    selectWork(button.dataset.work);
+};
 function followMeasureLink(){
     const id=location.hash.slice(1);
+    if(id==='design'||id==='optimization-panel'){selectWork('saved');return;}
+    if(!$('measure').hidden&&workMode==='saved')selectWork('capture');
     if(!['target-editor','hat-offline-design','hat-acoustic-diagnostic','hat-crossover-editor'].includes(id))return;
     selectWork(['target-editor','hat-offline-design'].includes(id)?'saved':'other');
+    showView();
     if($(id).tagName==='DETAILS')$(id).open=true;
     $(id).scrollIntoView({block:'start'});
 }
@@ -1323,7 +1331,7 @@ function updateOfflineButton(){
 }
 
 function developmentSummary(plan){
-    if(!plan)return hatOptions?.development_unavailable||'3点測定の条件を確認できません。機器設定を確認してください。';
+    if(!plan)return hatOptions?.development_unavailable||'3点測定の条件を確認できません。設定を確認してください。';
     const paths=plan.outputs.length+plan.groups.length;
     const band=(plan.joint_ranges_hz||[]).map(([lo,hi])=>lo.toFixed(1)+'〜'+hi.toFixed(1)+' Hz').join('、');
     const short=Object.keys(plan.unsupported_ranges_hz||{});
@@ -1395,7 +1403,7 @@ function updateStartState(){
     const rows=hatConfig?.outputs.filter(r=>r.enabled&&!r.muted&&r.approved)||[];
     const multi=$('hat-layout').value==='multi', input=$('hat-purpose').value==='input';
     const reason=workMode==='saved'?'保存データで設計中です。':hatRunning?'測定または起動処理が進行中です。':hatStarting?'開始処理中です。':
-        hatPending?'結果・適用画面で現在の候補を採用または復元してください。':
+        hatPending?'比較・履歴画面で現在の候補を採用または復元してください。':
         busy||hatSettingsBusy||sourceBusy||hatOfflineBusy?'他の処理が完了するまでお待ちください。':
         !hatOptions||!hatTargetPreview||!hatRevision?'設計条件とターゲットの読み込みを確認してください。':
         !rows.length||rows.some(r=>!r.measurement_hz||!r.correction_hz||!hatOptions.approved_levels?.[r.id])?'機器設定で出力の測定帯域を確認してください。':
@@ -1498,7 +1506,7 @@ async function refreshOfflineSources(){
     $('hat-offline-status').textContent='現在の設定で使える測定を確認しています。';
     updateOfflineButton();
     try{
-        const sources=await api('/api/hat/offline-sources');
+        const sources=await api('/api/hat/offline-sources',undefined,20000);
         if(request!==sourceRequest)return;
         const reuse=$('hat-reuse-source'), prior=reuse.value;
         const triples=sources.filter(row=>row.positions.length===3);
@@ -1510,7 +1518,14 @@ async function refreshOfflineSources(){
         select.replaceChildren(...ordered.map(row=>new Option(row.positions.length+'点 · '+
             new Date(row.created_at*1000).toLocaleString('ja-JP')+' · '+row.positions.map(hatPositionName).join(' / ')+' · '+row.id.slice(0,8),row.id)));
         if(sources.some(row=>row.id===old))select.value=old;
+        if(requestedSource){
+            const found=sources.some(r=>r.id===requestedSource);
+            select.value=found?requestedSource:'';
+            if(!found)hatAlert('元の測定は現在の設定では利用できません。別の基準測定を選んでください。');
+            requestedSource=null;
+        }
         if(old!==select.value)$('hat-offline-results').replaceChildren();
+        updateCoverage();
         if(select.selectedOptions.length)select.title=select.selectedOptions[0].textContent;
         $('hat-offline-status').textContent=ordered.length?
             '利用できる測定 '+sources.length+'件（3点測定 '+triples.length+'件）。測定品質は設計時に確認します。':
@@ -1753,6 +1768,7 @@ $('hat-offline-source').onchange=()=>{
     $('hat-offline-source').title=$('hat-offline-source').selectedOptions[0]?.textContent||'';
     $('hat-offline-results').replaceChildren();
     $('hat-offline-status').textContent='測定を選択しました。音質を確認して設計してください。';
+    updateCoverage();
     updateOfflineButton();
 };
 $('hat-offline-start').onclick=async()=>{
@@ -1959,16 +1975,28 @@ async function refreshHatHistory(){
             retry.append(new Option(row.id.slice(0,8)+' · '+hatPositionName(p),row.id+'/'+p));
         }
         if([...retry.options].some(o=>o.value===savedRetry))retry.value=savedRetry;
+        historyRows=entries;
+        filterHistory();
+    }catch(e){$('hat-history-status').textContent=e.message;}
+}
+function filterHistory(){
         const select=$('hat-history'),previous=select.value,latest=node('option','現在の測定');latest.value='';select.replaceChildren(latest);
+        const kind=$('history-kind').value,q=$('history-find').value.trim().toLowerCase();
+        const entries=historyRows.filter(r=>{
+            const type=r.partial||r.rejected?'partial':r.diagnostic?'test':r.measurement_only?'base':'filter';
+            return (!kind||type===kind)&&(r.id+' '+new Date(r.created_at*1000).toLocaleString('ja-JP')).includes(q);
+        });
         for(const row of entries){
-            const option=node('option',new Date(row.created_at*1000).toLocaleString()+' · '+row.outputs+'出力'+(row.partial?' · 部分完了':row.measurement_only?' · 基準 A のみ':row.diagnostic?' · 診断 '+diagnosticModeLabel(row.diagnostic):row.rejected?(row.virtual?' · 仮想候補・未採用':' · 実測比較で見送り'):hatResultState?.saved?.manual_design&&hatResultState.saved.id===row.id?' · 手動本番登録':row.provisional?' · 暫定適用':'')+' · '+row.id.slice(0,8));
+            const option=node('option',new Date(row.created_at*1000).toLocaleString()+' · '+row.outputs+'出力'+(row.partial?' · 部分完了':row.measurement_only?' · 基準 A のみ':row.diagnostic?' · 診断 '+diagnosticModeLabel(row.diagnostic):row.rejected?(row.virtual?' · 仮想候補・未採用':' · 実測比較で見送り'):hatResultState?.saved?.manual_design&&hatResultState.saved.id===row.id?' · 手動本番登録':row.provisional?' · 暫定候補':'')+' · '+row.id.slice(0,8));
             option.value=row.id;select.append(option);
         }
         if(previous&&!entries.some(row=>row.id===previous))select.append(new Option('選択した履歴 · '+previous.slice(0,8),previous));
         select.value=previous;
-        $('hat-history-status').textContent=entries.length+'件の測定履歴';
-    }catch(e){$('hat-history-status').textContent=e.message;}
+        $('hat-history-status').textContent=entries.length+' / '+historyRows.length+'件'+(previous&&!entries.some(r=>r.id===previous)?'（選択中の履歴は絞り込み対象外）':'');
 }
+let historyRows=[];
+$('history-kind').onchange=filterHistory;
+$('history-find').oninput=filterHistory;
 $('hat-history-refresh').onclick=refreshHatHistory;
 $('hat-history').onchange=async()=>{
     const id=$('hat-history').value;
@@ -2091,7 +2119,7 @@ function renderHatResults(report){
         hatResultKey=key;return;
     }
     if(report.diagnostic_only){
-        results.append(node('p','診断結果は測定・設計画面に表示します。'));
+        results.append(node('p','診断結果は測定画面に表示します。'));
         const link=node('a','診断結果を開く');link.href='#hat-acoustic-diagnostic';results.append(link);
         hatResultKey=key;return;
     }
@@ -2729,33 +2757,37 @@ $('hat-report-html').onclick=async()=>{
     }catch(error){$('hat-history-status').textContent=error.message;}
 };
 
-followMeasureLink();
-
+let designLibrary=null,libraryRequest=0,detailRequest=0,libraryLoading=false;
+const archiveURL='/api/hat/design-history';
 const optURL='/api/hat/optimization';
 
 function optMatches(){
     return optData?.source===$('hat-offline-source').value&&
-        JSON.stringify(optData.targets)===JSON.stringify(hatSelectedTargets());
+        JSON.stringify(optData.targets)===JSON.stringify(hatSelectedTargets())&&
+        (optData.spatial||null)===spatialKey()&&(optData.quality||'normal')===$('opt-quality').value;
 }
 function syncOptimization(){
     const start=$('opt-start');
     const locked=optBusy||optData?.running||hatRunning||hatStarting||busy||hatOfflineBusy||hatPending;
-    start.disabled=Boolean(locked||$('hat-offline-start').disabled);
+    start.disabled=Boolean(locked||libraryLoading||$('hat-offline-start').disabled);
     $('opt-refresh').disabled=optBusy;
+    $('opt-quality').disabled=$('use-spatial').disabled=Boolean(optBusy||optData?.running||libraryLoading);
     if(!optData?.verified)return;
     const matches=optMatches();
     const guide=$('opt-guide');
-    if(guide)guide.textContent=!matches?'表示中の候補と測定または音質が異なります。元の条件を選ぶか、再設計してください。':
+    if(guide)guide.textContent=!optData.targets?'旧版の候補です。「比較・履歴」から復元するか、再設計してください。':
+        !matches?'表示中の候補と設計条件が異なります。元の条件を選ぶか、再設計してください。':
         optData.entry&&liveState?.muted!==true?'適用するには上部の「即時ミュート」を押してください。':
         optData.entry?'適用すると起動設定も更新されます。ミュートは維持されます。':'登録だけではDSPは変わりません。';
-    if($('opt-save'))$('opt-save').disabled=Boolean(locked||!matches);
-    if($('opt-apply'))$('opt-apply').disabled=Boolean(locked||!matches||liveState?.muted!==true||liveState?.state!=='Running');
+    if($('opt-save'))$('opt-save').disabled=Boolean(locked||libraryLoading||!matches);
+    if($('opt-apply'))$('opt-apply').disabled=Boolean(locked||libraryLoading||!matches||liveState?.muted!==true||liveState?.state!=='Running');
 }
 function showOptimization(data){
     const box=$('opt-actions'),review=$('opt-review');
     box.replaceChildren();review.replaceChildren();
     $('opt-state').textContent=data.stage?'測定 '+data.source.slice(0,8)+' · '+data.stage:'';
     if(data.running){
+        if(data.elapsed!=null)$('opt-state').append(' · '+data.elapsed+' 秒');
         const stop=node('button','最適化を中止');
         stop.className='danger';
         stop.onclick=()=>optimization('cancel',{id:data.id});
@@ -2764,8 +2796,9 @@ function showOptimization(data){
     }
     if(!data.verified)return;
     const s=data.summary;
+    if(data.elapsed!=null)$('opt-state').append(' · '+data.elapsed+' 秒');
     review.append(node('p',s.positions.map(hatPositionName).join(' / ')+' · '+(data.targets||[]).join(' + ')),
-        node('p',s.phase?'共通時間基準で遅延を探索しました。':'共通基準不足または改善が見込めないため、遅延は変更していません。'),
+        node('p',timingLabel(s)),
         node('h4','目標からのずれ（予測・小さいほど良好）'));
     const table=node('table'),head=table.createTHead().insertRow(),body=table.createTBody();
     for(const title of ['出力','方式','補正前','補正後'])head.append(node('th',title));
@@ -2777,6 +2810,10 @@ function showOptimization(data){
     const wrap=node('div');wrap.className='tablewrap';wrap.append(table);
     const guide=node('p');guide.id='opt-guide';
     review.append(wrap,node('p','電気検証合格 · 保存済み IN 7・8 波形と同時入力の負荷試験。車内での補正後実測は未実施です。'),guide);
+    if(s.comparison_hash){
+        const chart=node('div');review.append(chart);
+        loadPlot(data.id,chart);
+    }
     const select=node('select');select.setAttribute('aria-label','登録先スロット');
     for(const [k,name] of Object.entries(data.slots))select.add(new Option('スロット '+k+' · '+name,k));
     select.value=String(data.entry?data.slot:Object.keys(data.slots).find(k=>data.slots[k]==='空き')||select.value);
@@ -2819,8 +2856,260 @@ $('opt-start').onclick=()=>{
     updateOfflineButton();
     if($('opt-start').disabled)return;
     if(confirm($('hat-offline-source').selectedOptions[0].textContent+' で総合設計と電気検証を開始しますか？ 登録と適用は別途確認します。'))
-        optimization('start',{revision:hatRevision,target_revision:hatOptions.revision,targets:hatSelectedTargets(),id:$('hat-offline-source').value});
+        optimization('start',{quality:$('opt-quality').value,spatial:spatialKey(),revision:hatRevision,target_revision:hatOptions.revision,targets:hatSelectedTargets(),id:$('hat-offline-source').value});
 };
-document.querySelector('[data-work=saved]').addEventListener('click',()=>optimization());
-if(workMode==='saved')optimization();
-window.addEventListener('hashchange',()=>{if(workMode==='saved'&&!$('measure').hidden)optimization();});
+
+function spatialKey(){
+    const info=designLibrary?.spatial;
+    return info&&info.primary===$('hat-offline-source').value&&$('use-spatial').checked?info.key:null;
+}
+function updateCoverage(){
+    const info=designLibrary?.spatial;
+    const matched=info&&info.primary===$('hat-offline-source').value;
+    $('spatial-info').hidden=!matched;
+    $('spatial-hint').textContent=libraryLoading?'補足測定を照合中…':!designLibrary?
+        '補足測定を取得できません。「比較・履歴」で更新してください。':!matched?
+        '選択した基準測定のみを使います。別収録の3地点データは統合されません。':
+        spatialKey()?'各地点の反復を照合し、位相と遅延の変更は別の反復でも改善した場合に限ります。':'基準測定だけで設計します。';
+    if(!matched)return;
+    const coverage=$('coverage');coverage.replaceChildren();
+    const low=info.low_ranges.map(([a,b])=>a.toFixed(1)+'〜'+b.toFixed(1)).join('、');
+    const range=info.door_ranges;
+    const doors=Math.ceil(range[0][0])+'〜'+Math.floor(range.at(-1)[1]);
+    coverage.append(dataTable(['使用する収録','中央','左','右'],[
+        ['低域の相対位相','あり','あり','あり'],['中域の左右位相','あり','—','—'],['合成応答','あり','—','—']]),
+        node('p','低域 '+low+' Hz（共通 '+info.low_count+' 点） · 中域 '+doors+' Hz 内の '+info.door_count+' 点。欠測は除外。'));
+    const details=node('details');
+    details.append(node('summary','統合元の測定ID'),node('p','中央合成 '+info.center.slice(0,8)+' · 中央ドア '+info.doors.slice(0,8)),
+        node('p','低域 '+info.low_sources.map(x=>x.slice(0,8)).join(' · ')));
+    coverage.append(details);
+}
+function dataTable(labels,rows){
+    const wrap=node('div'),table=node('table');wrap.className='tablewrap design-table';
+    const tr=table.createTHead().insertRow(),body=table.createTBody();
+    for(const title of labels)tr.append(node('th',title));
+    for(const columns of rows){
+        const row=body.insertRow();
+        for(const value of columns)row.insertCell().textContent=value;
+    }
+    wrap.append(table);return wrap;
+}
+function timingLabel(s){
+    const text={confirmed:'時間調整前の同じ候補と比べて確認用の反復でも改善したため、変更を反映',holdout:'確認用の反復で改善せず、追加変更なし',no_gain:'全条件を満たす改善案がなく、追加変更なし'};
+    if(!s.spatial)return s.phase?'共通時間基準で遅延を探索しました。':'時間基準不足または改善が見込めないため、遅延の変更なし。';
+    const delays=s.outputs.map(k=>s.delays[k]||0).join(' / ');
+    return 'PEQ・FIR '+s.trials+' 案、位相・遅延など '+s.timing_trials+' 案。'+text[s.timing_result]+'。遅延 OUT 1〜4 順に '+delays+' サンプル（FIR内部遅延を除く）。'+
+        (s.mixed_phase?'左右のFIR位相を追加調整。':'')+(s.crossover?.length?'クロス '+s.crossover[0].frequency_hz+' Hz。':'');
+}
+function drawComparison(data,box){
+    const c=data.comparison;
+    if(!c)return;
+    const plot=node('div'),controls=node('div'),items=c.items;
+    const delta=node('div');delta.className='delta-grid';
+    const names=['目標差','左右差','左右位相差','群遅延差','低域位相差'];
+    const units=['dB','dB','°','ms','°'];
+    plot.className='playback-plot';controls.className='controls';
+    const pick=node('select');pick.setAttribute('aria-label','比較スロット');
+    pick.add(new Option('新候補と補正前のみ',''));
+    items.slice(2).forEach((v,i)=>pick.add(new Option(v.label+' · '+v.name,String(i+2))));
+    const redraw=()=>{
+        const series=[items[0],items[1],{label:'目標カーブ',db:c.target}];
+        if(pick.value)series.push(items[Number(pick.value)]);
+        const svg=playbackSvg({frequency_hz:c.frequency,series,axisRows:[...items,series[2]]});
+        delta.replaceChildren();
+        const base=items[Number(pick.value)||0];
+        const label=node('p','新候補と「'+base.label+'」の差。マイナスは誤差の減少、プラスは増加です。');
+        delta.append(label);
+        items[1].values.forEach((value,j)=>{
+            const change=Number((value-base.values[j]).toFixed(2));
+            const tile=node('div');
+            tile.append(node('small',names[j]),node('strong',(change>0?'+':'')+change.toFixed(2)+' '+units[j]));
+            tile.className=change<0?'decreased':change>0?'increased':'';
+            delta.append(tile);
+        });
+        plot.replaceChildren(new DOMParser().parseFromString(svg,'image/svg+xml').documentElement);
+    };
+    if(items.length>2){pick.selectedIndex=1;controls.append(pick);}
+    const zoom=node('button','グラフを拡大');
+    zoom.className='secondary';zoom.setAttribute('aria-pressed','false');
+    zoom.onclick=()=>{
+        const big=plot.classList.toggle('chart-zoomed');
+        zoom.textContent=big?'標準サイズに戻す':'グラフを拡大';
+        zoom.setAttribute('aria-pressed',String(big));
+    };
+    controls.append(zoom);
+    pick.onchange=redraw;redraw();
+    box.append(node('h3','中央の合成特性と設計時のスロット'),controls,delta,plot,
+        node('small','補正前の第1反復の500 Hz〜2 kHz中央値を固定。合成の照合ができた周波数のみ表示。空白は欠測です。'),
+        dataTable(['構成','目標差 dB','左右差 dB','左右位相差 °','群遅延差 ms','低域位相差 °'],
+            items.map(x=>[x.label,...x.values.map(v=>v.toFixed(2))])),
+        node('small','数値はRMS。位相・群遅延は中央2収録、低域は3地点のドアとサブの相対差。測定時の構成以外は予測です。'));
+    if(c.common_points){
+        box.append(node('p','全体の目標差には音量差も含まれます。共通 '+c.common_points+' 点のうち2 kHz以上は '+c.above_2k+' 点です。全帯域の音質順位は判定できません。'),
+            dataTable(['構成','平均偏差 dB','偏差の標準偏差 dB'],items.map(x=>[x.label,x.mean_db.toFixed(2),x.spread_db.toFixed(2)])));
+        const seats=node('details');
+        seats.append(node('summary','地点別の低域位相差を見る'),
+            dataTable(['構成','中央 °','左 °','右 °'],items.map(x=>[x.label,...x.seat_phase.map(v=>v.toFixed(2))])));
+        box.append(seats);
+    }
+    const ir=items.filter(x=>x.electrical);
+    if(ir.length){
+        const details=node('details');
+        details.append(node('summary','電気インパルス応答と出力レベルの比較'),
+            dataTable(['構成','ピーク時刻 ms','線形ピーク上界 dBFS'],ir.map(x=>[x.label,
+                x.electrical.peak_ms.map(t=>t.toFixed(2)).join(' / '),
+                x.electrical.linear_bound_db.map(v=>v.toFixed(1)).join(' / ')])),
+            node('small','OUT 1〜4 の順。主入力のフルスケール信号に対するリミッター前の保守的な上界です。車内の到達時間や実測音圧は含みません。'));
+        box.append(details);
+    }
+    if(c.skipped.length)box.append(node('p','構成を照合できないため比較対象外のスロット '+c.skipped.join(' / ')));
+}
+async function loadPlot(id,box){
+    try{drawComparison(await api(archiveURL+'?id='+id),box);}
+    catch(e){box.textContent=e.message;}
+}
+async function refreshLibrary(){
+    const seq=++libraryRequest;
+    libraryLoading=true;syncOptimization();
+    try{
+        const data=await api(archiveURL,undefined,20000);
+        if(seq!==libraryRequest)return;
+        designLibrary=data;renderDesignList();
+        const extra=data.supplements||[];
+        $('supplements').replaceChildren(node('p',extra.length+'件。中断した収録は一部の測定だけが残っている場合があります。'),
+            dataTable(['日時','測定ID','測定点','区分'],extra.map(r=>[
+                new Date(r.created*1000).toLocaleString('ja-JP'),r.id.slice(0,8),r.positions.map(hatPositionName).join(' / '),
+                [r.reference?'共通基準':'',r.interrupted?'中断':''].filter(Boolean).join('・')])));
+    }catch(e){
+        if(seq===libraryRequest){
+            designLibrary=null;$('library-status').textContent=e.message;
+            $('library-actions').replaceChildren();$('library-detail').replaceChildren();
+        }
+    }finally{
+        if(seq===libraryRequest){libraryLoading=false;updateCoverage();syncOptimization();}
+    }
+}
+function renderDesignList(){
+    const list=$('design-list'),old=list.value;
+    const rows=(designLibrary?.designs||[]).filter(r=>!$('stars-only').checked||r.favorite);
+    list.replaceChildren(...rows.map(r=>new Option((r.favorite?'★ ':'')+new Date(r.created*1000).toLocaleString('ja-JP')+
+        (r.spatial?' · 3点統合':' · 基準測定')+' · '+r.stage+' · '+r.id.slice(0,8),r.id)));
+    if(rows.some(r=>r.id===old))list.value=old;
+    list.disabled=!rows.length;
+    showDesign();
+}
+async function showDesign(){
+    const id=$('design-list').value,seq=++detailRequest;
+    const row=designLibrary?.designs?.find(d=>d.id===id),out=$('library-detail'),actions=$('library-actions');
+    actions.replaceChildren();out.replaceChildren();
+    $('library-status').textContent=row?'履歴を読み込み中…':$('stars-only').checked?'お気に入りはありません。':'総合最適化の履歴はまだありません。';
+    if(!row||$('results').hidden)return;
+    try{
+        const data=await api(archiveURL+'?id='+id);
+        if(seq!==detailRequest||data.id!==id)return;
+        const labels=hatOptions?.targets||[];
+        const tone=data.targets.map(id=>labels.find(t=>t.id===id)?.name||id).join(' + ');
+        $('library-status').textContent=data.stage+' · 元の測定 '+data.source.slice(0,8)+' · '+(tone||'旧版の設計');
+        if(data.summary.sources){
+            const ids=data.summary.sources;
+            const sources=node('details');
+            sources.append(node('summary','使用した保存データを確認'),node('p','基準 '+ids.primary.slice(0,8)+' · 中央合成 '+ids.center.slice(0,8)+' · 中央ドア '+ids.doors.slice(0,8)),
+                node('p','低域 '+ids.low_sources.map(id=>id.slice(0,8)).join(' · ')),
+                node('p','保存電気波形 '+data.summary.electrical.lines.map(id=>id.slice(0,8)).join(' · ')));
+            out.append(sources);
+        }
+        if(row.verified){
+            out.append(node('p',timingLabel(data.summary)));
+            if(data.comparison)drawComparison(data,out);
+            else out.append(node('p','この設計には中央合成の比較データがありません。'));
+        }
+        const star=node('button',row.favorite?'★ お気に入りを解除':'☆ お気に入りに追加');
+        star.className='secondary';
+        star.onclick=()=>archiveAction({action:'favorite',id,value:!row.favorite});
+        actions.append(star);
+        const source=node('button','元の基準測定で設計');source.className='secondary';
+        source.onclick=()=>{requestedSource=row.source;location.hash='design';};
+        actions.append(source);
+        if(!row.verified||!row.compatible){
+            out.append(node('p',row.verified?'設定が変わったため、再設計が必要です。':'電気検証合格前の候補は復元できません。'));return;
+        }
+        const select=node('select');select.setAttribute('aria-label','履歴の復元先');
+        select.add(new Option('復元先スロットを選ぶ',''));
+        for(const [k,name] of Object.entries(designLibrary.slots))select.add(new Option('スロット '+k+' · '+name,k));
+        const save=node('button','履歴からスロットへ復元');
+        const revision=designLibrary.revision;
+        save.disabled=true;select.onchange=()=>{save.disabled=!select.value;};
+        save.onclick=()=>{
+            if(select.value&&confirm('設計 '+id.slice(0,8)+' で '+select.selectedOptions[0].textContent+' を上書きしますか？ DSPの適用状態は変わりません。'))
+                archiveAction({action:'restore',slot:Number(select.value),revision,id});
+        };
+        actions.append(select,save);
+    }catch(e){if(seq===detailRequest)$('library-status').textContent=e.message;}
+}
+async function archiveAction(values){
+    for(const el of $('library-actions').children)el.disabled=true;
+    try{
+        designLibrary=await api(archiveURL,{...values,confirmed:true},30000);
+        if(values.action==='restore'){await refreshSlots();await optimization();}
+        renderDesignList();
+    }catch(e){$('library-status').textContent=e.message+' 履歴を更新してください。';}
+}
+let requestedSource=null;
+$('library-refresh').onclick=refreshLibrary;
+$('design-list').onchange=showDesign;
+$('stars-only').onchange=renderDesignList;
+$('opt-quality').onchange=syncOptimization;
+$('use-spatial').onchange=()=>{updateCoverage();syncOptimization();};
+function designNavigation(){
+    if(!$('design').hidden||!$('results').hidden)refreshLibrary();
+    if(!$('design').hidden)optimization();
+}
+window.addEventListener('hashchange',designNavigation);
+followMeasureLink();
+designNavigation();
+
+async function slotTools(){
+    const root=$('slot-tools'),status=$('slot-message');
+    root.replaceChildren();status.textContent='登録を確認中…';
+    try{
+        const lib=await api(archiveURL,undefined,20000);
+        const target=node('select'),source=node('select'),backup=node('select');
+        for(const [el,title] of [[source,'登録済みスロット'],[target,'複製・復元先'],[backup,'バックアップ']]){
+            el.setAttribute('aria-label',title);el.add(new Option(title+'を選択',''));
+        }
+        for(const [k,v] of Object.entries(lib.slots)){
+            const text='スロット '+k+' · '+v;
+            if(lib.occupied.includes(k))source.add(new Option(text,k));
+            target.add(new Option(text,k));
+        }
+        for(const b of lib.backups)backup.add(new Option(new Date(b.created*1000).toLocaleString('ja-JP')+' · '+b.name,b.id));
+        const name=node('input');name.maxLength=40;name.placeholder='新しい名前';name.setAttribute('aria-label','スロット名');
+        const buttons={};
+        for(const [action,text] of Object.entries({rename:'名前を変更',clear:'空きに戻す',copy:'複製する',backup:'バックアップを復元'})){
+            const btn=buttons[action]=node('button',text);btn.className='secondary';
+            btn.onclick=async()=>{
+                const slot=Number(action==='backup'?target.value:source.value);
+                const label=action==='backup'?backup.selectedOptions[0].text:source.selectedOptions[0].text;
+                const dest=['copy','backup'].includes(action)?' → '+target.selectedOptions[0].text:action==='rename'?' → '+name.value.trim():'';
+                if(!confirm(label+dest+' の操作「'+text+'」を実行しますか？ 再生中の構成は変更しません。'))return;
+                for(const el of root.children)el.disabled=true;
+                try{
+                    await api(archiveURL,{confirmed:true,action,slot,revision:lib.revision,name:name.value,
+                        destination:Number(target.value),id:backup.value},30000);
+                    await refreshSlots();await slotTools();status.textContent='登録を更新しました。';
+                }catch(e){status.textContent=e.message+' 閉じて開き直してください。';}
+            };
+        }
+        function sync(){
+            buttons.rename.disabled=!source.value||!name.value.trim();
+            buttons.clear.disabled=!source.value;
+            buttons.copy.disabled=!source.value||!target.value||source.value===target.value;
+            buttons.backup.disabled=!backup.value||!target.value;
+        }
+        source.onchange=()=>{name.value=lib.slots[source.value]||'';sync();};
+        target.onchange=backup.onchange=name.oninput=sync;
+        root.append(source,name,buttons.rename,buttons.clear,target,buttons.copy,backup,buttons.backup);
+        sync();status.textContent=lib.backups.length+'件のバックアップ';
+    }catch(e){status.textContent=e.message;}
+}
+$('manage-slots').ontoggle=()=>{if($('manage-slots').open)slotTools();};

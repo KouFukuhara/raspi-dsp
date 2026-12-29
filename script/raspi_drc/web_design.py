@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 import numpy as np
@@ -228,7 +229,6 @@ def verify(config, native, manifest):
 
 def run(folder):
     request = read(folder/'request.json')
-    import time
     started = time.time()
     def stage(text, **data):
         write(folder/'status.json', dict(stage=text, started=started,elapsed=round(time.time()-started), **data))
@@ -294,6 +294,7 @@ def run(folder):
                 require(np.allclose(spatial.response(native,cfg),expected,rtol=1e-6,atol=1e-8),'探索と実装の伝達関数が異なります')
                 comparison = spatial.compare(data,original | {'target_points':request['target']},native,hp.slots())
                 write(folder/'comparison.json',comparison)
+                summary['sources'] = spatial.catalog(original)
                 summary.update(comparison_hash=digest(comparison),spatial=supplement,timing_trials=count,
                     timing_result=reason,delays=delays,phase=summary['phase'] or reason=='confirmed',
                     crossover=manifest['outputs'][0]['crossover'])
@@ -326,7 +327,7 @@ def register(folder, slot, revision):
             write(dest/(key+'.json'),value)
         entry = hp.snapshot_entry(dest,str(date.today())+' 総合最適化 '+folder.name[:6],config)
         require(read(hp.directory(entry['id'])/'candidate.json')==files['candidate'],'検証構成が変更されました')
-        write(folder/'previous.json',entries)
+        backup_slot(entries[str(slot)])
         entries[str(slot)] = entry
         write(RUNS_DIR/'hardware_check/filter_slots.json',entries)
         state.update(slot=slot,entry=entry['id'],stage='登録済み')
@@ -350,6 +351,8 @@ def status(server):
     state = read(folder/'status.json')
     slots = hp.slots()
     active = (server.job_kind=='optimization' and server.destination==folder and server.job.poll() is None)
+    if active and state.get('started'):
+        state['elapsed'] = max(0,int(time.time()-state['started']))
     if not active and not state.get('verified') and not state.get('failed'):
         state.update(failed=True,stage='中断しました。再実行してください')
     if state.get('entry'):
@@ -411,3 +414,137 @@ def command(server, body):
         else:
             raise ValueError('操作不正')
     return status(server)
+
+
+def archive_folder(key):
+    import re
+    require(isinstance(key,str) and re.fullmatch('[0-9a-f]{32}',key) and
+            (ROOT/key).is_dir() and not (ROOT/key).is_symlink(),'履歴が見つかりません')
+    return ROOT/key
+
+
+def library():
+    """Only read compact indices. Never traverse raw recording arrays for a list."""
+    config = model.load()
+    slots = hp.slots()
+    revision = digest(config)
+    rows = []
+    for path in ROOT.glob('*/request.json'):
+        try:
+            folder = archive_folder(path.parent.name)
+            state = read(folder/'status.json')
+            req = read(path)
+            item = dict(id=folder.name,created=path.stat().st_mtime,source=req['id'],
+                        targets=req.get('targets',[]),quality=req.get('quality','normal'),
+                        spatial=bool(req.get('spatial')),stage=state['stage'],
+                        verified=bool(state.get('verified')),compatible=req.get('revision')==revision,
+                        favorite=(folder/'favorite.json').is_file(),
+                        comparison=bool(state.get('summary',{}).get('comparison_hash')))
+            rows.append(item)
+        except (OSError,ValueError,KeyError,TypeError):
+            continue
+    supplements = []
+    for path in (RUNS_DIR/'hat_measurement').glob('*/initial-positions'):
+        try:
+            folder = hp.directory(path.parent.name)
+            points = [d for d in path.glob('driver_*') if d.is_dir()]
+            shared = [d.name for d in points if (d/'shared-reference/report.json').is_file()]
+            if shared or (folder/'failure.json').is_file():
+                supplements.append(dict(id=folder.name,created=path.stat().st_mtime,
+                    positions=shared or [d.name for d in points],reference=bool(shared),
+                    interrupted=(folder/'failure.json').is_file()))
+        except (ValueError,OSError):
+            continue
+    backups = []
+    for path in (ROOT/'backups').glob('*.json'):
+        try:
+            entry = read(path)
+            if digest(entry)==path.stem:
+                backups.append(dict(name=entry['name'],id=path.stem,created=path.stat().st_mtime))
+        except (OSError,ValueError,KeyError,TypeError):
+            continue
+    return dict(backups=sorted(backups,key=lambda r:r['created'],reverse=True),
+                occupied=[k for k,v in slots.items() if v],spatial=spatial.catalog(config),slots={k:v['name'] if v else '空き' for k,v in slots.items()},
+                revision=digest(slots),designs=sorted(rows,key=lambda r:r['created'],reverse=True),
+                supplements=sorted(supplements,key=lambda r:r['created'],reverse=True))
+
+
+def archive_detail(key):
+    folder = archive_folder(key)
+    state = read(folder/'status.json')
+    req = read(folder/'request.json')
+    summary = state.get('summary',{})
+    data = dict(id=key,source=req['id'],targets=req.get('targets',[]),summary=summary,stage=state['stage'])
+    if state.get('verified') and summary.get('comparison_hash'):
+        plot = read(folder/'comparison.json')
+        require(digest(plot)==summary['comparison_hash'],'保存グラフの照合失敗')
+        data['comparison'] = plot
+    return data
+
+
+def archive_command(body):
+    require(body.get('confirmed') is True,'操作を確認してください')
+    action = body.get('action')
+    if action in ('rename','copy','clear','backup'):
+        edit_slot(body)
+        return library()
+    folder = archive_folder(body.get('id'))
+    if action=='favorite':
+        path = folder/'favorite.json'
+        require(type(body.get('value')) is bool,'お気に入り指定不正')
+        if body['value']:
+            write(path,True)
+        else:
+            path.unlink(missing_ok=True)
+    elif action=='restore':
+        require(not (RUNS_DIR/'usb_filter_trials'/'active.json').exists(),'試聴中の候補を先に復元してください')
+        register(folder,body.get('slot'),body.get('revision'))
+    else:
+        raise ValueError('履歴操作不正')
+    return library()
+
+
+def backup_slot(entry):
+    if entry:
+        write(ROOT/'backups'/(digest(entry)+'.json'),entry)
+
+
+def edit_slot(body):
+    # Metadata operations only. No startup changes, recall or live DSP commands.
+    with hp.hardware_lock():
+        slots = hp.slots()
+        require(body.get('revision')==digest(slots) and not hp.pending() and
+                not (RUNS_DIR/'usb_filter_trials'/'active.json').exists(),'スロットと試聴状態を再確認してください')
+        cfg = model.load()
+        action = body['action']
+        key = str(body.get('slot'))
+        require(key in slots and type(body['slot']) is int,'スロット番号不正')
+        dest = key
+        if action=='backup':
+            import re
+            value = body.get('id')
+            require(isinstance(value,str) and re.fullmatch('[0-9a-f]{64}',value),'バックアップ指定不正')
+            entry = read(ROOT/'backups'/(value+'.json'))
+            require(digest(entry)==value,'バックアップ不一致')
+            _,native = hp.slot_candidate(hp.directory(entry['id']),entry,cfg)
+            hp.check_slot_path(cfg,read(hp.directory(entry['id'])/'manifest.json'),native)
+            camilla.check_configuration(native)
+            require(entry['settings_hash']==digest(cfg),'設定が変わりました')
+        else:
+            entry = slots[key]
+            require(entry,'空きスロットです')
+            if action=='rename':
+                name = body.get('name')
+                require(isinstance(name,str) and 1<=len(name.strip())<=40,'名前は1〜40文字で指定してください')
+                entry = dict(entry,name=name.strip())
+            elif action=='clear':
+                entry = None
+            elif action=='copy':
+                dest = str(body.get('destination'))
+                require(type(body.get('destination')) is int and dest in slots and dest!=key,'複製先不正')
+                entry = hp.snapshot_entry(hp.directory(entry['id']),entry['name'],cfg)
+            else:
+                raise ValueError('操作不正')
+        backup_slot(slots[dest])
+        slots[dest] = entry
+        write(RUNS_DIR/'hardware_check/filter_slots.json',slots)

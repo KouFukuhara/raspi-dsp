@@ -38,6 +38,15 @@ def exercise(browser,width):
     sources=[dict(id='c'*32,positions=['driver_center'],created_at=2),
              dict(id='b'*32,positions=options['positions'],created_at=1)]
     optimization={}
+    reference=dict(primary='b'*32,key='spatial',low_ranges=[[68,95],[96,135]],low_count=120,
+                   door_ranges=[[350,1730]],door_count=260,center='a'*32,doors='c'*32,low_sources=['d'*32])
+    record=dict(id='f'*32,source='b'*32,verified=True,compatible=True,created=1,stage='電気検証合格',spatial=True)
+    library=dict(spatial=reference,slots={'1':'テスト','2':'空き'},occupied=['1'],backups=[],
+                 revision='r',designs=[record],supplements=[])
+    detail=dict(record,targets=['standard'],summary=dict(phase=False),
+                comparison=dict(frequency=[100,200,300],target=[3,0,0],skipped=[],items=[
+                    dict(label=name,values=[1,2,3,4,5],db=[0,None,0],name='テスト')
+                    for name in ('補正前','補正後','スロット1')]))
     posts=[]
     errors=[]
     dialogs=[]
@@ -54,14 +63,19 @@ def exercise(browser,width):
               '/api/hat/target-preview':preview,'/api/hat/status':state,
               '/api/measurement/filter-profile/manual':dict(profile=dict(outputs=[]),limits=dict(frequency_hz=[100,2000],gain_db=[-6,0],q=[1,3],max_filters=3)),
               '/api/hat/history':[],'/api/hat/slots':[],'/api/measurement/status':dict(busy=False)}.get(path,{})
+        if path=='/api/hat/design-history':
+            data=detail if url.query else library
         if route.request.method=='POST':
             payload=route.request.post_data_json
             posts.append((path,payload))
+            if path=='/api/hat/design-history':
+                assert payload['action']=='favorite'
+                record['favorite']=payload['value']
             if path=='/api/hat/optimization':
                 assert payload['confirmed'] is True
                 if payload['action']=='start':
                     optimization.update(stage='検証済み', verified=True, slots={'1':'既存','2':'空き'},
-                        source=payload['id'], targets=payload['targets'], id='d'*32,revision='test',
+                        source=payload['id'],targets=payload['targets'],spatial=payload['spatial'],quality=payload['quality'],id='d'*32,revision='test',
                         summary=dict(positions=options['positions'],phase=False,modes=dict(out1='hybrid'),
                                      outputs=['out1'],before=[3.0],after=[1.5]))
                 elif payload['action']=='register':
@@ -121,6 +135,7 @@ def exercise(browser,width):
         page.wait_for_function("document.getElementById('hat-measure-status').textContent.includes('復元済み')")
         assert [path for path,_ in posts].count('/api/stop')==1
         page.click('[data-work=saved]')
+        page.wait_for_selector('#design:visible')
         assert not page.is_visible('#hat-start')
         page.wait_for_selector('#hat-offline-start:enabled')
         assert page.input_value('#hat-offline-source')=='b'*32
@@ -135,9 +150,17 @@ def exercise(browser,width):
         assert '反復間の変動' in page.inner_text('#hat-offline-results')
         assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
         assert [p['id'] for path,p in posts if path=='/api/hat/offline-design']==['b'*32]
+        assert page.is_visible('#spatial-info')
+        assert '120' in page.inner_text('#coverage')
         page.click('#opt-start')
         page.wait_for_selector('#opt-save:enabled')
         assert '1.50 dB' in page.inner_text('#opt-review')
+        page.uncheck('#use-spatial')
+        assert page.is_disabled('#opt-save')
+        page.check('#use-spatial')
+        page.select_option('#opt-quality','deep')
+        assert page.is_disabled('#opt-save')
+        page.select_option('#opt-quality','normal')
         page.select_option('#hat-offline-source','c'*32)
         assert page.is_disabled('#opt-save')
         page.select_option('#hat-offline-source','b'*32)
@@ -153,6 +176,21 @@ def exercise(browser,width):
         assert page.is_disabled('#hat-offline-start')
         assert not page.locator('#hat-offline-results canvas').count()
         assert [path for path,_ in posts].count('/api/hat/start')==1
+        page.click('nav a[href="#results"]')
+        page.wait_for_selector('#library-detail svg')
+        assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
+        page.click('#library-actions button:first-child')
+        page.wait_for_function("document.querySelector('#design-list').textContent.includes('★')")
+        page.check('#stars-only')
+        page.wait_for_selector('#library-actions button')
+        assert page.is_disabled('#library-actions button:last-child')
+        page.click('nav a[href="#playback"]')
+        page.click('#manage-slots summary')
+        page.wait_for_selector('#slot-tools select')
+        assert page.is_disabled('#slot-tools button')
+        assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
+        page.click('nav a[href="#measure"]')
+        page.wait_for_selector('#capture-overview')
         assert not errors,errors
         print(width,'px approval, reload, resume, stop and offline charts OK')
     except Exception:

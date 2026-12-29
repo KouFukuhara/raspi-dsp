@@ -312,3 +312,40 @@ header a{color:#abb9c8;font-size:13px;text-decoration:none}header a:hover{color:
     .console #hat-slots { grid-template-columns: minmax(0, 1fr); }
     .console #hat-slots button { text-align: left; }
 }
+#design [hidden], #library [hidden] { display:none!important; }
+#design, #library, #library * , #design * { min-width:0; }
+#library select, #design select, #history-find { max-width:100%; text-overflow:ellipsis; }
+#library .controls>label:has(select), #design .controls>label:has(#hat-offline-source) { flex:1 1 22rem; }
+#design-list, #hat-offline-source { width:100%; }
+#spatial-info { background:#113137; border:1px solid #26605e; border-radius:12px; padding:14px; }
+#spatial-info>label { color:#a6f2dc; font-weight:600; }
+#coverage p, #library-status, #spatial-hint { font-size:14px; overflow-wrap:anywhere; }
+#design .design-table table, #library .design-table table { width:100%; min-width:max-content; }
+.design-table td, .design-table th { white-space:nowrap; text-align:right; font-variant-numeric:tabular-nums; }
+.design-table :is(td,th):first-child { text-align:left; }
+#supplements .tablewrap { max-height:340px; }
+#library-actions, #opt-actions { margin-top:16px; }
+#library-actions select { flex:1 1 16rem; }
+#library .playback-plot svg, #design .playback-plot svg { min-width:720px; }
+#library .playback-plot, #design .playback-plot { margin-top:12px; }
+@media(max-width:600px) {
+    .mast nav a { font-size:clamp(12px,3.5vw,14px); padding:12px 3px; }
+    #design button, #library-actions>* { width:100%; }
+    #design .section-heading button, #library .section-heading button { width:auto; }
+    #design .design-table :is(td,th), #library .design-table :is(td,th) { padding:8px 6px; font-size:12px; }
+    #library .design-table :is(td,th):first-child { position:sticky; left:0; background:#112532; }
+    #design .controls label, #library .controls label, #report-view .controls label { max-width:100%; }
+}
+#slot-tools { display:grid; grid-template-columns:minmax(0,1fr) auto; }
+#slot-tools>* { min-width:0; max-width:100%; }
+#slot-tools select:first-child { grid-column:1/-1; }
+@media(max-width:600px){#slot-tools { grid-template-columns:minmax(0,1fr); }}
+.delta-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(112px,1fr)); gap:8px; }
+.delta-grid p { grid-column:1/-1; margin-bottom:0; }
+.delta-grid div { background:#102131; padding:10px; border-radius:8px; font-variant-numeric:tabular-nums; }
+.delta-grid strong { display:block; font-size:16px; }
+.delta-grid .decreased strong { color:#91efda; }
+.delta-grid .increased strong { color:#ffd19c; }
+#library .chart-zoomed svg, #design .chart-zoomed svg { min-width:1400px; }
+#spatial-info>label { display:flex; align-items:center; gap:8px; }
+#library-detail details p { overflow-wrap:anywhere; }

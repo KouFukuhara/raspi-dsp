@@ -615,6 +615,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.json({'error': str(error)}, 400)
         elif self.path == '/api/hat/slots':
             self.json(hat_profile.slots())
+        elif urlsplit(self.path).path == '/api/hat/design-history':
+            from . import web_design
+            try:
+                query = parse_qs(urlsplit(self.path).query,max_num_fields=1,strict_parsing=True)
+                self.json(web_design.archive_detail(query['id'][0]) if query else web_design.library())
+            except (ValueError,KeyError,OSError,TypeError):
+                self.json({'error':'設計履歴または比較データを確認できません'},400)
         elif self.path == '/api/hat/optimization':
             from . import web_design
             self.json(web_design.status(self.server))
@@ -1084,6 +1091,10 @@ class Handler(BaseHTTPRequestHandler):
                             raise
                         finally:
                             client.close()
+                elif self.path == '/api/hat/design-history':
+                    from . import web_design
+                    self.json(web_design.archive_command(body))
+                    return
                 elif self.path == '/api/hat/optimization':
                     from . import web_design
                     self.json(web_design.command(self.server,body))

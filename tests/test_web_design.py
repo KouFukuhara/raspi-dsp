@@ -83,3 +83,50 @@ class WebDesignTest(unittest.TestCase):
         self.assertNotIn('entry', design.status(self.server))
         with self.assertRaises(ValueError):
             design.command(self.server, dict(self.body, action='apply', entry=result['entry']))
+
+    def test_history_metadata_only_and_restore(self):
+        original = self.fake.config
+        folder = self.folder
+        design.write(folder/'status.json',dict(design.read(folder/'status.json'),stage='検証済み'))
+        with patch.object(design.spatial,'catalog',return_value=None):
+            self.assertEqual(design.library()['designs'][0]['source'],'a'*32)
+            star = dict(self.body,action='favorite',value=True)
+            self.assertTrue(design.archive_command(star)['designs'][0]['favorite'])
+            self.assertFalse(design.archive_command(dict(star,value=False))['designs'][0]['favorite'])
+            for k in ('../test','0'*31,None):
+                with self.assertRaises(ValueError):
+                    design.archive_detail(k)
+            restore = dict(self.body,action='restore')
+            data = design.archive_command(restore)
+            self.assertIn('1',data['occupied'])
+            self.assertRaises(ValueError,design.archive_command,restore)
+            self.assertRaises(ValueError,design.archive_command,dict(restore,confirmed=False))
+            rename = dict(self.body,revision=data['revision'],action='rename',name='テスト')
+            data = design.archive_command(rename)
+            self.assertEqual(data['slots']['1'],'テスト')
+            copy = dict(self.body,revision=data['revision'],action='copy',destination=2)
+            data = design.archive_command(copy)
+            self.assertEqual(data['slots']['2'],'テスト')
+            clear = dict(self.body,revision=data['revision'],action='clear')
+            data = design.archive_command(clear)
+            self.assertNotIn('1',data['occupied'])
+            backup = dict(self.body,revision=data['revision'],action='backup',id=data['backups'][0]['id'])
+            with patch.object(camilla,'check_configuration'):
+                data = design.archive_command(backup)
+            self.assertIn('1',data['occupied'])
+        self.assertEqual(self.fake.config,original)
+        self.assertEqual(design.read(self.boot),original)
+
+    def test_saved_quality_and_target_ids(self):
+        from script.raspi_drc.server import hat_design_options
+        opts = hat_design_options(self.cfg)
+        (hp.RUNS_DIR/'hat_measurement'/self.body['id']).mkdir(parents=True)
+        job = dict(self.body,action='start',quality='deep',revision=design.digest(self.cfg),
+                   target_revision=opts['revision'],targets=['standard'])
+        with patch.object(design.subprocess,'Popen') as spawn:
+            spawn.return_value.poll.return_value = None
+            self.assertRaises(ValueError,design.command,self.server,dict(job,quality='wrong'))
+            state = design.command(self.server,job)
+            self.assertEqual(state['targets'],['standard'])
+            self.assertEqual(state['quality'],'deep')
+            self.assertTrue(state['running'])

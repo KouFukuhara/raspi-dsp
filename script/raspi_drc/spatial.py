@@ -35,7 +35,8 @@ def compatible(cfg, saved):
     def normalized(c):
         return [{k:v for k,v in row.items() if k!='cap_dbfs'} for row in c['outputs']]
     check(cfg['sample_rate']==saved['sample_rate']==core.FS and normalized(cfg)==normalized(saved))
-    check(all(v==cfg.get(k) for k,v in saved.items() if k not in ('outputs','source')))
+    check({k:v for k,v in saved.items() if k not in ('outputs','source')}==
+          {k:v for k,v in cfg.items() if k not in ('outputs','source')})
 
 
 def pair(files, policy, registered=None):
@@ -158,15 +159,6 @@ def load(cfg, source, key):
         return dict(z)
 
 
-if __name__=='__main__':
-    import argparse
-    parser = argparse.ArgumentParser()
-    for field in ('primary','center','doors','archive','sha256'):
-        parser.add_argument(field)
-    args = parser.parse_args()
-    print(compile_library(args.primary,args.center,args.doors,Path(args.archive),args.sha256))
-
-
 def response(native, cfg):
     inputs = cfg['input_channels'] if cfg['source']=='rca' else [1,2]
     paths = [mm.pipeline_responses(native,i,F) for i in inputs]
@@ -225,7 +217,7 @@ def search(data, cfg, candidates, delays, quality):
     for option,h in candidates:
         for i in range(-radius,radius+1):
             # Includes a common shift of the subs relative to the door pair.
-            for sub in {(0,0),(i,i),(0,i),(-radius,-radius),(radius,radius),(1,i+1),(-1,i-1)}:
+            for sub in sorted({(0,0),(i,i),(0,i),(-radius,-radius),(radius,radius),(1,i+1),(-1,i-1)}):
                 added = np.array([0,i,*sub])
                 added -= added.min()
                 trial = {k:int(delays.get(k,0)+n) for k,n in zip(keys,added)}
@@ -248,6 +240,17 @@ def search(data, cfg, candidates, delays, quality):
     return candidates[0][0],delays,original,count,reason
 
 
+def electrical_summary(native,cfg):
+    """Full routed linear impulse, including all latency, without limiter action."""
+    x = np.zeros((core.FS//2,native['devices']['capture']['channels']))
+    inputs = cfg['input_channels'] if cfg['source']=='rca' else [1,2]
+    x[0,np.array(inputs)-1] = 1
+    ir = mm.render_linear(native,x)[:,:4]
+    check(np.isfinite(ir).all() and (abs(ir).max(axis=0)>0).all())
+    return dict(peak_ms=(np.argmax(abs(ir),axis=0)*1000/core.FS).tolist(),
+                linear_bound_db=core.db(abs(ir).sum(axis=0)).tolist())
+
+
 def compare(data,cfg,native,slots):
     p = hp.read(POLICY)
     target = core.target(cfg)
@@ -256,10 +259,13 @@ def compare(data,cfg,native,slots):
         return [round(float(v),3) if ok else None for v,ok in zip(y,mask)]
     def row(label,h):
         score,details,_ = metrics(data,h,target,1,p)
+        total = predict(data,h,1)[2]
+        residual = (total-target)[mask]
         return dict(label=label,values=score.tolist(),seat_phase=details[-3:].tolist(),
-                    db=curve(predict(data,h,1)[2]))
+                    mean_db=float(residual.mean()),spread_db=float(residual.std()),db=curve(total))
     base = row('補正前・実測',data['e'])
     items = [base,row('新候補・予測',response(native,cfg))]
+    items[1]['electrical'] = electrical_summary(native,cfg)
     skipped = []
     for key,entry in slots.items():
         if not entry:
@@ -270,11 +276,12 @@ def compare(data,cfg,native,slots):
             manifest = hp.read(folder/'manifest.json')
             hp.check_slot_path(cfg,manifest,n)
             item = row('スロット '+key+'・予測',response(n,cfg))
-            item.update(name=entry['name'],entry=entry['id'])
+            item.update(name=entry['name'],entry=entry['id'],electrical=electrical_summary(n,cfg))
             items.append(item)
         except (KeyError,ValueError,OSError,IndexError):
             skipped.append(key)
-    return dict(frequency=F.tolist(),target=target.tolist(),items=items,skipped=skipped)
+    return dict(frequency=F.tolist(),target=target.tolist(),items=items,skipped=skipped,
+                common_points=int(mask.sum()),above_2k=int((mask&(F>=2000)).sum()))
 
 
 def phase_bank(data,cfg,filters,firs,h):
@@ -333,3 +340,12 @@ def phase_bank(data,cfg,filters,firs,h):
                 taps[k] = a.tolist()
             else:
                 yield taps
+
+
+if __name__=='__main__':
+    import argparse
+    parser = argparse.ArgumentParser()
+    for field in ('primary','center','doors','archive','sha256'):
+        parser.add_argument(field)
+    args = parser.parse_args()
+    print(compile_library(args.primary,args.center,args.doors,Path(args.archive),args.sha256))
