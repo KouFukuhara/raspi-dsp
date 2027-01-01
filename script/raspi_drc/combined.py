@@ -178,6 +178,8 @@ def measurement_pair(config, playback_pair, weights, rows, confirmed_peaks, *, u
     playback_pair = match_playback_paths(playback_pair)
     if adaptive_stimulus:
         require(playback_pair and waveforms, '合成測定には既知の試験波形が必要です')
+        # match_playback_paths applies this same gain to every output of A and B.
+        start_offset = playback_pair[0][1]['common_safety_db']
     routes = []
     bounds = []
     path_records = []
@@ -223,8 +225,7 @@ def measurement_pair(config, playback_pair, weights, rows, confirmed_peaks, *, u
             step = output_step(route,index)
             gain = route['filters'][step['names'][0]]['parameters']['gain']
             if adaptive_stimulus:
-                require(np.isfinite(gain) and gain <= 0., '合成測定ゲイン不正')
-                start_offset = gain
+                require(np.isfinite(gain) and gain == start_offset and gain <= 0., '合成測定ゲイン不正')
                 route['filters'][step['names'][0]]['parameters']['gain'] = 0.
                 gain = 0.
             limiter = route['filters'][step['names'][-1]]
@@ -322,12 +323,19 @@ def measurement_pair(config, playback_pair, weights, rows, confirmed_peaks, *, u
     if adaptive_stimulus:
         # Full-scale peaks are bounds, not permitted stimulus levels.
         # HatProbe also checks each actual waveform before unmuting.
-        previous_start = start_offset + attenuation + initial - cap
+        # The route is now unity gain. Both the original headroom and the
+        # sweep bound limit the same generator, so the lower one is binding.
+        # Keep the extra attenuation of existing starts wherever representable.
+        # Never round a binding ceiling up to the generator's minimum level.
+        start = start_offset + attenuation + initial - cap
+        if start < -90.:
+            start_ceiling = min(start_offset, attenuation) + (initial - cap)
+            start = min(-90., start_ceiling)
         attenuation = 0.
         # Compute one safe stimulus ceiling across A and every B. Never
         # let the baseline alone determine the level of a louder candidate.
         for item in path_records:
-            item.update(adaptive_stimulus=True,initial_input_ceiling_dbfs=previous_start,
+            item.update(adaptive_stimulus=True,initial_input_ceiling_dbfs=start,
                         input_ceiling_dbfs=float(min(0.,cap-3.05-max(bounds))))
     for route in routes:
         for row in active:

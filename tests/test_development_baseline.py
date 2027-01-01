@@ -60,7 +60,13 @@ class DevelopmentTest(unittest.TestCase):
                 stem.with_name(stem.name+suffix).write_bytes(b'mock')
             if stem.name.startswith('A-1') and stem.parent.name=='ch1' and 'driver_center' in stem.parts:
                 takes.append(wave.copy())
-            return worker.capture(probe,wave,stem,lo,hi)
+            recorded, *metadata = worker.capture(probe,wave,stem,lo,hi)
+            # Quiet, stationary cabin hum in addition to independent white noise.
+            # In the 60–160 Hz band the short white-noise windows alone can
+            # differ by more than the permitted 3 dB even with a fixed seed.
+            t = np.arange(len(recorded))/core.FS
+            recorded += (1e-7*np.sin(2*np.pi*100*t))[:,None]
+            return recorded, *metadata
         def analyze(*args,**kwargs):
             if 'driver_center' in current.parts and current.name=='A-1' and current.parent.name=='ch1':
                 raise core.QualityError('SNR不足 mock')

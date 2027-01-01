@@ -235,7 +235,7 @@ class HatWorkflowTest(unittest.TestCase):
         self.assertEqual(live['filters'], [])
         self.assertEqual(live['input_peak_dbfs'][:2], [-20., -25.])
 
-    def capture(self, probe, waveform, stem, lo, hi):
+    def capture(self, probe, waveform, stem, lo, hi, *, peak_gains=None):
         probe.check_unchanged()
         mapping = self.client.config['mixers']['routing']['mapping']
         active = [entry['dest'] for entry in mapping if not entry['mute']]
@@ -253,12 +253,16 @@ class HatWorkflowTest(unittest.TestCase):
             self.captures.extend((channel, stem.name, predicted) for channel in probe.channels)
             # A reproducible acoustic peak is corrected using the actual PEQ
             # compiled into the active route. Record at an independent time origin.
-            b, a = peak_coefficients(dict(frequency_hz=self.acoustic_peak_hz, q=1.4, gain_db=getattr(self,'acoustic_peak_gain_db',9)), hat.FS)
-            response = lfilter(b, a, probe.electrical_response(waveform))
+            outputs = probe.channel_responses(waveform)
+            response = np.zeros_like(outputs[0])
+            for channel, signal in zip(probe.channels, outputs):
+                gain = peak_gains[channel] if peak_gains else getattr(self,'acoustic_peak_gain_db',9)
+                b, a = peak_coefficients(dict(frequency_hz=self.acoustic_peak_hz, q=1.4, gain_db=gain), hat.FS)
+                response += lfilter(b, a, signal)
             recorded = np.pad(response, (hat.FS, 3*hat.FS))
             recorded += self.rng.normal(0, 1e-9, len(recorded))
             peaks = [-1000.] * 8
-            for channel, waveform_out in zip(probe.channels, probe.channel_responses(waveform)):
+            for channel, waveform_out in zip(probe.channels, outputs):
                 peaks[channel] = float(hat.core.db(np.max(abs(waveform_out))))
             return np.column_stack((recorded, recorded)), peaks, predicted, (0, hat.FS//2), hat.FS
         finally:
@@ -945,14 +949,21 @@ class HatWorkflowTest(unittest.TestCase):
 
     def test_measured_candidate_and_isolated_outputs(self):
         self.config['outputs'][2]['route'] = [0, 1]
+        # Different resonances make the change in stereo balance measurable.
+        # Use the same acoustic paths for individual and combined captures.
+        def capture(probe, *args):
+            return self.capture(probe,*args,peak_gains={0:9,2:5})
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            destination = self.run_worker(root, lambda: None, lambda probe, *args: self.capture(probe, *args))
+            destination = self.run_worker(root, lambda: None, capture)
             report = json.loads((destination/'report.json').read_text())
             self.assertTrue(report['complete'])
             self.assertTrue(report['combined']['complete'])
             self.assertEqual([row['id'] for row in report['combined']['groups']], ['all','left','right'])
             self.assertTrue(report['combined']['accepted'], report['combined']['reason'])
+            balance = report['combined']['stereo_balance']
+            self.assertTrue(balance['accepted'])
+            self.assertGreater(balance['improvement_db'],balance['baseline_drift_db'])
             self.assertEqual([row['id'] for row in report['outputs']], ['out1', 'out3'])
             group = report['combined']['groups'][0]
             folder = destination/'combined-all'
@@ -1189,6 +1200,41 @@ class HatWorkflowTest(unittest.TestCase):
         maximum = probe.max_input()
         sweep = hat.core.make_signal(*info['measurement_hz'], settings['duration_s'], maximum)[0]
         self.assertLessEqual(probe.predicted_peak(sweep), info['cap_dbfs']-3+1e-6)
+
+    def test_adaptive_start_respects_both_bounds_and_generator_floor(self):
+        rows = hat.output_plan(self.config)
+        weights = hat.combined.groups(rows,['all'])[0][1]
+        pair = hat.combined.matched_playback(self.config,self.hw['playback_device'],
+            self.hw['playback_device'],{row['id']:[] for row in rows})
+        gain = pair[0][1]['common_safety_db']
+        for peak,approved in [(-55,True),(-55,False),(-82,False)]:
+            with self.subTest(peak=peak,approved=approved):
+                _,info = hat.combined.measurement_pair(self.config,pair,weights,rows,
+                    {r['id']:peak for r in rows},use_sweep_peak=True,
+                    use_approved_cap=approved,adaptive_stimulus=True)
+                paths = info['path_records']
+                bound = max(o['peak_bound_before_group_dbfs'] for p in paths for o in p['outputs'])
+                ceiling = info['cap_dbfs']-3-bound-.05
+                initial = paths[0]['initial_input_ceiling_dbfs']
+                self.assertEqual(initial,paths[1]['initial_input_ceiling_dbfs'])
+                self.assertLessEqual(initial,gain+info['initial_dbfs']-info['cap_dbfs']+1e-9)
+                self.assertLessEqual(initial+bound,info['initial_dbfs']-3.05+1e-9)
+                if approved:
+                    self.assertEqual(initial,gain+ceiling+info['initial_dbfs']-info['cap_dbfs'])
+                elif peak == -55:
+                    self.assertEqual(initial,-90)
+                else:
+                    # Even the lowest supported stimulus would exceed the limit.
+                    self.assertLess(initial,-90)
+                    with patch.object(hat,'search_level') as search, patch.object(hat,'check_microphone'), \
+                            patch.object(hat,'HatProbe') as probe, tempfile.TemporaryDirectory() as tmp:
+                        probe.return_value.max_input.return_value = 0.
+                        with self.assertRaisesRegex(ValueError,'初期入力レベル'):
+                            hat.measure_combined(self.config,rows,pair[:1],{},
+                                {r['id']:peak for r in rows},Path(tmp),self.client,Mock(),
+                                lambda:None,None,Mock(),Mock(),Mock(),baseline_only=True,
+                                captured_groups={},limit_to_confirmed=True)
+                        search.assert_not_called()
 
     def test_combined_sweep_peak_uses_available_level_without_raising_cap(self):
         from script.raspi_drc import combined
