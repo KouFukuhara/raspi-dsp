@@ -604,7 +604,20 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, KeyError, OSError, TypeError, IndexError) as error:
                 self.json({'error': str(error)}, 400)
         elif self.path == '/api/hat/options':
-            self.json(hat_design_options(load()))
+            from . import line_calibration
+            self.json(dict(hat_design_options(load()),line_references=line_calibration.status()))
+        elif urlsplit(self.path).path == '/api/hat/line-calibration':
+            from . import line_calibration
+            try:
+                params = parse_qs(urlsplit(self.path).query, max_num_fields=1)
+                folder = hat_profile.directory(params['id'][0])
+                if not (folder/line_calibration.SNAPSHOT).is_file():
+                    self.json({})
+                    return
+                report = hat_profile.read(folder/'report.json')
+                self.json(line_calibration.results(folder,report))
+            except line_calibration.INVALID:
+                self.json({'error':'電気校正を確認できません。元の測定結果を表示します。'},400)
         elif urlsplit(self.path).path == '/api/hat/target-preview':
             try:
                 params = parse_qs(urlsplit(self.path).query, max_num_fields=14)
@@ -806,7 +819,24 @@ class Handler(BaseHTTPRequestHandler):
             with self.server.lock:
                 job = self.server.job
                 running = (job is not None and job.poll() is None) or getattr(self.server, 'trial_recovery', False)
-                if self.path == '/api/hat/measure-mode':
+                if self.path == '/api/hat/line-calibration':
+                    from . import line_calibration
+                    if not isinstance(body,dict):
+                        raise ValueError('電気校正の入力が不正です')
+                    if running or hat_profile.pending() is not None:
+                        raise ValueError('測定・適用ジョブの終了を待ってください')
+                    if body.get('action')=='preview':
+                        if body.get('confirmed') is not True:
+                            raise ValueError('機器と配線の一致を確認してください')
+                        folder=hat_profile.directory(body['id'])
+                        report=hat_profile.read(folder/'report.json')
+                        output=body['output']
+                        records=line_calibration.snapshot({output:body['revision']},[output])
+                        self.json(line_calibration.results(folder,report,records))
+                    else:
+                        self.json(line_calibration.update(body))
+                    return
+                elif self.path == '/api/hat/measure-mode':
                     if running:
                         raise ValueError('測定・適用ジョブの終了を待ってください')
                     with hat_profile.hardware_lock():
@@ -1347,8 +1377,21 @@ class Handler(BaseHTTPRequestHandler):
                     resume_from = body.get('resume_from')
                     if resume_from is not None:
                         hat_profile.directory(resume_from)
+                    references = None
+                    if body.get('line_references'):
+                        from . import line_calibration
+                        ports = []
+                        if diagnostic_request and diagnostic_request['mode']=='loopback':
+                            ports = [diagnostic_request['output']]
+                        elif diagnostic_request is None and options.get('electrical_diagnostics'):
+                            ports = list(line_calibration.PAIRS)
+                        if not ports or body.get('line_wiring_confirmed') is not True:
+                            raise ValueError('電気校正の機器・配線条件を確認してください')
+                        references = line_calibration.snapshot(body['line_references'],ports)
                     destination = RUNS_DIR/'hat_measurement'/uuid.uuid4().hex
                     destination.mkdir(parents=True)
+                    if references:
+                        atomic_json(destination/line_calibration.SNAPSHOT,references)
                     atomic_json(destination/'conditions.json', dict(settings_hash=fingerprint(config), config=config,
                                                                    combined_confirmed=body.get('combined_confirmed') is True,options=options,
                                                                    resume_from=resume_from))

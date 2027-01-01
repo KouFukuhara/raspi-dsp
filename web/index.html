@@ -91,6 +91,7 @@
 <label id="hat-retry-box" hidden>欠測地点の補足 <select id="hat-retry"><option value="">新規測定</option></select></label>
 <label class="confirmation" hidden><input id="hat-confirm" type="checkbox"> 配線・アンプ音量・UMIK-1 本体ラベルの番号 7129322（90°校正）・測定位置・測定時の出力上限を確認しました。音源を停止し、現場で監視します。</label>
 <label id="hat-combined-confirm-row" class="confirmation" hidden><input id="hat-combined-confirm" type="checkbox"> 複数出力の同時測定を承認します。各出力の承認済み測定上限から同時出力数に応じて共通上限を設定し、低レベルから音響反応と出力を確認して段階的に試験します。</label>
+<label id="hat-line-skip-row" hidden><input id="hat-line-skip" type="checkbox"> 専用端子の機器・配線・負荷が基準と異なる、または不明のため、今回は電気測定を校正しない</label>
 <p id="hat-ready" role="status"></p>
 <div class="controls"><button id="hat-start" disabled>自動測定・仮想設計・フィードバック開始</button><a id="prepare-link" href="#playback">再生画面へ</a></div>
 </div>
@@ -102,6 +103,13 @@
 <label id="hat-diagnostic-input-row" hidden>物理ADC入力 <select id="hat-diagnostic-input"></select></label>
 <label id="hat-diagnostic-reference-row" hidden>既知の基準音圧 (dB SPL) <input id="hat-diagnostic-reference" type="number" min="60" max="120" step="0.1"></label></div>
 <p id="hat-diagnostic-guide" role="status"></p><p id="hat-diagnostic-conditions"></p>
+<div id="hat-line-settings" hidden>
+<h3>電気測定の自動校正</h3>
+<p>単独の直結測定を端子別に登録できます。測定結果の振幅表示だけに使い、送出レベル・通常再生・音響補正は変更しません。</p>
+<div id="hat-line-references"></div>
+<label id="hat-line-raw-row" hidden><input id="hat-line-raw" type="checkbox"> 機器・配線・負荷が基準と異なる、または不明のため、今回は校正しない</label>
+<p id="hat-line-status" role="status"></p>
+</div>
 <label id="hat-diagnostic-confirm-row" class="confirmation" hidden><input id="hat-diagnostic-confirm" type="checkbox"> 停車・測定条件・物理配線・アンプ音量・上限と、マイク測定時はUMIK-1本体の番号・校正ファイルの一致を確認し、現場で監視します。</label>
 <label id="hat-loopback-confirm-row" class="confirmation" hidden><input id="hat-loopback-confirm" type="checkbox"> 選択DACからアンプへの接続と選択ADCの既存音源を外し、DACライン出力をADCライン入力へ接続。スピーカーや高レベル出力を接続していません。</label>
 <label id="hat-reference-confirm-row" class="confirmation" hidden><input id="hat-reference-confirm" type="checkbox"> 校正器などで確認済みの1 kHz基準音圧をマイクに入力し、入力ゲインを固定しました。</label>
