@@ -361,3 +361,7 @@ html[lang=en] .console button { white-space:normal; }
  html[lang=en] .measure-paths span { text-align:left; }
  .mast #ui-language { font-size:12px; min-height:32px; }
 }
+#transfer-slots :is(label,select,input) { min-width:0; max-width:100%; }
+#transfer-slots label { display:grid; gap:.35rem; overflow-wrap:anywhere; }
+#transfer-map { display:grid; gap:.8rem; margin:1rem 0; grid-template-columns:minmax(0,1fr); }
+#transfer-map p { margin:0; overflow-wrap:anywhere; }

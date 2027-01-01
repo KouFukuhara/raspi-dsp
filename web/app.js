@@ -1229,6 +1229,7 @@ $('hat-target').onchange=refreshHatTargetPreview;
 async function refreshHatOptions(){
     try{
         const state=await api('/api/hat/options');
+        $('hat-purpose').querySelector('option[value="slots"]').disabled=!state.slot_feedback_revision||state.positions?.length!==3;
         const layout=$('hat-layout'), previousLayout=layout.value;
         const positions=state.positions||[];
         layout.replaceChildren();
@@ -1348,10 +1349,17 @@ function updatePurpose(){
     const purpose=$('hat-purpose').value, input=purpose==='input';
     const cross=$('hat-cross-mode');
     const development=purpose==='development',plan=hatOptions?.development;
+    const pair=purpose==='slots';
+    $('hat-slot-pair').hidden=!pair;
     const independent=purpose==='branches';
     if(!development&&beforeDevelopment){
         for(const [id,value] of Object.entries(beforeDevelopment))$(id).value=value;
         beforeDevelopment=null;
+    }
+    if(pair){
+        $('hat-layout').value='multi';
+        cross.value='off';
+        $('hat-diagnostic-optimization').checked=true;
     }
     if(development&&plan){
         if(!beforeDevelopment)beforeDevelopment=Object.fromEntries(
@@ -1363,11 +1371,11 @@ function updatePurpose(){
     }
     $('hat-snr-mode').disabled=development||busy||hatRunning;
     if(independent)cross.value='fixed';
-    cross.disabled=independent||development||busy||hatRunning||!hatOptions?.crossover;
+    cross.disabled=pair||independent||development||busy||hatRunning||!hatOptions?.crossover;
     if(purpose!=='auto'&&['auto','manual'].includes(cross.value))cross.value='off';
     for(const option of cross.options)if(['auto','manual'].includes(option.value))option.disabled=purpose!=='auto';
     if(input&&hatOptions?.positions?.length===3)$('hat-layout').value='multi';
-    $('hat-layout').disabled=development||input||hatRunning||busy;
+    $('hat-layout').disabled=development||input||pair||hatRunning||busy;
     $('reuse-options').hidden=!input;
     $('hat-retry-box').hidden=purpose!=='baseline';
     if(purpose!=='baseline')$('hat-retry').value='';
@@ -1379,9 +1387,10 @@ function updatePurpose(){
         branches:'固定クロスで4出力を個別測定。各chでPEQ・FIR・併用・補正なしを選び、左右と全体を実測検証します。現在の入力EQを重ねず、新しい候補を設計します。',
         development:developmentSummary(plan),
         baseline:'基準 A と共通時間基準・合成応答を収録し、開始前の構成へ復元します。',
+        slots:'設計候補を基準とは別のスロットに保存して選択。3地点で左・右・全体の A→B→A2 を比較。合格時は共通入力PEQの既存1本を最大±1 dBのカット範囲で調整し、最大2回まで実測。元の再生構成に戻し、合格候補は履歴から書き出せます。',
         input:'出力条件を固定し、左右の入力 EQ を共同設計します。各地点で L・R・同時の応答を検証します。'
     }[purpose];
-    $('hat-start').textContent={auto:'自動補正を開始',branches:'4ch独立測定・設計を開始',baseline:'基準 A を測定',development:'条件を確認して3点測定へ',input:'入力 EQ の測定・検証を開始'}[purpose];
+    $('hat-start').textContent={auto:'自動補正を開始',branches:'4ch独立測定・設計を開始',baseline:'基準 A を測定',development:'条件を確認して3点測定へ',input:'入力 EQ の測定・検証を開始',slots:'スロット比較の条件を確認'}[purpose];
     const specified=['manual','fixed'].includes(cross.value);
     for(const key of ['frequency','order','family'])$('hat-cross-'+key).parentElement.hidden=!specified;
     $('hat-cross-description').hidden=cross.value!=='auto';
@@ -1391,7 +1400,7 @@ function updatePurpose(){
         cross.value==='fixed'?'指定値を基準 A から固定。条件が変わると過去の A は再利用できません。':
         '基準 A の後で候補を実測比較します。';
 }
-for(const id of ['hat-purpose','hat-layout','hat-cross-mode','hat-input-reuse','hat-reuse-source']){
+for(const id of ['hat-purpose','hat-slot-a','hat-slot-b','hat-layout','hat-cross-mode','hat-input-reuse','hat-reuse-source']){
     $(id).addEventListener('change',()=>{
         $('hat-confirm').checked=false;
         updatePurpose();
@@ -1442,13 +1451,23 @@ $('hat-start').onclick=async()=>{
         const baseline=development||$('hat-purpose').value==='baseline';
         const line=selectedLineReferences(null,baseline||$('hat-line-skip').checked||
             ($('hat-purpose').value==='input'&&$('hat-input-reuse').checked));
+        let slotPair=null,slotDescription='';
+        if($('hat-purpose').value==='slots'){
+            if(!hatOptions?.slot_feedback_revision||hatOptions.positions?.length!==3)throw Error('スロット比較に対応したWebサービスと3地点の設定が必要です');
+            const a=$('hat-slot-a'),b=$('hat-slot-b');
+            if(!a.value||!b.value||a.value===b.value)throw Error('基準と候補に異なるスロットを指定してください');
+            slotPair={baseline:Number(a.value),candidate:Number(b.value),
+                ids:[a.selectedOptions[0].dataset.id,b.selectedOptions[0].dataset.id]};
+            slotDescription='基準 '+a.selectedOptions[0].textContent+' → 候補 '+b.selectedOptions[0].textContent+
+                ' → 基準。3地点で各スロットのクロス・遅延・EQ・FIRを比較。歪み診断あり。共通入力PEQの既存1本のみ±1 dB以内・ブーストなし。終了時は元に戻してミュート。スロットと起動設定は変更しません。';
+        }
         const info=[
-            development?developmentSummary(hatOptions.development):'',
+            development?developmentSummary(hatOptions.development):'',slotDescription,
             retry?'補足元 '+$('hat-retry').selectedOptions[0].textContent+'。配線、環境、音量、マイク位置・向きが同じことを確認。合格経路を再利用し、欠測経路を反復単位で再収録します。':'',
             $('hat-purpose').selectedOptions[0].textContent,
             $('hat-layout').selectedOptions[0].textContent+' / '+$('hat-snr-mode').selectedOptions[0].textContent,
             'ターゲット　'+hatTargetPreview.name,
-            $('hat-cross-mode').selectedOptions[0].textContent+'　'+(['fixed','manual'].includes(cross)?
+            slotPair?'初期測定は保護経路、比較は各保存スロットのクロスを使用':$('hat-cross-mode').selectedOptions[0].textContent+'　'+(['fixed','manual'].includes(cross)?
                 crossDescription({frequency_hz:$('hat-cross-frequency').value,family:$('hat-cross-family').value,order:$('hat-cross-order').value}):
                 cross==='auto'?$('hat-cross-description').textContent:$('cross-summary').textContent),
             $('hat-delay-manual').checked?'手動の遅延・ゲイン・極性を試験':'',
@@ -1469,6 +1488,8 @@ $('hat-start').onclick=async()=>{
         if(microphoneAngle!==null)options.microphone_orientation_deg=microphoneAngle;
         if($('hat-layout').value!=='multi'&&$('hat-layout').value!=='single')options.position=$('hat-layout').value;
         options.virtual_design=!$('hat-delay-manual').checked&&!$('hat-peq-manual').checked&&$('hat-cross-mode').value!=='manual';
+        if(slotPair)Object.assign(options,{slot_feedback:slotPair,slot_feedback_revision:hatOptions.slot_feedback_revision,input_eq_only:true,timing:true,
+            diagnostic_optimization:true,virtual_design:true});
         if($('hat-purpose').value==='branches'){
             options.independent_outputs=true;
             options.timing=true;
@@ -1996,7 +2017,7 @@ function filterHistory(){
             return (!kind||type===kind)&&(r.id+' '+new Date(r.created_at*1000).toLocaleString('ja-JP')).includes(q);
         });
         for(const row of entries){
-            const option=node('option',new Date(row.created_at*1000).toLocaleString()+' · '+row.outputs+'出力'+(row.partial?' · 部分完了':row.measurement_only?' · 基準 A のみ':row.diagnostic?' · 診断 '+diagnosticModeLabel(row.diagnostic):row.rejected?(row.virtual?' · 仮想候補・未採用':' · 実測比較で見送り'):hatResultState?.saved?.manual_design&&hatResultState.saved.id===row.id?' · 手動本番登録':row.provisional?' · 暫定候補':'')+' · '+row.id.slice(0,8));
+            const option=node('option',new Date(row.created_at*1000).toLocaleString()+' · '+row.outputs+'出力'+(row.slot_feedback?(row.rejected?' · スロット比較・見送り':' · スロット比較・合格'):row.partial?' · 部分完了':row.measurement_only?' · 基準 A のみ':row.diagnostic?' · 診断 '+diagnosticModeLabel(row.diagnostic):row.rejected?(row.virtual?' · 仮想候補・未採用':' · 実測比較で見送り'):hatResultState?.saved?.manual_design&&hatResultState.saved.id===row.id?' · 手動本番登録':row.provisional?' · 暫定候補':'')+' · '+row.id.slice(0,8));
             option.value=row.id;select.append(option);
         }
         if(previous&&!entries.some(row=>row.id===previous))select.append(new Option('選択した履歴 · '+previous.slice(0,8),previous));
@@ -2187,6 +2208,26 @@ function renderHatResults(report){
     }
     const detail=node('details');detail.className='route-details';
     detail.append(node('summary','出力・位置ごとの測定値と除外理由（'+rows.length+'件）'));
+    if(report.slot_feedback){
+        const state=report.slot_feedback,card=node('article');
+        card.append(node('h3','スロット実測比較'),node('p',state.reason));
+        for(const step of state.iterations){
+            card.append(node('p',step.iteration+' 回目 · '+step.reason));
+            const rows=step.result.points.flatMap(pt=>pt.groups);
+            if(step.change)card.append(node('p','共通PEQの変更 '+step.change.change_db+' dB · 前回からの改善予測 '+step.change.predicted_db.toFixed(2)+' dB'));
+            if(rows.length===9&&rows.every(g=>Number.isFinite(g.improvement_db))){
+                const values=rows.map(g=>g.improvement_db);
+                const average=values.reduce((sum,v)=>sum+v,0)/values.length;
+                card.append(node('p',(report.simulated?'模擬':'実測')+' · 基準Aからの目標誤差の改善（9経路平均） '+average.toFixed(2)+' dB · 最小 '+Math.min(...values).toFixed(2)+' dB'));
+            }
+        }
+        if(state.best_iteration&&report.complete&&report.simulated===false&&report.feedback_transaction?.state==='restored'){
+            const link=node('a','最良候補（'+state.best_iteration+'回目）を書き出す');
+            link.href='/api/hat/slot-result?id='+encodeURIComponent(displayedHatReport().id);
+            card.append(link);
+        }
+        results.append(card);
+    }
     if(report?.virtual_design){const preview=node('div');preview.className='design-setup';renderOfflinePrediction(report.virtual_design,preview);results.append(preview);}
     if(report?.feedback_transaction){
         const tx=report.feedback_transaction,summary=node('article');
@@ -2405,7 +2446,7 @@ async function hatPoll(){
         $('hat-engine-confirm-row').hidden=true;
         const multipoint=$('hat-layout').value==='multi';
         $('hat-timing').checked=combinedEnabled; $('hat-diagnostic-optimization').checked=true;
-        for(const id of ['hat-retry','hat-purpose','hat-layout','hat-input-reuse','hat-reuse-source','hat-snr-mode','hat-target','hat-options-refresh','hat-engine-confirm'])$(id).disabled=hatRunning||busy;
+        for(const id of ['hat-retry','hat-purpose','hat-slot-a','hat-slot-b','hat-layout','hat-input-reuse','hat-reuse-source','hat-snr-mode','hat-target','hat-options-refresh','hat-engine-confirm'])$(id).disabled=hatRunning||busy;
         $('hat-target-modifiers').querySelectorAll('input').forEach(input=>{input.disabled=hatRunning||busy;});
         $('hat-filter-mode').disabled=hatRunning||busy||!hatOptions?.advanced;
         $('hat-cross-mode').disabled=hatRunning||busy||!hatOptions?.crossover;
@@ -2574,6 +2615,15 @@ async function refreshSlots(){
     try{
         const slots=await api('/api/hat/slots'), buttons=$('hat-slots'),select=$('hat-slot-select'),previous=select.value;
         if(JSON.stringify(slotEntries)===JSON.stringify(slots))return;
+        for(const id of ['hat-slot-a','hat-slot-b']){
+            const field=$(id),old=field.value;
+            field.replaceChildren(new Option('選択してください',''));
+            for(const [key,item] of Object.entries(slots))if(item){
+                const choice=new Option(key+' · '+item.name,key);
+                choice.dataset.id=item.id;field.append(choice);
+            }
+            field.value=old;
+        }
         slotEntries=slots;
         buttons.replaceChildren();select.replaceChildren();
         for(const [number,entry] of Object.entries(slots)){
@@ -2914,26 +2964,106 @@ let designLibrary=null,libraryRequest=0,detailRequest=0,libraryLoading=false;
 const archiveURL='/api/hat/design-history';
 const optURL='/api/hat/optimization';
 
+function referenceSlot(){
+    return Number($('opt-base').value)||null;
+}
+function designSource(){
+    return referenceSlot()?designLibrary?.reference_spatial?.primary:$('hat-offline-source').value;
+}
+function jointEnabled(){
+    return Boolean(referenceSlot()&&designLibrary?.joint_supported&&$('opt-joint').checked);
+}
 function optMatches(){
-    return optData?.source===$('hat-offline-source').value&&
+    if(Boolean(optData?.reference?.joint_hash)!==jointEnabled())return false;
+    return optData?.source===designSource()&&(optData.reference?.slot||null)===referenceSlot()&&
         JSON.stringify(optData.targets)===JSON.stringify(hatSelectedTargets())&&
         (optData.spatial||null)===spatialKey()&&(optData.quality||'normal')===$('opt-quality').value;
 }
 function syncOptimization(){
     const start=$('opt-start');
     const locked=optBusy||optData?.running||hatRunning||hatStarting||busy||hatOfflineBusy||hatPending;
-    start.disabled=Boolean(locked||libraryLoading||$('hat-offline-start').disabled);
+    const ref=referenceSlot();
+    $('opt-joint-label').hidden=!ref||!designLibrary?.joint_supported;
+    $('opt-joint').disabled=$('opt-base').disabled=Boolean(locked||libraryLoading);
+    const invalid=ref?(!spatialKey()||!hatRevision||!hatTargetPreview||workMode!=='saved'):$('hat-offline-start').disabled;
+    start.disabled=Boolean(locked||libraryLoading||invalid);
+    const desc=$('opt-base-guide');
+    desc.hidden=!ref;
+    $('quality-guide').hidden=Boolean(ref);
+    if(ref)desc.textContent='基準スロットの改善 · '+(designLibrary?.reference_source||'').toUpperCase()+
+        ' · 統合測定 '+(designSource()||'').slice(0,8)+' を使用。上の測定選択にかかわらず、この3地点の収録で低域を維持し、左右の位相とサブの遅延を調整します。';
+    if(jointEnabled())desc.textContent+=' クロスと入出力EQも比較し、測定の不足帯域を表示します。';
     $('opt-refresh').disabled=optBusy;
     $('opt-quality').disabled=$('use-spatial').disabled=Boolean(optBusy||optData?.running||libraryLoading);
     if(!optData?.verified)return;
-    const matches=optMatches();
+    const matches=optMatches()&&optData.compatible!==false;
     const guide=$('opt-guide');
-    if(guide)guide.textContent=!optData.targets?'旧版の候補です。「比較・履歴」から復元するか、再設計してください。':
+    if(guide)guide.textContent=optData.compatible===false?'入力または設定が設計時と異なるため登録・適用できません。':
+        !optData.targets?'旧版の候補です。「比較・履歴」から復元するか、再設計してください。':
         !matches?'表示中の候補と設計条件が異なります。元の条件を選ぶか、再設計してください。':
         optData.entry&&liveState?.muted!==true?'適用するには上部の「即時ミュート」を押してください。':
         optData.entry?'適用すると起動設定も更新されます。ミュートは維持されます。':'登録だけではDSPは変わりません。';
     if($('opt-save'))$('opt-save').disabled=Boolean(locked||libraryLoading||!matches);
     if($('opt-apply'))$('opt-apply').disabled=Boolean(locked||libraryLoading||!matches||liveState?.muted!==true||liveState?.state!=='Running');
+}
+function showJoint(box,s){
+    const j=s.joint, winner=s.selected;
+    if(j.stereo)box.append(node('p','左右PEQとFIR位相 · '+j.stereo.tested+' 案のうち '+j.stereo.passed+' 案が設計時の条件を通過'));
+    if(winner?.stereo){
+        for(const [id,peaks] of Object.entries(winner.peqs)){
+            box.append(node('p',id+' · '+peaks.map(p=>p.frequency_hz.toFixed(1)+' Hz / '+p.gain_db.toFixed(2)+' dB').join(' · ')));
+        }
+    }else if(winner){
+        box.append(node('p','選定クロス '+(winner.frequency_hz||s.crossover_hz)+' Hz · PEQ変化（共通入力 / 左 / 右） '+
+            (winner.peq_db||[0,0,0]).join(' / ')+' dB'));
+        if(j.additional){
+            const a=winner.extra_peak;
+            box.append(node('p','追加PEQ · '+j.additional.tested+' 案を比較 · '+(a?
+                a.output+' '+a.frequency_hz.toFixed(1)+' Hz / '+a.gain_db+' dB / Q '+a.q:'本数を維持')));
+        }
+    }
+    const more=node('details');
+    more.append(node('summary','連携探索の内訳と測定範囲'),
+        dataTable(['第1反復','目標差 dB','左右差 dB','位相差 °','群遅延差 ms','低域位相差 °'],
+            Object.entries({overall:'総合',image:'定位',bass:'低音',tone:'音色'}).filter(([k])=>j.profiles[k])
+                .map(([k,v])=>[v,...j.profiles[k].after.map(x=>x.toFixed(3))])),
+        dataTable(['クロス Hz','方式','通過 / 試行','見送り理由'],j.crossovers.map(x=>[x.frequency_hz,
+            (x.family==='linkwitz_riley'?'LR':'BW')+x.order,x.passed+' / '+x.tested,x.reason||'—'])),
+        dataTable(['左右FIR','タップ','振幅差 dB','見送り理由'],j.fir.map(x=>[
+            x.kind==='minimum'?'最小位相＋遅延':'混合位相',x.taps,x.error_db.toFixed(3),x.reason||'—'])),
+        node('p','保存測定の有効点数。欠測部分は補間していません。'),
+        dataTable(['帯域 Hz','合成','左右共通','左右位相','低域3点'],j.coverage.map(x=>[x.hz.join('–'),...x.counts])));
+    box.append(more);
+}
+function showRefinement(box,s){
+    const ref=s.reference, result=s.confirmation;
+    box.append(node('h4','基準スロット '+ref.slot+' · '+ref.name),
+        node('p',s.trials+' 案を比較 · 基準クロス '+s.crossover_hz+' Hz · 補正後は予測値です。'));
+    const names={delay:'サブ遅延のみ',phase:'左右FIR位相のみ',both:'位相と遅延'};
+    if(s.joint){
+        names.joint='連携探索';
+        showJoint(box,s);
+    }
+    box.append(dataTable(['第1反復','左右位相差 °','群遅延差 ms','低域位相差 °','低域最大変化 dB'],
+        [['基準',...s.baseline.slice(2).map(v=>v.toFixed(3)),'0'],
+        ...Object.entries(names).map(([key,label])=>{
+            const item=s.families[key];
+            return item?[label,...item.after.slice(2).map(v=>v.toFixed(3)),Math.max(...item.max_db).toFixed(3)]:
+                [label,'合格案なし','—','—','—'];
+        })]));
+    const detail=node('details');
+    detail.append(node('summary','選外の理由'),node('p','入力・出力EQ制約で除外したFIR '+s.invalid_eq+' 組'));
+    for(const [why,n] of Object.entries(s.joint?.rejected||{}))detail.append(node('p','連携探索 · '+why+' · '+n+' 案'));
+    for(const [why,n] of Object.entries(s.rejected))detail.append(node('p',why+' · '+n+' 案'));
+    box.append(detail);
+    if(!result)return;
+    box.append(node('p','選定案 · '+names[s.selected.family]+' · サブ '+(s.selected.sub_samples>=0?'+':'')+
+        s.selected.sub_samples+' サンプル · 左右FIR振幅変化 最大 '+(s.selected.max_fir_delta_db||0).toFixed(3)+' dB'),
+        node('p',result.reason?'現行維持 · '+result.reason:'第2反復でも改善。保存測定による予測で、車内での確認は未実施です。'),
+        dataTable(['第2反復','基準','候補','差'],['目標差 dB','左右差 dB','左右位相差 °','群遅延差 ms','低域位相差 °'].map((label,i)=>
+            [label,result.before[i].toFixed(3),result.after[i].toFixed(3),(result.after[i]-result.before[i]).toFixed(3)])),
+        dataTable(['低域変化 dB','平均','クロス以下','最大絶対値','谷の変化'],['中央','左','右'].map((label,i)=>
+            [label,...[result.mean_db,result.lower_db,result.max_db,result.dip_db].map(a=>a[i].toFixed(3))])));
 }
 function showOptimization(data){
     const box=$('opt-actions'),review=$('opt-review');
@@ -2947,29 +3077,37 @@ function showOptimization(data){
         box.append(stop);
         return;
     }
+    if(data.summary?.reference)showRefinement(review,data.summary);
     if(!data.verified)return;
     const s=data.summary;
     if(data.elapsed!=null)$('opt-state').append(' · '+data.elapsed+' 秒');
-    review.append(node('p',s.positions.map(hatPositionName).join(' / ')+' · '+(data.targets||[]).join(' + ')),
-        node('p',timingLabel(s)),
-        node('h4','目標からのずれ（予測・小さいほど良好）'));
-    const table=node('table'),head=table.createTHead().insertRow(),body=table.createTBody();
-    for(const title of ['出力','方式','補正前','補正後'])head.append(node('th',title));
-    s.outputs.forEach((k,i)=>{
-        const row=body.insertRow();
-        const mode={off:'補正なし',hybrid:'併用',fir_linear:'線形FIR',fir_mixed:'混合FIR'}[s.modes[k]]||s.modes[k]?.toUpperCase();
-        for(const label of [k.toUpperCase(),mode,s.before[i].toFixed(2)+' dB',s.after[i].toFixed(2)+' dB'])row.insertCell().textContent=label;
-    });
-    const wrap=node('div');wrap.className='tablewrap';wrap.append(table);
+    if(!s.reference){
+        review.append(node('p',s.positions.map(hatPositionName).join(' / ')+' · '+(data.targets||[]).join(' + ')),
+            node('p',timingLabel(s)),
+            node('h4','目標からのずれ（予測・小さいほど良好）'));
+        const table=node('table'),head=table.createTHead().insertRow(),body=table.createTBody();
+        for(const title of ['出力','方式','補正前','補正後'])head.append(node('th',title));
+        s.outputs.forEach((k,i)=>{
+            const row=body.insertRow();
+            const mode={off:'補正なし',hybrid:'併用',fir_linear:'線形FIR',fir_mixed:'混合FIR'}[s.modes[k]]||s.modes[k]?.toUpperCase();
+            for(const label of [k.toUpperCase(),mode,s.before[i].toFixed(2)+' dB',s.after[i].toFixed(2)+' dB'])row.insertCell().textContent=label;
+        });
+        const wrap=node('div');wrap.className='tablewrap';wrap.append(table);
+        review.append(wrap);
+    }
     const guide=node('p');guide.id='opt-guide';
-    review.append(wrap,node('p','電気検証合格 · 保存済み IN 7・8 波形と同時入力の負荷試験。車内での補正後実測は未実施です。'),guide);
+    review.append(node('p','電気検証合格 · 保存済み IN 7・8 波形と同時入力の負荷試験。車内での補正後実測は未実施です。'),guide);
     if(s.comparison_hash){
         const chart=node('div');review.append(chart);
         loadPlot(data.id,chart);
     }
+    if(s.reference&&!data.reference){
+        guide.textContent='新しい設計機能の反映は次のPi起動後です。';
+        return;
+    }
     const select=node('select');select.setAttribute('aria-label','登録先スロット');
-    for(const [k,name] of Object.entries(data.slots))select.add(new Option('スロット '+k+' · '+name,k));
-    select.value=String(data.entry?data.slot:Object.keys(data.slots).find(k=>data.slots[k]==='空き')||select.value);
+    for(const [k,name] of Object.entries(data.slots))if(Number(k)!==s.reference?.slot)select.add(new Option('スロット '+k+' · '+name,k));
+    select.value=String(data.entry?data.slot:Object.keys(data.slots).find(k=>Number(k)!==s.reference?.slot&&data.slots[k]==='空き')||select.value);
     const save=node('button','スロットに登録');save.id='opt-save';
     save.onclick=()=>{
         syncOptimization();
@@ -3008,17 +3146,20 @@ $('opt-refresh').onclick=()=>optimization();
 $('opt-start').onclick=()=>{
     updateOfflineButton();
     if($('opt-start').disabled)return;
-    if(confirm($('hat-offline-source').selectedOptions[0].textContent+' で総合設計と電気検証を開始しますか？ 登録と適用は別途確認します。'))
-        optimization('start',{quality:$('opt-quality').value,spatial:spatialKey(),revision:hatRevision,target_revision:hatOptions.revision,targets:hatSelectedTargets(),id:$('hat-offline-source').value});
+    const label=referenceSlot()?$('opt-base').selectedOptions[0].textContent+' · '+designSource().slice(0,8):$('hat-offline-source').selectedOptions[0].textContent;
+    if(confirm(label+' で総合設計と電気検証を開始しますか？ 登録と適用は別途確認します。'))
+        optimization('start',{quality:$('opt-quality').value,spatial:spatialKey(),revision:hatRevision,target_revision:hatOptions.revision,targets:hatSelectedTargets(),id:designSource(),reference_slot:referenceSlot(),joint:jointEnabled(),slot_revision:designLibrary?.revision});
 };
 
 function spatialKey(){
+    if(referenceSlot())return designLibrary?.reference_spatial?.key||null;
     const info=designLibrary?.spatial;
     return info&&info.primary===$('hat-offline-source').value&&$('use-spatial').checked?info.key:null;
 }
 function updateCoverage(){
-    const info=designLibrary?.spatial;
-    const matched=info&&info.primary===$('hat-offline-source').value;
+    const info=referenceSlot()?designLibrary?.reference_spatial:designLibrary?.spatial;
+    const matched=info&&info.primary===designSource();
+    $('use-spatial').parentElement.hidden=Boolean(referenceSlot());
     $('spatial-info').hidden=!matched;
     $('spatial-hint').textContent=libraryLoading?'補足測定を照合中…':!designLibrary?
         '補足測定を取得できません。「比較・履歴」で更新してください。':!matched?
@@ -3049,6 +3190,7 @@ function dataTable(labels,rows){
 }
 function timingLabel(s){
     const text={confirmed:'時間調整前の同じ候補と比べて確認用の反復でも改善したため、変更を反映',holdout:'確認用の反復で改善せず、追加変更なし',no_gain:'全条件を満たす改善案がなく、追加変更なし'};
+    if(s.reference)return '基準スロット '+s.reference.slot+' · 3地点の低域と中央2収録で比較';
     if(!s.spatial)return s.phase?'共通時間基準で遅延を探索しました。':'時間基準不足または改善が見込めないため、遅延の変更なし。';
     const delays=s.outputs.map(k=>s.delays[k]||0).join(' / ');
     return 'PEQ・FIR '+s.trials+' 案、位相・遅延など '+s.timing_trials+' 案。'+text[s.timing_result]+'。遅延 OUT 1〜4 順に '+delays+' サンプル（FIR内部遅延を除く）。'+
@@ -3082,7 +3224,10 @@ function drawComparison(data,box){
         });
         plot.replaceChildren(new DOMParser().parseFromString(svg,'image/svg+xml').documentElement);
     };
-    if(items.length>2){pick.selectedIndex=1;controls.append(pick);}
+    if(items.length>2){
+        const ref=c.reference_id?items.findIndex(v=>v.entry===c.reference_id):-1;
+        pick.selectedIndex=ref>=2?ref-1:1;controls.append(pick);
+    }
     const zoom=node('button','グラフを拡大');
     zoom.className='secondary';zoom.setAttribute('aria-pressed','false');
     zoom.onclick=()=>{
@@ -3128,6 +3273,12 @@ async function refreshLibrary(){
         const data=await api(archiveURL,undefined,20000);
         if(seq!==libraryRequest)return;
         designLibrary=data;renderDesignList();
+        const base=$('opt-base'),old=base.value;
+        base.replaceChildren(new Option('新規設計',''));
+        if(data.reference_spatial)for(const k of data.occupied){
+            base.add(new Option('スロット '+k+' · '+data.slots[k],k));
+        }
+        if(data.reference_spatial&&data.occupied.includes(old))base.value=old;
         const extra=data.supplements||[];
         $('supplements').replaceChildren(node('p',extra.length+'件。中断した収録は一部の測定だけが残っている場合があります。'),
             dataTable(['日時','測定ID','測定点','区分'],extra.map(r=>[
@@ -3163,7 +3314,8 @@ async function showDesign(){
         const labels=hatOptions?.targets||[];
         const tone=data.targets.map(id=>labels.find(t=>t.id===id)?.name||id).join(' + ');
         $('library-status').textContent=data.stage+' · 元の測定 '+data.source.slice(0,8)+' · '+(tone||'旧版の設計');
-        if(data.summary.sources){
+        if(data.summary.reference)showRefinement(out,data.summary);
+        if(data.summary.sources&&data.summary.electrical){
             const ids=data.summary.sources;
             const sources=node('details');
             sources.append(node('summary','使用した保存データを確認'),node('p','基準 '+ids.primary.slice(0,8)+' · 中央合成 '+ids.center.slice(0,8)+' · 中央ドア '+ids.doors.slice(0,8)),
@@ -3183,12 +3335,15 @@ async function showDesign(){
         const source=node('button','元の基準測定で設計');source.className='secondary';
         source.onclick=()=>{requestedSource=row.source;location.hash='design';};
         actions.append(source);
+        if(data.summary.reference&&!designLibrary.reference_spatial){
+            out.append(node('p','基準測定と設定の照合が必要です。'));return;
+        }
         if(!row.verified||!row.compatible){
             out.append(node('p',row.verified?'設定が変わったため、再設計が必要です。':'電気検証合格前の候補は復元できません。'));return;
         }
         const select=node('select');select.setAttribute('aria-label','履歴の復元先');
         select.add(new Option('復元先スロットを選ぶ',''));
-        for(const [k,name] of Object.entries(designLibrary.slots))select.add(new Option('スロット '+k+' · '+name,k));
+        for(const [k,name] of Object.entries(designLibrary.slots))if(Number(k)!==data.summary.reference?.slot)select.add(new Option('スロット '+k+' · '+name,k));
         const save=node('button','履歴からスロットへ復元');
         const revision=designLibrary.revision;
         save.disabled=true;select.onchange=()=>{save.disabled=!select.value;};
@@ -3211,7 +3366,8 @@ let requestedSource=null;
 $('library-refresh').onclick=refreshLibrary;
 $('design-list').onchange=showDesign;
 $('stars-only').onchange=renderDesignList;
-$('opt-quality').onchange=syncOptimization;
+$('opt-joint').onchange=$('opt-quality').onchange=syncOptimization;
+$('opt-base').onchange=()=>{updateCoverage();syncOptimization();};
 $('use-spatial').onchange=()=>{updateCoverage();syncOptimization();};
 function designNavigation(){
     if(!$('design').hidden||!$('results').hidden)refreshLibrary();
@@ -3266,3 +3422,87 @@ async function slotTools(){
     }catch(e){status.textContent=e.message;}
 }
 $('manage-slots').ontoggle=()=>{if($('manage-slots').open)slotTools();};
+
+// Keep the original JSON text intact. Numeric round trips in JS can alter its checksum.
+function slotTransfer(){
+    const panel=$('transfer-slots'), source=$('transfer-source'), target=$('transfer-target');
+    const file=$('transfer-file'), save=$('transfer-save'), download=$('transfer-export');
+    const map=$('transfer-map'), status=$('transfer-status'), url='/api/hat/slot-transfer';
+    let lib, preview, content, selectors, sequence=0;
+    const request=body=>api(url,{revision:lib.revision,...body},30000);
+    const fail=error=>{status.textContent=error.message;};
+    async function open(){
+        const check=++sequence;
+        save.disabled=download.disabled=file.disabled=true;
+        map.replaceChildren();status.textContent='';file.value='';preview=null;
+        try{
+            const data=await api(archiveURL,undefined,20000);
+            if(check!==sequence)return;
+            lib=data;
+            source.replaceChildren(new Option('現在の登録構成','active'));
+            target.replaceChildren(new Option('取り込み先',''));
+            for(const [key,name] of Object.entries(lib.slots)){
+                const label='スロット '+key+' · '+name;
+                if(lib.occupied.includes(key))source.add(new Option(label,key));
+                target.add(new Option(label,key));
+            }
+            download.disabled=file.disabled=false;
+        }catch(e){fail(e);}
+    }
+    panel.ontoggle=()=>{if(panel.open)open();};
+    download.onclick=async()=>{
+        download.disabled=true;
+        try{
+            const data=await request({action:'export',slot:source.value==='active'?'active':Number(source.value)});
+            const link=node('a');
+            link.href=URL.createObjectURL(new Blob([data.content],{type:'application/json'}));
+            link.download=data.filename;link.click();setTimeout(()=>URL.revokeObjectURL(link.href),2000);
+            status.textContent=data.filename;
+        }catch(e){fail(e);}finally{download.disabled=false;}
+    };
+    function sync(){
+        save.disabled=!preview||!target.value||selectors.some(([,el])=>!el.value)
+            ||!selectors.some(([,el])=>el.value!=='-');
+    }
+    target.onchange=sync;
+    const cross=list=>list.map(s=>s.type+' '+s.frequency_hz+' Hz').join(' / ');
+    file.onchange=async()=>{
+        const check=++sequence, input=file.files[0];
+        map.replaceChildren();save.disabled=true;preview=null;status.textContent='';
+        if(!input)return;
+        try{
+            if(input.size>2*1024*1024)throw Error('JSON · 2 MiB 上限');
+            const text=await input.text(), data=await request({action:'preview',content:text});
+            if(check!==sequence)return;
+            content=text;preview=data;
+            map.append(node('strong',data.name+' · '+data.created),
+                node('p','左右入力EQは全出力に共通です。設定済みのクロスオーバーを優先します。'));
+            for(const r of data.sources)map.append(node('p',r.id+' · '+r.band.join('–')+' Hz · '+r.cap+' dBFS · L/R '+r.route.join('/')+
+                ' · PEQ '+r.peq+' · FIR '+r.fir+' · Delay '+r.delay+' · '+cross(r.crossover)));
+            selectors=data.targets.map(r=>{
+                const label=node('label',r.id+' · '+r.name+' · '+r.band.join('–')+' Hz · '+r.cap+' dBFS · L/R '+r.route.join('/')+' · '+cross(r.crossover));
+                const el=node('select');
+                el.add(new Option('移行元を選択',''));el.add(new Option('個別補正なし','-'));
+                for(const item of data.sources)el.add(new Option(item.id+' · '+item.band.join('–')+' Hz · L/R '+item.route.join('/'),item.id));
+                if(data.sources.some(s=>s.id===r.id&&String(s.band)===String(r.band)&&String(s.route)===String(r.route)))el.value=r.id;
+                el.onchange=sync;label.append(el);map.append(label);return [r.id,el];
+            });
+            sync();
+        }catch(e){preview=null;fail(e);}
+    };
+    save.onclick=async()=>{
+        const mapping=Object.fromEntries(selectors.map(([id,el])=>[id,el.value==='-'?null:el.value]));
+        const dest=target.selectedOptions[0].text;
+        const warning=lib.occupied.includes(target.value)?dest+' を上書きします。既存の登録は退避します。\n':'';
+        if(!confirm(warning+preview.name+' → '+dest+'\n'+selectors.map(([id,el])=>el.selectedOptions[0].text+' → '+id).join('\n')+
+            '\nを取り込みますか？音声と起動設定は変わりません。'))return;
+        save.disabled=file.disabled=target.disabled=true;
+        try{
+            await request({action:'import',slot:Number(target.value),confirmed:true,content,mapping,settings:preview.settings,profile:preview.profile});
+            await refreshSlots();await open();
+            if($('manage-slots').open)await slotTools();
+            status.textContent=dest+' · 保存しました。適用はミュート後にスロットを選択してください。';
+        }catch(e){fail(e);sync();}finally{file.disabled=target.disabled=false;}
+    };
+}
+slotTransfer();

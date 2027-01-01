@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "max_filters": 4,
+  "center_count": 8,
+  "cuts_db": [-0.25, -0.5, -0.75, -1],
+  "offsets_hz": [-0.5, -0.1, 0.1, 0.5]
+}

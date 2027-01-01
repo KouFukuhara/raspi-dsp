@@ -7,7 +7,7 @@ import zipfile
 
 import numpy as np
 
-from . import (development_baseline, group_search, hat_profile as hp, input_design,
+from . import (crossover, development_baseline, group_search, hat_profile as hp, input_design,
                measurement_model as mm, model, robust_search)
 from .measurement import output_plan, ranges
 from .numerics import core
@@ -22,6 +22,27 @@ POLICY = CONFIG_DIR/'spatial_search.json'
 def check(ok, message='測定条件・共通時間基準を照合できません'):
     if not ok:
         raise ValueError(message)
+
+
+def branches(cfg):
+    """Canonical archive order: main L/R, bass L/R, then other L/R pairs."""
+    rows = model.active_outputs(cfg)
+    plan = crossover.search_plans(cfg,rows)[0]
+    def pair(ids):
+        selected = [r for r in rows if r['id'] in ids]
+        selected.sort(key=lambda r:r['route'][1])
+        check([r['route'] for r in selected]==[[1,0],[0,1]],'クロス対象の左右割当不一致')
+        return selected
+    order = pair(plan['high_outputs'])+pair(plan['low_outputs'])
+    remaining = [r for r in rows if r not in order]
+    left,right = [[r for r in remaining if r['route']==side] for side in ([1,0],[0,1])]
+    check(len(left)==len(right) and len(left)+len(right)==len(remaining),'追加出力の左右割当不一致')
+    return order+[r for lr in zip(left,right) for r in lr]
+
+
+def groups(count):
+    check(4<=count<=8 and count%2==0,'左右ペアの出力数不正')
+    return list(range(0,count,2)),list(range(1,count,2)),list(range(count))
 
 
 def sha(path):
@@ -39,12 +60,12 @@ def compatible(cfg, saved):
           {k:v for k,v in cfg.items() if k not in ('outputs','source')})
 
 
-def pair(files, policy, registered=None):
+def pair(files, policy, registered=None, reference='out1'):
     signals, masks = [], []
     for path in files:
         with np.load(path, allow_pickle=False) as z:
             check(np.array_equal(z['frequency'], F) and z['sample_rate']==core.FS
-                  and str(z['phase_reference'])=='common_reference' and str(z['reference_id'])=='out1')
+                  and str(z['phase_reference'])=='common_reference' and str(z['reference_id'])==reference)
             e = z['electrical_real']+1j*z['electrical_imag']
             h = z['transfer_real']+1j*z['transfer_imag']
             mask = (z['valid'] & z['phase_valid'] & (abs(e)>1e-5)
@@ -67,9 +88,10 @@ def low_archive(path, cfg, policy):
     mask = (F>=lo)&(F<=hi)
     with zipfile.ZipFile(path) as z:
         index = json.loads(z.read('index.json'))
-        check(len(index)==12)
+        rows = branches(cfg)
+        check(len(index)==len(SEATS)*len(rows))
         for seat in SEATS:
-            for row in output_plan(cfg):
+            for row in rows:
                 key = row['id']
                 item, = [v for v in index if v['position']==seat and v['output']==key]
                 check(item['speaker']==row['name'])
@@ -78,11 +100,11 @@ def low_archive(path, cfg, policy):
                 check(saved['settings_hash']==item['settings_hash']==model.fingerprint(saved['config']))
                 compatible(cfg,saved['config'])
                 sources.append(source)
-                a,m = pair([io.BytesIO(z.read(f'{seat}/{key}/A-{i}.npz')) for i in (1,2)],policy)
+                a,m = pair([io.BytesIO(z.read(f'{seat}/{key}/A-{i}.npz')) for i in (1,2)],policy,reference=rows[0]['id'])
                 signals.append(a)
                 mask &= m
     check(mask.sum()>=30,'3点の共通低域が不足しています')
-    return np.array(signals).reshape(3,4,2,-1)[...,mask],mask,sorted(set(sources))
+    return np.array(signals).reshape(len(SEATS),len(rows),2,-1)[...,mask],mask,sorted(set(sources))
 
 
 def compile_library(primary, center, doors, archive, expected):
@@ -92,20 +114,21 @@ def compile_library(primary, center, doors, archive, expected):
     check(sha(archive)==expected,'低域アーカイブの照合失敗')
     baseline, source, door = map(hp.directory,(primary,center,doors))
     design = development_baseline.offline_config(cfg,baseline)
-    rows = output_plan(design)
-    check([r['physical_channel'] for r in rows]==[1,2,3,4])
+    rows = branches(design)
+    ids_ordered = [r['id'] for r in rows]
+    check(ids_ordered==[r['id'] for r in branches(cfg)])
     for folder in (source,door,baseline):
         conditions = hp.read(folder/'conditions.json')
         check(model.fingerprint(conditions['config'])==conditions['settings_hash'])
         compatible(cfg,conditions['config'])
         check(hp.read(folder/'report.json').get('simulated') is False)
     low,lmask,ids = low_archive(archive,cfg,p)
-    _,h,groups,_,_ = group_search.model(source,design,hp.read(source/'report.json'))
+    _,h,groups,_,_ = group_search.model(source,design,hp.read(source/'report.json'),branch_ids=ids_ordered)
     direct = input_design.read_group_measurements(source,design,['driver_center'],{})
     ref = np.array([direct['driver_center',k]['response_db'] for k in group_search.NAMES])
     root = source/'initial-positions/driver_center/shared-reference'
-    e = np.array([mm.electrical_response(hp.read(root/r['id']/'configuration.json'),i+1)
-                  for i,r in enumerate(rows)])
+    e = np.array([mm.electrical_response(hp.read(root/r['id']/'configuration.json'),r['physical_channel'])
+                  for r in rows])
     transfer = np.divide(h,e[:,None],out=np.zeros_like(h),where=abs(e[:,None])>1e-5)
     masks = np.array([g[1] for g in groups])
     mid = (F>=500)&(F<=2000)
@@ -118,7 +141,7 @@ def compile_library(primary, center, doors, archive, expected):
     for j,row in enumerate(rows[:2]):
         for folder in (door,source):
             branch = folder/'initial-positions/driver_center/shared-reference'/row['id']
-            a,m = pair([branch/f'A-{i}.npz' for i in (1,2)],p, transfer[j] if folder==source else None)
+            a,m = pair([branch/f'A-{i}.npz' for i in (1,2)],p, transfer[j] if folder==source else None,rows[0]['id'])
             mask &= m
             if folder==door:
                 extra.append(a)
@@ -128,7 +151,7 @@ def compile_library(primary, center, doors, archive, expected):
     INDEX.parent.mkdir(parents=True,exist_ok=True)
     import tempfile
     with tempfile.NamedTemporaryFile(dir=INDEX.parent, suffix='.npz') as tmp:
-        np.savez_compressed(tmp, low=low,lmask=lmask,transfer=transfer,e=e,
+        np.savez_compressed(tmp, branch_ids=ids_ordered,low=low,lmask=lmask,transfer=transfer,e=e,
             ref=ref-anchors[:,None,None],masks=masks,relative=relative,mask=mask)
         tmp.flush()
         key = sha(Path(tmp.name))
@@ -156,13 +179,22 @@ def load(cfg, source, key):
     path = INDEX.parent/(info['key']+'.npz')
     check(sha(path)==key,'統合データの整合性不良')
     with np.load(path,allow_pickle=False) as z:
-        return dict(z)
+        data = dict(z)
+    rows = branches(cfg)
+    if 'branch_ids' in data:
+        check(data['branch_ids'].tolist()==[r['id'] for r in rows],'測定出力の順序が不一致です')
+    else:
+        check(rows==output_plan(cfg) and [r['physical_channel'] for r in rows]==[1,2,3,4],
+              '旧測定の出力割当が異なります')
+    check(data['transfer'].shape==(len(rows),2,len(F)) and
+          data['low'].shape==(len(SEATS),len(rows),2,int(data['lmask'].sum())),'測定経路数不一致')
+    return data
 
 
 def response(native, cfg):
     inputs = cfg['input_channels'] if cfg['source']=='rca' else [1,2]
     paths = [mm.pipeline_responses(native,i,F) for i in inputs]
-    h = np.array([paths[i%2][i] for i in range(4)])
+    h = np.array([paths[i%2][r['physical_channel']-1] for i,r in enumerate(branches(cfg))])
     check(np.isfinite(h).all() and np.all(abs(h).max(axis=1)>0),'比較対象の入力経路が異なります')
     return h
 
@@ -170,7 +202,7 @@ def response(native, cfg):
 def predict(data, h, repeat):
     raw = data['transfer'][:,repeat]
     values = []
-    for group,ids in enumerate(([0,2],[1,3],[0,1,2,3])):
+    for group,ids in enumerate(groups(len(h))):
         def summed(t):
             return core.db((raw[ids]*t[ids]).sum(axis=0))
         values.append(data['ref'][group,repeat]+summed(h)-summed(data['e']))
@@ -183,7 +215,7 @@ def metrics(data,h,target,repeat,policy):
     phase,delay = robust_search.phase_errors(F,data['relative'][:,repeat]*h[0]*h[1].conj(),
                                             data['mask'],policy['doors_hz'],10)
     low = data['low'][:,:,repeat]*h[:,data['lmask']]
-    sides = (low[:,:2]*low[:,2:].conj())
+    sides = (low[:,:2]*low[:,2:4].conj())
     bass = core.db(low.sum(axis=1))
     # Never average complex responses across different microphone positions.
     angle = np.sqrt(np.mean(np.angle(sides,deg=True)**2,axis=(1,2)))
@@ -212,13 +244,13 @@ def search(data, cfg, candidates, delays, quality):
     best = p['min_improvement']
     radius = p['delay_samples'][quality]
     maximum = cfg['hat_workflow']['advanced']['timing_max_ms']*core.FS/1000
-    keys = [r['id'] for r in output_plan(cfg)]
+    keys = [r['id'] for r in branches(cfg)]
     count = 0
     for option,h in candidates:
         for i in range(-radius,radius+1):
             # Includes a common shift of the subs relative to the door pair.
             for sub in sorted({(0,0),(i,i),(0,i),(-radius,-radius),(radius,radius),(1,i+1),(-1,i-1)}):
-                added = np.array([0,i,*sub])
+                added = np.array([0,i,*sub]+[0]*(len(keys)-4))
                 added -= added.min()
                 trial = {k:int(delays.get(k,0)+n) for k,n in zip(keys,added)}
                 if max(trial.values())>maximum:
@@ -245,7 +277,7 @@ def electrical_summary(native,cfg):
     x = np.zeros((core.FS//2,native['devices']['capture']['channels']))
     inputs = cfg['input_channels'] if cfg['source']=='rca' else [1,2]
     x[0,np.array(inputs)-1] = 1
-    ir = mm.render_linear(native,x)[:,:4]
+    ir = mm.render_linear(native,x)[:,[r['physical_channel']-1 for r in branches(cfg)]]
     check(np.isfinite(ir).all() and (abs(ir).max(axis=0)>0).all())
     return dict(peak_ms=(np.argmax(abs(ir),axis=0)*1000/core.FS).tolist(),
                 linear_bound_db=core.db(abs(ir).sum(axis=0)).tolist())
@@ -272,9 +304,14 @@ def compare(data,cfg,native,slots):
             continue
         try:
             folder = hp.directory(entry['id'])
-            _,n = hp.slot_candidate(folder,entry,cfg)
             manifest = hp.read(folder/'manifest.json')
-            hp.check_slot_path(cfg,manifest,n)
+            if manifest.get('source')!=cfg['source']:
+                from .slot_refinement import reference
+                pin,n = reference(cfg,int(key))
+                check(pin['entry_hash']==model.fingerprint(entry),'保存スロットが変更されました')
+            else:
+                _,n = hp.slot_candidate(folder,entry,cfg)
+                hp.check_slot_path(cfg,manifest,n)
             item = row('スロット '+key+'・予測',response(n,cfg))
             item.update(name=entry['name'],entry=entry['id'],electrical=electrical_summary(n,cfg))
             items.append(item)
@@ -288,7 +325,7 @@ def phase_bank(data,cfg,filters,firs,h):
     """Symmetric opposite phase adjustments, only within supported intervals."""
     from scipy.ndimage import gaussian_filter1d
     from . import advanced, optimization
-    rows = output_plan(cfg)
+    rows = branches(cfg)
     if not all(r['id'] in firs and len(firs[r['id']])<=1024 for r in rows):
         return
     grid = np.fft.rfftfreq(65536,1/core.FS)

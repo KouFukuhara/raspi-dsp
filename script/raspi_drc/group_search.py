@@ -34,14 +34,16 @@ def registration(track,arrivals,template):
     return template,float(np.mean(offsets)),float(min(similarities))
 
 
-def model(source, config, report):
+def model(source, config, report, *, branch_ids=None):
     pos, = report['positions']
     base=Path(source)/'initial-positions'/pos/'shared-reference'
     ref=json.loads((base/'report.json').read_text())['reference']
     direct=input_design.read_group_measurements(source,config,[pos],{})
-    rows=output_plan(config)
-    if len(rows)!=4 or [r['route'] for r in rows]!=[[1,0],[0,1],[1,0],[0,1]]:
+    rows=output_plan(config,branch_ids)
+    if branch_ids is None and len(rows)!=4:
         raise ValueError('4出力の左右割当不一致')
+    if len(rows)!=len(output_plan(config)) or [r['route'] for r in rows]!=[[1,0],[0,1]]*(len(rows)//2):
+        raise ValueError('測定出力の左右割当不一致')
     from .replay import excerpt
     transfers=[]; masks=[];times=[];irs=[]
     template=None
@@ -75,7 +77,8 @@ def model(source, config, report):
         masks.append(np.logical_and.reduce(valid))
     h=np.array(transfers)
     groups=[]
-    for name,ids in zip(NAMES,([0,2],[1,3],[0,1,2,3])):
+    ids_all=list(range(len(rows)))
+    for name,ids in zip(NAMES,(ids_all[::2],ids_all[1::2],ids_all)):
         item=direct[pos,name]
         measured=item['response_db']
         band=combined.trim_band(item['measured_band'])

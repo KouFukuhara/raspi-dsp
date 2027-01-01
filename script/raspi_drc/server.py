@@ -604,8 +604,13 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, KeyError, OSError, TypeError, IndexError) as error:
                 self.json({'error': str(error)}, 400)
         elif self.path == '/api/hat/options':
-            from . import line_calibration
-            self.json(dict(hat_design_options(load()),line_references=line_calibration.status()))
+            from . import line_calibration, slot_feedback
+            try:
+                slot_revision=fingerprint(slot_feedback.policy())
+            except (KeyError,ValueError,TypeError,OSError):
+                slot_revision=None
+            self.json(dict(hat_design_options(load()),line_references=line_calibration.status(),
+                           slot_feedback_revision=slot_revision))
         elif urlsplit(self.path).path == '/api/hat/line-calibration':
             from . import line_calibration
             try:
@@ -706,6 +711,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_bytes(payload.encode('utf-8'), 'text/html; charset=utf-8')
             except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
                 self.json({'error': str(error)}, 400)
+        elif urlsplit(self.path).path == '/api/hat/slot-result':
+            try:
+                from .slot_feedback import download
+                job=parse_qs(urlsplit(self.path).query,max_num_fields=1)['id'][0]
+                content,name=download(hat_profile.directory(job),load())
+                self.send_bytes(content,'application/json',attachment=name)
+            except (KeyError,IndexError,OSError,ValueError,TypeError):
+                self.json({'error':'復元済みの実測合格候補がありません'},400)
         elif urlsplit(self.path).path == '/api/hat/report':
             try:
                 params = parse_qs(urlsplit(self.path).query, max_num_fields=1)
@@ -790,7 +803,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             length = int(self.headers.get('Content-Length', '0'))
-            if not 0 < length <= 32768:
+            limit = 32768
+            if self.path == '/api/hat/slot-transfer':
+                from .slot_transfer import MAX_BYTES
+                limit = MAX_BYTES + 65536
+            if not 0 < length <= limit:
                 raise ValueError('入力サイズが不正')
             body = json.loads(self.rfile.read(length))
             if audio_booting(self.server):
@@ -1031,6 +1048,13 @@ class Handler(BaseHTTPRequestHandler):
                     adoption = hat_profile.adopt(hat_profile.directory(body['id']), load(), register_provisional=True)
                     self.server.hat_audition_token = None
                     self.json(adoption)
+                    return
+                elif self.path == '/api/hat/slot-transfer':
+                    from .slot_transfer import transfer
+                    try:
+                        self.json(transfer(body))
+                    except (AttributeError, IndexError, OverflowError, RuntimeError, subprocess.SubprocessError):
+                        self.json({'error':'フィルターの形式またはDSPの検証結果を確認してください'}, 400)
                     return
                 elif self.path == '/api/hat/slot-save':
                     if body.get('confirmed') is not True:
@@ -1388,6 +1412,14 @@ class Handler(BaseHTTPRequestHandler):
                         if not ports or body.get('line_wiring_confirmed') is not True:
                             raise ValueError('電気校正の機器・配線条件を確認してください')
                         references = line_calibration.snapshot(body['line_references'],ports)
+                    if 'slot_feedback' in raw_options:
+                        from . import slot_feedback
+                        if resume_from or diagnostic_request:
+                            raise ValueError('スロット比較は新規測定専用です')
+                        approval=slot_feedback.selection(config,options,raw_options['slot_feedback'])
+                        if raw_options.get('slot_feedback_revision')!=approval['policy']:
+                            raise ValueError('スロット比較の条件を再確認してください')
+                        options['slot_feedback']=approval
                     destination = RUNS_DIR/'hat_measurement'/uuid.uuid4().hex
                     destination.mkdir(parents=True)
                     if references:
@@ -1525,7 +1557,7 @@ class Handler(BaseHTTPRequestHandler):
             self.json({'ok': True})
         except ValueError as error:
             self.json({'error': str(error)}, 400)
-        except (KeyError, TypeError, StopIteration, OSError):
+        except (KeyError, TypeError, StopIteration, OSError, RecursionError, OverflowError):
             self.json({'error': '設定・入力またはジョブ状態を確認してください'}, 400)
 
 

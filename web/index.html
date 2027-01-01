@@ -23,6 +23,12 @@
 <section id="hat-preset-slots"><h2>フィルタースロット</h2>
 <p>ミュート中に選択して、確認後に起動設定を切り替えます。<a href="#hat-offline-design">保存測定から設計</a>　<a href="#save-slot">結果から登録</a></p>
 <p id="hat-comparison-status" hidden></p><p id="slot-guide"></p><div id="hat-slots" class="controls"></div><p id="hat-slot-status" role="status"></p>
+<details id="transfer-slots"><summary>フィルターの書き出し・取り込み</summary>
+<p>現在の登録構成やスロットをJSONで移行します。配線・保護帯域・極性・トリムは移行先の設定を使い、出力上限は低い方を採用します。</p>
+<div class="controls"><label>書き出し元 <select id="transfer-source"></select></label><button class="secondary" id="transfer-export" disabled>JSONを書き出す</button></div>
+<div class="controls"><label>取り込み先 <select id="transfer-target"></select></label><label>フィルターJSON <input id="transfer-file" type="file" accept=".json,application/json" disabled></label></div>
+<div id="transfer-map"></div><button id="transfer-save" disabled>検証してスロットに保存</button>
+<p id="transfer-status" role="status"></p></details>
 <details id="manage-slots"><summary>スロットを整理・復元</summary>
 <p>登録内容のみ変更します。現在の音声と起動設定は変わりません。変更前の登録は自動でバックアップします。</p>
 <div id="slot-tools" class="controls"></div><p id="slot-message" role="status"></p></details></section>
@@ -60,8 +66,12 @@
 <option value="branches">4ch独立設計・IIR / FIR</option>
 <option value="baseline">基準 A の測定のみ</option>
 <option value="development" hidden selected>3点の基準測定</option>
+<option value="slots">スロット比較・3点自動追い込み</option>
 <option value="input">左右入力 EQ の共同設計・3点検証</option>
 </select></label>
+<div id="hat-slot-pair" hidden><div class="design-fields">
+<label>基準 A <select id="hat-slot-a"></select></label>
+<label>候補 B <select id="hat-slot-b"></select></label></div></div>
 <p id="hat-purpose-guide"></p>
 <div class="design-fields"><label>測定位置 <select id="hat-layout"></select></label><label>測定環境 <select id="hat-snr-mode"><option value="quiet">静音・エンジン停止</option><option value="engine_running">エンジン稼働</option></select></label></div>
 <div id="reuse-options" hidden><label><input id="hat-input-reuse" type="checkbox"> 保存済みの3地点の基準 A を再利用</label>
@@ -143,8 +153,9 @@
 <div class="controls target-editor-actions"><button id="target-add-point" class="secondary" disabled>制御点を追加</button><button id="target-save" disabled>手動ターゲットを保存</button><button id="target-save-design" hidden disabled>保存して設計する</button></div><p id="target-editor-status" role="status">設定を読込中</p></details>
 </div>
 <div id="design-actions" hidden>
-<section id="optimization-panel"><div class="section-heading"><h3>3　総合最適化</h3><button class="secondary" id="opt-refresh">状態を再確認</button></div><div class="controls"><label>探索量 <select id="opt-quality"><option value="quick">高速</option><option value="normal" selected>標準</option><option value="deep">詳細</option></select></label></div>
-<p id="quality-guide">高速では追加のFIR位相探索を省略します。詳細では候補数と遅延の探索範囲が増えます。</p><button id="opt-start" disabled>総合設計・電気検証</button><p id="opt-state" role="status"></p>
+<section id="optimization-panel"><div class="section-heading"><h3>3　総合最適化</h3><button class="secondary" id="opt-refresh">状態を再確認</button></div><div class="controls"><label>設計の基準 <select id="opt-base"><option value="">新規設計</option></select></label><label>探索量 <select id="opt-quality"><option value="quick">高速</option><option value="normal" selected>標準</option><option value="deep">詳細</option></select></label></div>
+<label id="opt-joint-label" hidden><input type="checkbox" id="opt-joint"> クロス・PEQ・FIRの連携探索（PEQ追加も比較）</label>
+<p id="opt-base-guide" hidden></p><p id="quality-guide">高速では追加のFIR位相探索を省略します。詳細では候補数と遅延の探索範囲が増えます。</p><button id="opt-start" disabled>総合設計・電気検証</button><p id="opt-state" role="status"></p>
 <p id="opt-error" role="alert" hidden></p><div id="opt-review"></div><div id="opt-actions" class="controls"></div></section>
 <button id="hat-offline-start" class="secondary" disabled>予測グラフだけを比較</button>
 <p>こちらは別の比較計算です。総合最適化の候補やスロットは変更しません。</p>

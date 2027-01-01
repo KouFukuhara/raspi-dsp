@@ -114,7 +114,9 @@ def history():
             summary=read(path)
             entries.append(dict(id=destination.name,created_date=summary['created_date'],outputs=summary['outputs'],
                                 partial=summary.get('partial',False),retry_positions=summary.get('retry_positions',[]),
-                                rejected=not summary.get('measurement_only',False),virtual=True,measurement_only=summary.get('measurement_only',False),created_at=path.stat().st_mtime))
+                                slot_feedback=summary.get('slot_feedback',False),
+                                rejected=not (summary.get('measurement_only') or summary.get('verified')),
+                                virtual=True,measurement_only=summary.get('measurement_only',False),created_at=path.stat().st_mtime))
         except (OSError,ValueError,KeyError,TypeError):
             continue
     for path in (RUNS_DIR/'hat_measurement').glob('*/diagnostic-summary.json'):
@@ -478,6 +480,25 @@ def adopt(destination, config, client_factory=CamillaControl, *, register_provis
             client.close()
 
 
+def restore_source(client, target, saved):
+    """Avoid a second FIR rounding pass when restoring a registered playback path."""
+    expected = fingerprint(target)
+    if not saved or saved.get('configuration_hash') != expected:
+        return target
+    # An old registration may no longer have its source. Retain the normal
+    # recovery path unless the DSP validates the exact original configuration.
+    try:
+        folder = directory(saved['id'])
+        manifest = read(folder/'manifest.json')
+        source = read(folder/'candidate.json')
+        if (fingerprint(source)==manifest['configuration_hash'] and
+                fingerprint(client.validate_config(source))==expected):
+            return source
+    except (KeyError, OSError, ValueError, TypeError):
+        pass
+    return target
+
+
 def restore(destination, *, startup=False, client_factory=CamillaControl):
     """Mute first, then restore the original or the durable committed boot."""
     with hardware_lock():
@@ -497,7 +518,10 @@ def restore(destination, *, startup=False, client_factory=CamillaControl):
             current=json.loads(client.command('GetConfigJson'))
             recovery=destination/'recovery'
             transition=TrialTransition(client,recovery,current,persist_original=False)
-            transition.switch(target,'restored',check_monitor=False,check_clips=False)
+            source=restore_source(client,target,saved)
+            restored=transition.switch(source,'restored',check_monitor=False,check_clips=False)
+            if source is not target:
+                require(restored==fingerprint(target),'登録構成と復元結果が一致しません')
             client.set_volume(-60 if startup else read(destination/'original_volume.json'))
             require(client.command('GetMute') is True,'復元後のミュート状態不正')
             atomic_json(destination/'resolution.json',dict(state='restored',configuration_hash=fingerprint(target),startup=startup))
@@ -776,6 +800,14 @@ def snapshot_entry(source,name,config,client_factory=None):
     manifest.update(source=config['source'],capture_channels=devices['capture']['channels'],
                     configuration_hash=fingerprint(candidate),created_date=now.date().isoformat())
     candidate,manifest=parallel_input.playback(config,candidate,manifest)
+    original=read(source/'report.json') if (source/'report.json').is_file() else {}
+    return store_snapshot(source, name, config, candidate, manifest, original, client_factory)
+
+
+def store_snapshot(source, name, config, candidate, manifest, original, client_factory=None):
+    """Pin a locally compiled playback configuration without applying it."""
+    from datetime import datetime
+    now=datetime.now().astimezone()
     check_slot_path(config,manifest,candidate)
     check_configuration(candidate)
     client=(client_factory or CamillaControl)()
@@ -788,7 +820,6 @@ def snapshot_entry(source,name,config,client_factory=None):
     path.mkdir()
     settings=fingerprint(config)
     manifest.update(settings_hash=settings,provisional=True)
-    original=read(source/'report.json') if (source/'report.json').is_file() else {}
     report={k:original[k] for k in ('selected_filters','selected_delays','selected_firs','selected_crossovers',
             'selected_input_eq','target_points','position','positions','outputs','door_allpass_hz','door_allpass_q',
             'playback_prediction') if k in original}

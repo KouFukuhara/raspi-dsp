@@ -19,7 +19,7 @@ from scipy.io import wavfile
 
 from .camilla_readonly import Camilla
 from .level_search import search_level
-from .model import atomic_json, band, number
+from .model import atomic_json, band, number, require
 from .numerics import core
 from .paths import CONFIG_DIR, RUNS_DIR
 
@@ -62,11 +62,6 @@ def quiet_tail(recording, end, lo, hi):
     filtered=signal.sosfiltfilt(sos,recording)
     return [float(core.db(core.rms(filtered[i:i+width])))
             for i in range(start+(blocks-3)*width,start+blocks*width,width)]
-
-
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
 
 
 def decode(data):

@@ -3,11 +3,7 @@ import numpy as np
 from scipy.signal import sosfilt, lfilter
 from .filters import peak_coefficients, signal_sos, validate_filters
 
-from .model import validate
-
-
-def active_outputs(config):
-    return [row for row in config['outputs'] if row['enabled'] and not row['muted']]
+from .model import active_outputs, validate
 
 
 def protect(signal, row, rate):

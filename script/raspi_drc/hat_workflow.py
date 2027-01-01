@@ -677,7 +677,7 @@ def center_v2_pair(config, options, capture):
 def measure_combined(config, rows, playback_pair, best, confirmed_peaks, destination,
                      client, transition, monitor, calibration, spend, progress, record, firs=None, delays=None,
                      paths=None, captured_groups=None, retry_measurement=None, resume_groups=None, crossover_changed=False,
-                     candidate_captures=None, baseline_only=False, group_diagnostics=None, limit_to_confirmed=False, adaptive_stimulus=True, bass_goal=None, comparison_trial=None, center_v2=False, repeat_all=False):
+                     candidate_captures=None, baseline_only=False, group_diagnostics=None, limit_to_confirmed=False, adaptive_stimulus=True, bass_goal=None, comparison_trial=None, center_v2=False, repeat_all=False, fixed_reference=None):
     hw = config['hat_workflow']
     result = []
     duration = config['measurement']['duration_s']
@@ -696,6 +696,10 @@ def measure_combined(config, rows, playback_pair, best, confirmed_peaks, destina
         routes, details = combined.measurement_pair(config, playback_pair[:1] if center_v2 else playback_pair, weights, rows, confirmed_peaks,
                                                    use_sweep_peak=True, use_approved_cap=not limit_to_confirmed, group_name=name,
                                                    adaptive_stimulus=adaptive_stimulus)
+        reference=None
+        if fixed_reference is not None:
+            reference=fixed_reference[name]
+            require(fingerprint(routes[0])==reference['baseline_id'],'反復で基準経路が変わりました')
         if center_v2:
             require(name=='all' and adaptive_stimulus and len(routes)==1 and len(playback_pair)==2
                     and len(selected)==4 and repeats==2 and captured_groups is not None,'中央比較経路不正')
@@ -788,6 +792,10 @@ def measure_combined(config, rows, playback_pair, best, confirmed_peaks, destina
                     maximum = min(maximum, bass_goal['input_goal_dbfs']+limits['step_db'])
                     initial = min(maximum, previous-limits['step_db'],
                                   details['initial_dbfs']-details['cap_dbfs']+probe.max_input())
+                if reference is not None:
+                    require(-90<=reference['input_dbfs']<=maximum,'前回の合成レベルを安全に再現できません')
+                    maximum=reference['input_dbfs']
+                    initial=min(initial,maximum)
                 require(initial >= -90, '合成測定の初期入力レベルが対応範囲外です')
                 def level_progress(state):
                     final_level_state.update(state)
@@ -808,6 +816,8 @@ def measure_combined(config, rows, playback_pair, best, confirmed_peaks, destina
                     transition.quiet_mute()
                     deferred_reason = str(error)
                     break
+                if reference is not None:
+                    require(level==reference['input_dbfs'],'前回と合成レベルが異なるため再比較中止')
                 atomic_json(group_dir/'level.json', dict(details, input_dbfs=level, weights=weights, final_state=final_level_state))
             require(level <= probe.max_input()+1e-8, '合成比較信号の出力余裕不足')
             x, marker, p1, p2 = core.make_signal(lo, hi, duration, level)
@@ -892,13 +902,17 @@ def verify_input_only_paths(baseline, candidate):
 
 def measure_input_eq_iteration(config,rows,positions,playback_pair,confirmed_peaks,destination,
                                client,transition,monitor,calibration,spend,progress,move_position,
-                               *, retry_measurement=None,required_ranges=None,group_diagnostics=None):
-    """Measure only L/R/sum per state for a fixed-branch stereo EQ iteration."""
+                               *, retry_measurement=None,required_ranges=None,group_diagnostics=None,slot_pair=False,prior=None):
+    """Measure L/R/sum for fixed-branch EQ or a separately pinned full-slot pair."""
     from .input_design import measurement_plan
     positions=list(positions)
     require(len(positions)==3 and len(set(positions))==3,'入力EQ採否は3地点の独立実測が必要です')
     require(len(playback_pair)==2 and playback_pair[1][1].get('input_eq'),'入力EQ候補が必要です')
-    branch_hash=verify_input_only_paths(*playback_pair)
+    if slot_pair:
+        require(group_diagnostics is not None,'スロット比較に歪み診断が必要です')
+        branch_hash=None
+    else:
+        branch_hash=verify_input_only_paths(*playback_pair)
     paths=combined.groups(rows,['all','left','right'],input_side=True)
     require(len(paths)==3,'入力EQ検証にはL/R/同時の3経路が必要です')
     plan=measurement_plan(len(rows),len(positions),config['measurement']['repeats'])
@@ -910,9 +924,13 @@ def measure_input_eq_iteration(config,rows,positions,playback_pair,confirmed_pea
         folder=destination/position
         folder.mkdir()
         data={}
+        extra={}
+        if slot_pair and prior:
+            point=next(pt for pt in prior['points'] if pt['position']==position)
+            extra['fixed_reference']={g['id']:g for g in point['groups']}
         measure_combined(config,rows,playback_pair,best,confirmed_peaks,folder,client,transition,monitor,
                          calibration,spend,progress,lambda _:None,paths=paths,captured_groups=data,
-                         retry_measurement=retry_measurement,crossover_changed=True,group_diagnostics=group_diagnostics)
+                         retry_measurement=retry_measurement,crossover_changed=True,group_diagnostics=group_diagnostics,**extra)
         recordings[position]=data
         point=compare_positions(config,rows,paths,{position:data},best,{},advanced_changed=True)['points'][0]
         # Abort early if a path lost quality or degraded significantly.
@@ -932,9 +950,9 @@ def measure_input_eq_iteration(config,rows,positions,playback_pair,confirmed_pea
         balance=point.get('stereo_balance') or {}
         level_ok=(balance.get('level_bins',0)>=120 and balance.get('accepted') is True)
         point['accepted']=bool(point['accepted'] and group_ok and level_ok)
-    result.update(accepted=all(p['accepted'] for p in result['points']),measurement_plan=plan,
+    result.update(accepted=(not slot_pair or result['accepted']) and all(p['accepted'] for p in result['points']),measurement_plan=plan,
                   fixed_branch_hash=branch_hash, measured_positions=list(recordings),
-                  required_ranges_hz=required_ranges or [],input_eq_comparison=True)
+                  required_ranges_hz=required_ranges or [],input_eq_comparison=not slot_pair)
     result['diagnostics_verified']=bool(group_diagnostics is not None and all(
         meta.get('input_eq_diagnostics',{}).get('A',{}).get('accepted') is True and
         meta.get('input_eq_diagnostics',{}).get('B',{}).get('accepted') is True
@@ -1655,6 +1673,13 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
     optimization_policy=search_settings() if options.get('virtual_design') else None
     if 'optimization_revision' in options:
         require(options['optimization_revision']==fingerprint(optimization_policy),'承認後に探索条件が変更されました')
+    slot_request=options.get('slot_feedback')
+    if slot_request is not None:
+        from . import slot_feedback
+        require(not resume_from and slot_feedback.selection(config,options,slot_request)==slot_request,
+                'スロット比較の承認が無効です')
+        slot_config=deepcopy(config)
+        slot_feedback.paths(slot_config,*slot_feedback.profiles(slot_config,slot_request))
     development=options.get('development')
     if 'development' in options:
         development_baseline.verify(config,options,destination)
@@ -1892,6 +1917,13 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
             atomic_json(destination/'original.json', original)
             client.set_volume(0)
             transition = TrialTransition(client, destination, original, monitor)
+            if slot_request:
+                from .hat_profile import restore_source, saved_candidate
+                report['simulated']=not isinstance(client,CamillaControl)
+                source=restore_source(client,original,saved_candidate())
+                require(fingerprint(client.validate_config(source))==report['original_configuration_hash'],
+                        '比較前の構成を正確に復元できません')
+                transition.original=source
             remaining = hw['max_total_signal_seconds']
             final_sweep_cost=config['measurement']['repeats']*(config['measurement']['duration_s']+.9)
             all_modes = bool(options.get('compare_filters'))
@@ -1988,6 +2020,9 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                     report['spl_reference_status'] = str(error)
 
             def revalidate():
+                if slot_request is not None:
+                    from .hat_profile import slots
+                    require(fingerprint(slots())==slot_request['revision'],'比較スロットが変わりました')
                 require(recovery.settings()==recovery_policy,'測定解析条件が変わりました')
                 if conditions_hash is not None:
                     require(fingerprint(json.loads(conditions_path.read_text()))==conditions_hash,'開始時の測定承認条件が変わりました')
@@ -3266,18 +3301,20 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                 if optimizer_diagnostic_options is not None:
                     constraints={row['id']:np.isin(core.GRID,row.get('diagnostics',{}).get('A',{}).get('valid_frequency_hz',[]))
                                  for row in report['initial_outputs']}
-                prediction=from_run(model_source,config,positions=positions,settings_hash=settings_hash,
+                prediction={} if slot_request else from_run(model_source,config,positions=positions,settings_hash=settings_hash,
                                     constraints=constraints,destination=destination/'virtual-design',coherent_source=coherent_source,
                                     **({'independent':True} if independent else {}))
                 require(optimization_policy==search_settings(),'仮想設計中に探索条件が変更されました')
-                report['virtual_design']=prediction
+                if not slot_request:
+                    report['virtual_design']=prediction
                 atomic_json(destination/'virtual-run-summary.json',dict(created_date=date.today().isoformat(),outputs=len(rows)))
                 atomic_json(destination/'report.json',report)
                 if input_eq_only:
                     from .input_design import branch_fingerprint
                     proposed=prediction.get('input_eq_design',{})
-                    require(proposed.get('eligible') and proposed.get('selected'), proposed.get('reason','入力EQ候補なし'))
-                    require(proposed['fixed_branch_hash']==branch_fingerprint(config),'入力EQの固定枝が変わりました')
+                    if not slot_request:
+                        require(proposed.get('eligible') and proposed.get('selected'), proposed.get('reason','入力EQ候補なし'))
+                        require(proposed['fixed_branch_hash']==branch_fingerprint(config),'入力EQの固定枝が変わりました')
                     require(len(positions)==3,'入力EQ候補の実測には3地点が必要です')
                     from .measurement_model import _repeat
                     empty={row['id']:[] for row in rows}
@@ -3285,8 +3322,6 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                         confirmed_peaks[row['id']]=min(float(_repeat(model_source/'initial-positions'/pos/f'ch{row["physical_channel"]}',index)[1]['output_peak_dbfs'])
                             for pos in positions for index in range(1,config['measurement']['repeats']+1))
                         require(-100<confirmed_peaks[row['id']]<=row['measurement_max_dbfs'],'入力EQ基準Aの確認済みピーク不正')
-                    eq=proposed['selected']['input_eq']
-                    pair=combined.matched_playback(config,expected_capture,hw['playback_device'],empty,input_eq=eq)
                     def move_input_position(new_position):
                         nonlocal position
                         if new_position!=position:
@@ -3308,6 +3343,44 @@ def run(config, destination, monitor, client_factory=CamillaControl, options=Non
                         return diagnostics.optimizer_diagnostics(probe,limits_row,level,optimizer_diagnostic_options,
                             comparison_config,calibration,folder/('diagnostic-'+label),spend,diagnostic_progress,
                             baseline=initial if label=='B' else None,initial_measurement=(*captured[:3],level))
+                    if slot_request:
+                        require(optimizer_diagnostic_options is not None,'スロット実測の診断設定がありません')
+                        require(all(o.get('diagnostics',{}).get('A',{}).get('accepted') is True
+                                    for point in report['initial_positions'] for o in point['outputs']),
+                                '個別出力の診断未合格・比較中止')
+                        def slot_guard():
+                            monitor()
+                            revalidate()
+                            transition.quiet_mute()
+                        def compare_slots(index,paths,prior):
+                            require(remaining>=final_group_cost and wall_remaining()>=final_group_wall,
+                                    'スロット比較の残り時間不足')
+                            progress('スロット実測 '+str(index)+' 回目')
+                            return measure_input_eq_iteration(comparison_config,rows,positions,paths,
+                                confirmed_peaks,destination/f'slot-{index}',client,transition,monitor,
+                                calibration,spend,progress,move_input_position,retry_measurement=retry_measurement,
+                                group_diagnostics=input_diagnostics,slot_pair=True,prior=prior)
+                        def save_slot_result(state):
+                            report['slot_feedback']=state
+                            atomic_json(destination/'report.json',report)
+                        state=slot_feedback.run(slot_config,slot_request,positions,destination,
+                                                compare_slots,slot_guard,save_slot_result)
+                        restored=transition.restore(resume=False)
+                        client.set_volume(original_volume)
+                        selected=state['best_iteration'] or len(state['iterations'])
+                        report.update(complete=True,slot_feedback=state,reason=state['reason'],
+                                      multipoint=state['iterations'][selected-1]['result'])
+                        report['feedback_transaction'].update(state='restored',best_iteration=state['best_iteration'])
+                        require(restored==report['original_configuration_hash'] and
+                                client.command('GetMute') is True,'比較終了時の復元を確認できません')
+                        atomic_json(destination/'virtual-run-summary.json',dict(created_date=date.today().isoformat(),
+                            outputs=len(rows),slot_feedback=True,verified=bool(state['best_iteration'])))
+                        atomic_json(destination/'resolution.json',dict(state='restored',configuration_hash=restored))
+                        atomic_json(destination/'report.json',report)
+                        progress('スロット比較終了・元の構成に復元・ミュート中')
+                        return
+                    eq=proposed['selected']['input_eq']
+                    pair=combined.matched_playback(config,expected_capture,hw['playback_device'],empty,input_eq=eq)
                     comparison=measure_input_eq_iteration(comparison_config,rows,positions,pair,confirmed_peaks,
                         destination/'input-eq-comparison',client,transition,monitor,calibration,spend,progress,
                         move_input_position,retry_measurement=retry_measurement,required_ranges=proposed['valid_ranges_hz'],

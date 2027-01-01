@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "extra_crossovers": [
+    {"frequency_hz": 94, "family": "linkwitz_riley", "order": 4},
+    {"frequency_hz": 96, "family": "linkwitz_riley", "order": 4},
+    {"frequency_hz": 95, "family": "butterworth", "order": 2}
+  ],
+  "peq_steps_db": [0, 0.25, 0.5, 1],
+  "stereo_strength": 0.65,
+  "stereo_span": 0.02,
+  "max_path_change_db": 1,
+  "max_outer_change_db": 0.25,
+  "max_seconds": 120,
+  "coverage_edges_hz": [20, 68, 135, 350, 500, 750, 1000, 1500, 2000, 20000]
+}

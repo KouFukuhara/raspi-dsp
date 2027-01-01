@@ -25,6 +25,28 @@ def band(value, low, high, name):
     return a, b
 
 
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def active_outputs(config):
+    return [row for row in config['outputs'] if row['enabled'] and not row['muted']]
+
+
+def validate_section(row, section):
+    if not isinstance(section, dict) or set(section) != {'type', 'frequency_hz', 'family', 'order'}:
+        raise ValueError('クロスオーバー形式不正')
+    if section['type'] not in ('highpass', 'lowpass'):
+        raise ValueError('クロスオーバー方向不正')
+    family, order = section['family'], section['order']
+    orders = {'butterworth': (2, 4, 6, 8), 'linkwitz_riley': (4, 8)}
+    if family not in orders or type(order) is not int or order not in orders[family]:
+        raise ValueError('クロスオーバー方式・次数不正')
+    number(section['frequency_hz'], *row['protection_hz'], 'クロスオーバー周波数')
+    return section
+
+
 def validate(config):
     if config['schema_version'] != 1 or config['sample_rate'] != 48000:
         raise ValueError('未対応の設定バージョンまたはサンプルレート')
@@ -68,7 +90,6 @@ def validate(config):
         if not isinstance(crossover, list) or len(crossover) > 2 or (crossover and row['protection_hz'] is None):
             raise ValueError('クロスオーバー設定不正')
         if crossover:
-            from .crossover import validate_section
             directions = [validate_section(row, section)['type'] for section in crossover]
             if len(set(directions)) != len(directions):
                 raise ValueError('クロスオーバー方向重複')

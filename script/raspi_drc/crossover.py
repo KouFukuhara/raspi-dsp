@@ -6,21 +6,8 @@ from .paths import CONFIG_DIR
 import numpy as np
 from scipy.signal import butter
 
-from .model import number
+from .model import number, validate_section
 from .numerics import core
-
-
-def validate_section(row, section):
-    if not isinstance(section, dict) or set(section) != {'type', 'frequency_hz', 'family', 'order'}:
-        raise ValueError('クロスオーバー形式不正')
-    if section['type'] not in ('highpass', 'lowpass'):
-        raise ValueError('クロスオーバー方向不正')
-    family, order = section['family'], section['order']
-    orders = {'butterworth': (2, 4, 6, 8), 'linkwitz_riley': (4, 8)}
-    if family not in orders or type(order) is not int or order not in orders[family]:
-        raise ValueError('クロスオーバー方式・次数不正')
-    number(section['frequency_hz'], *row['protection_hz'], 'クロスオーバー周波数')
-    return section
 
 
 def sections(row, rate):

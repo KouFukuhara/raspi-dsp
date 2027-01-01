@@ -227,6 +227,29 @@ def verify(config, native, manifest):
     return dict(lines=[p.parent.name for _,p in lines], max_error=max(results), stress=True)
 
 
+def refine_slot(folder, request, original, data, stage):
+    from . import slot_refinement
+    stage('基準スロットと保存測定を照合')
+    result, summary = slot_refinement.design(original,request,data,stage)
+    if result is None:
+        reason = summary.get('confirmation',{}).get('reason') or '改善条件を満たす候補なし'
+        stage('現行維持 · '+reason, retained=True, summary=summary)
+        return
+    native,manifest,report = result
+    stage('保存電気波形でCamillaDSPを検証')
+    summary['electrical'] = verify(original,native,manifest)
+    slot_refinement.check_reference(original,request)
+    comparison = spatial.compare(data,dict(original,target_points=request['target']),native,hp.slots())
+    comparison['reference_id'] = request['reference']['id']
+    write(folder/'comparison.json',comparison)
+    summary['comparison_hash'] = digest(comparison)
+    report['verification'] = summary
+    files = dict(candidate=native,manifest=manifest,report=report)
+    for name,value in files.items():
+        write(folder/(name+'.json'),value)
+    stage('基準比較・電気検証合格・未適用',verified=True,summary=summary,hash=digest(files))
+
+
 def run(folder):
     request = read(folder/'request.json')
     started = time.time()
@@ -235,9 +258,17 @@ def run(folder):
     try:
         with hp.hardware_lock(), tempfile.TemporaryDirectory(dir='/dev/shm') as tmp:
             original = model.load()
+            if request.get('reference'):
+                from . import slot_refinement
+                original = slot_refinement.design_config(original)
             require(digest(original)==request['revision'], '設定が変更されました')
             source = hp.directory(request['id'])
             require(read(source/'report.json').get('simulated') is False, '実測データが必要です')
+            if request.get('reference'):
+                require(not hp.pending() and not (RUNS_DIR/'usb_filter_trials'/'active.json').exists(),
+                        '試聴中の候補を先に復元してください')
+                data = spatial.load(original,source.name,request['spatial'])
+                return refine_slot(folder,request,original,data,stage)
             cfg = development_baseline.offline_config(original, source)
             cfg['target_points'] = request['target']
             quality = request.get('quality','normal')
@@ -321,11 +352,22 @@ def register(folder, slot, revision):
         require(state.get('verified') and state['hash']==digest(files),'検証結果が一致しません')
         entries = hp.slots()
         require(type(slot) is int and str(slot) in entries and revision==digest(entries),'スロットを再確認してください')
+        if files['report'].get('reference'):
+            from . import slot_refinement
+            request = read(folder/'request.json')
+            require(files['report']['reference']==request.get('reference') and
+                    slot!=request['reference']['slot'], '基準スロットを上書きできません')
+            slot_refinement.check_reference(config,request)
         dest = RUNS_DIR/'hat_measurement'/uuid.uuid4().hex
         dest.mkdir(parents=True)
         for key,value in files.items():
             write(dest/(key+'.json'),value)
-        entry = hp.snapshot_entry(dest,str(date.today())+' 総合最適化 '+folder.name[:6],config)
+        if files['report'].get('reference'):
+            # A new snapshot date would rename the verified comparison filters.
+            name = f"{files['manifest']['created_date']} スロット{request['reference']['slot']}改善 {folder.name[:6]}"
+            entry = hp.store_snapshot(dest,name,config,files['candidate'],files['manifest'],files['report'])
+        else:
+            entry = hp.snapshot_entry(dest,str(date.today())+' 総合最適化 '+folder.name[:6],config)
         require(read(hp.directory(entry['id'])/'candidate.json')==files['candidate'],'検証構成が変更されました')
         backup_slot(entries[str(slot)])
         entries[str(slot)] = entry
@@ -353,7 +395,7 @@ def status(server):
     active = (server.job_kind=='optimization' and server.destination==folder and server.job.poll() is None)
     if active and state.get('started'):
         state['elapsed'] = max(0,int(time.time()-state['started']))
-    if not active and not state.get('verified') and not state.get('failed'):
+    if not active and not state.get('verified') and not state.get('failed') and not state.get('retained'):
         state.update(failed=True,stage='中断しました。再実行してください')
     if state.get('entry'):
         current = slots.get(str(state['slot']))
@@ -361,7 +403,11 @@ def status(server):
             state.pop('entry')
             state['stage'] = '登録先が変更されました'
     request_data = read(request)
-    state.update(id=folder.name,source=request_data['id'],targets=request_data.get('targets'),running=active,
+    if request_data.get('reference'):
+        ref = request_data['reference']
+        state['compatible'] = (request_data['revision']==digest(model.load()) and
+                               digest(slots.get(str(ref['slot'])))==ref['entry_hash'])
+    state.update(reference=request_data.get('reference'),id=folder.name,source=request_data['id'],targets=request_data.get('targets'),running=active,
                  spatial=request_data.get('spatial'),quality=request_data.get('quality','normal'),revision=digest(slots),
                  slots={k:v['name'] if v else '空き' for k,v in slots.items()})
     return state
@@ -380,13 +426,21 @@ def command(server, body):
         key = body.get('spatial')
         quality = body.get('quality','normal')
         require(quality in ('quick','normal','deep'), '探索精度が不正です')
+        joint = body.get('joint',False)
+        require(type(joint) is bool and (not joint or body.get('reference_slot') is not None),'連携探索には基準スロットが必要です')
+        reference = None
+        if body.get('reference_slot') is not None:
+            from . import slot_refinement
+            require(key and body.get('slot_revision')==digest(hp.slots()),'統合測定とスロットを再確認してください')
+            config = slot_refinement.design_config(config)
+            reference,_ = slot_refinement.reference(config,body['reference_slot'],joint,joint)
         if key is not None:
             spatial.load(config,source.name,key)
         folder = ROOT/uuid.uuid4().hex
         folder.mkdir(parents=True)
         write(folder/'status.json',dict(stage='準備中'))
         write(folder/'request.json',dict(id=source.name,target=target['target_points'],targets=body['targets'],
-            revision=digest(config),spatial=key,quality=quality))
+            revision=digest(config),spatial=key,quality=quality,reference=reference))
         server.job = subprocess.Popen([sys.executable,'-m','script.raspi_drc.web_design',folder.name],
             cwd=Path(__file__).resolve().parents[2],env={**os.environ,'OPENBLAS_NUM_THREADS':'1','OMP_NUM_THREADS':'1'},
             stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
@@ -408,6 +462,12 @@ def command(server, body):
             require(digest(verified)==state['hash'] and read(pinned/'candidate.json')==verified['candidate']
                     and verified['manifest'].get('parallel_rca',{}).get('profile')==
                     parallel_input.profile(model.load(),verified['manifest']), '電気検証後に構成が変更されました')
+            if verified['report'].get('reference'):
+                from . import slot_refinement
+                request = read(folder/'request.json')
+                require(verified['report']['reference']==request.get('reference') and
+                        slot!=request['reference']['slot'], '基準スロットが不一致です')
+                slot_refinement.check_reference(model.load(),request)
             hp.activate_slot(slot,model.load(),client_factory=hp.CamillaControl)
             server.hat_audition_token=None
             write(folder/'status.json',dict(read(folder/'status.json'),stage='適用操作完了（適用時はミュート）'))
@@ -440,6 +500,9 @@ def library():
                         verified=bool(state.get('verified')),compatible=req.get('revision')==revision,
                         favorite=(folder/'favorite.json').is_file(),
                         comparison=bool(state.get('summary',{}).get('comparison_hash')))
+            if req.get('reference'):
+                ref = req['reference']
+                item['compatible'] &= digest(slots.get(str(ref['slot'])))==ref['entry_hash']
             rows.append(item)
         except (OSError,ValueError,KeyError,TypeError):
             continue
@@ -463,7 +526,10 @@ def library():
                 backups.append(dict(name=entry['name'],id=path.stem,created=path.stat().st_mtime))
         except (OSError,ValueError,KeyError,TypeError):
             continue
-    return dict(backups=sorted(backups,key=lambda r:r['created'],reverse=True),
+    from . import slot_refinement
+    archived = slot_refinement.design_config(config)
+    return dict(joint_supported=True,reference_spatial=spatial.catalog(archived),reference_source=archived['source'],
+                backups=sorted(backups,key=lambda r:r['created'],reverse=True),
                 occupied=[k for k,v in slots.items() if v],spatial=spatial.catalog(config),slots={k:v['name'] if v else '空き' for k,v in slots.items()},
                 revision=digest(slots),designs=sorted(rows,key=lambda r:r['created'],reverse=True),
                 supplements=sorted(supplements,key=lambda r:r['created'],reverse=True))
