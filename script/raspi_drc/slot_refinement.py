@@ -1,6 +1,7 @@
 """Refine a pinned playback slot against the compatible stereo-pair archive."""
 from copy import deepcopy
 from datetime import date
+from itertools import product
 import time
 
 import numpy as np
@@ -181,13 +182,17 @@ def variants(cfg,rows,profile,data,h,limits,quality):
     pre_limit = optimization.settings()['fir']['max_pre_energy_db']
     for width,weight,curve in phase_curves(data,h,limits,quality):
         phase = np.interp(grid,F,curve,left=0,right=0)
-        for strength in limits['strengths']:
+        for strength,release in product(limits['strengths'],limits.get('release_db',[0.])):
             changed = h.copy()
             firs,pre,errors = {},[],[]
             for j,row in enumerate(doors):
                 key = row['id']
                 # Preserve tap count and common latency, then test the truncated result.
-                a = np.fft.irfft(spectra[j]*np.exp((1-2*j)*.5j*strength*phase))[:len(taps[j])]
+                spectrum=spectra[j]*np.exp((1-2*j)*.5j*strength*phase)
+                if release:
+                    cut=np.maximum(0.,-core.db(spectra[j]))
+                    spectrum*=10**(release*np.minimum(cut/limits['full_cut_db'],1.)/20)
+                a = np.fft.irfft(spectrum)[:len(taps[j])]
                 a /= max(1.,abs(np.fft.rfft(a,nfft)).max())
                 error = abs(core.db(np.fft.rfft(a,nfft))-core.db(spectra[j])).max()
                 if error>limits['max_fir_magnitude_change_db']:
@@ -205,7 +210,7 @@ def variants(cfg,rows,profile,data,h,limits,quality):
                 errors.append(float(error))
                 changed[j] *= freqz(a,worN=F,fs=core.FS)[1]/original[j]
             else:
-                yield firs,changed,dict(phase_strength=strength,width_hz=width,delay_weight=weight,
+                yield firs,changed,dict(phase_strength=strength,fir_release_db=release,width_hz=width,delay_weight=weight,
                                         pre_energy_db=pre,max_fir_delta_db=max(errors))
 
 
@@ -300,6 +305,12 @@ def design(cfg,request,data,stage):
             score['reason'] = score['reason'] or score['candidate_crossover']['reason']
         if 'joint' in summary and np.any(trial[0][:2]>base[0][:2]+1e-7):
             score['reason'] = '目標誤差または左右差の悪化'
+        if 'joint' in summary:
+            a=joint_refinement.sum_shape(data,h,target,repeat)
+            b=joint_refinement.sum_shape(data,actual,target,repeat)
+            score.update(sum_spread_before_db=a,sum_spread_after_db=b)
+            if b>a+1e-7:
+                score['reason']=score['reason'] or '音量差を除いた合成の凹凸が悪化'
         return score
     require(evaluate(0)['reason'] is None, '再生成後に改善条件が不一致')
     confirmation = evaluate(1)
@@ -307,6 +318,7 @@ def design(cfg,request,data,stage):
     if confirmation['reason']:
         return None,summary
     if 'joint' in summary:
+        summary['joint']['actual_fir_cut_db']=joint_refinement.cascade_cut(result,rows)
         summary['joint']['electrical'] = spatial.electrical_summary(candidate,cfg)
         summary['joint']['taps'] = {k:len(v['fir'] or []) for k,v in items.items()}
         summary['joint']['input_taps'] = {k:len(v.get('fir') or []) for k,v in result['input_eq'].items()}

@@ -41,6 +41,40 @@ class JointTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 joint.extension()
 
+    def test_combined_fir_limit_is_local_and_individual_limit_still_applies(self):
+        from script.raspi_drc import input_design
+        original=deepcopy(self.cfg)
+        design=joint.slot_budget(self.cfg)
+        self.assertEqual(self.cfg,original)
+        self.assertEqual(design['hat_workflow']['advanced']['fir_max_cut_db'],3)
+        self.assertEqual(design['hat_workflow']['advanced']['combined_fir_cut_db'],4)
+        with self.assertRaises(ValueError):
+            joint.slot_budget(self.cfg,4.01)
+        row=spatial.branches(self.cfg)[0]
+        def fir(amount):
+            hz=np.fft.rfftfreq(4096,1/48000)
+            spectrum=10**(-amount*np.exp(-.5*((hz-1000)/140)**2)/20)
+            return np.roll(np.fft.irfft(spectrum),2048).tolist()
+        def validate(cfg,a,b):
+            inputs={'left':dict(peq=[],fir=fir(a))}
+            input_design.validate_input_eq(cfg,inputs,{}, {row['id']:fir(b)})
+        validate(self.cfg,1.4,1.5)
+        with self.assertRaises(ValueError):
+            validate(self.cfg,1.9,1.9)
+        validate(design,1.9,1.9)
+        with self.assertRaises(ValueError):
+            validate(design,2.1,2.1)
+        with self.assertRaises(ValueError):
+            validate(design,3.2,.3)
+
+    def test_sum_shape_excludes_unreliable_bins_and_is_independent_of_level(self):
+        data=dict(masks=np.array([[True,True,False]]*3))
+        def score(y):
+            with patch.object(spatial,'predict',return_value=[None,None,np.array(y)]):
+                return joint.sum_shape(data,None,np.zeros(3),0)
+        self.assertEqual(score([1,3,200]),score([-9,-7,0]))
+        self.assertGreater(score([1,4,0]),score([1,3,0]))
+
     def test_fir_peak_and_gain(self):
         taps = np.zeros(2048)
         taps[500]=1

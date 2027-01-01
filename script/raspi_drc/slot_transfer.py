@@ -137,7 +137,8 @@ def biquad(values, phase):
 
 
 def compile_profile(config, data, mapping, *, measurement=False):
-    design=deepcopy(config)
+    from .joint_refinement import slot_budget
+    design=deepcopy(slot_budget(config))
     local={r['id']:r for r in active_outputs(design)}
     require(local and isinstance(mapping,dict) and set(mapping)==set(local), '全有効出力の対応を確認してください')
     peqs,firs,delays,phases={},{},{},{}

@@ -13,6 +13,35 @@ from .spatial import F, core, hp
 POLICY = CONFIG_DIR/'joint_refinement.json'
 
 
+def combined_limit():
+    return model.number(hp.read(POLICY)['combined_fir_cut_db'],3,4,'スロットのFIR合算上限')
+
+
+def slot_budget(cfg,limit=None):
+    # Only the sum changes. Per-stage, PEQ+FIR and output limits stay local.
+    hw=cfg['hat_workflow']
+    adv=hw.get('advanced',{})
+    if adv.get('fir_max_cut_db')!=3:
+        return cfg
+    cap=combined_limit() if limit is None else model.number(limit,3,4,'FIR合算上限')
+    return dict(cfg,hat_workflow=dict(hw,advanced=dict(adv,combined_fir_cut_db=cap)))
+
+
+def sum_shape(data,h,target,repeat):
+    """Remove one constant offset only for this additional veto, never for scoring A/B."""
+    residual=(spatial.predict(data,h,repeat)[2]-target)[data['masks'][2]]
+    require(len(residual)>0 and np.isfinite(residual).all(),'合成有効帯域不足')
+    return float(residual.std())
+
+
+def cascade_cut(profile,rows):
+    def response(item):
+        return core.db(np.fft.rfft(item['fir'],65536)) if item.get('fir') else 0.
+    inputs=[response(profile['input_eq'].get(s,{})) for s in input_design.SIDES]
+    return max(float(-np.min(inputs[row['route'].index(1)]+response(profile['outputs'][row['id']])))
+               for row in rows)
+
+
 def settings(cfg):
     p = hp.read(POLICY)
     require(p['schema_version']==1,'連携探索の設定版不正')
@@ -30,6 +59,12 @@ def settings(cfg):
     model.number(p['max_seconds'],1,180,'連携探索時間')
     model.number(p['stereo_strength'],.01,1,'左右FIR強度')
     model.number(p['stereo_span'],.001,.1,'中心周波数の調整幅')
+    model.number(p['combined_fir_cut_db'],3,4,'FIR合算上限')
+    model.number(p['release_full_cut_db'],.1,3,'既存カットの調整基準')
+    release=p['fir_release_db']
+    require(isinstance(release,list) and 1<=len(release)<=3,'FIR調整数不正')
+    for v in release:
+        model.number(v,0,.1,'FIR調整幅')
     edges = p['coverage_edges_hz']
     require(isinstance(edges,list) and 2<=len(edges)<=32 and edges==sorted(set(edges)),'評価帯域不正')
     for v in edges:
@@ -228,6 +263,25 @@ def expand(cfg,rows,profile,data,h,target,base_x,quality,stage,best,summary,para
         counts[why] = counts.get(why,0)+1
         return why
 
+    # A preliminary winner can seed the next pass even when its summed shape
+    # deteriorates. Only a candidate passing both tests may leave this search.
+    stable=None
+    spread=None
+    def retain(item,bank,trial):
+        nonlocal stable,spread
+        if spread is None:
+            spread=sum_shape(data,h,target,0)
+        value=sum_shape(data,trial,target,0)
+        if value>spread+1e-7:
+            reject('音量差を除いた合成の凹凸')
+            return
+        item.update(sum_spread_before_db=spread,sum_spread_after_db=value)
+        if stable is None or item['score']>stable[0]['score']+policy['min_improvement']:
+            stable=item,bank,trial
+
+    if seed is not neutral and np.all(np.asarray(seed['after'][:2])<=base[0][:2]+1e-7):
+        retain(seed,seed_bank,seed_h)
+
     def consider(record,bank,trial,eq,peqs,ratio,design=cfg):
         nonlocal best
         require(time.monotonic()<deadline,'連携探索時間上限のため中断')
@@ -264,6 +318,7 @@ def expand(cfg,rows,profile,data,h,target,base_x,quality,stage,best,summary,para
                 return reject('入力・出力EQ制約')
         item = dict(record,**score)
         item['max_outer_db'] = float(delta[:,envelope].max())
+        retain(item,bank,trial)
         rank(item)
         if item['score']>best[0]['score']+policy['min_improvement']:
             best = item,bank,trial
@@ -383,9 +438,41 @@ def expand(cfg,rows,profile,data,h,target,base_x,quality,stage,best,summary,para
             reason = consider(record,bank,h*ratio,eq,peqs,ratio,design)
             if not reason:
                 test['passed'] += 1
-        test['used'] = 'extra_peak' in best[0]
+    # Combine a bounded phase edit with the selected crossover and delay.
+    # Keep the PEQs of the reference too, to avoid using gain alone to win.
+    stage('合成の凹凸と入出力FIRの合算減衰を確認')
+    choice=best[0]
+    x=choice.get('frequency_hz',base_x)
+    sections=choice.get('sections',{})
+    change=np.ones_like(h)
+    if sections:
+        spec=sections[keys[0]][0]
+        change,_=crossover_ratio(rows,profile,{k:v for k,v in spec.items() if k!='type'})
+    change[2:4]*=np.exp(-2j*np.pi*F*choice['sub_samples']/core.FS)
+    design=slot_budget(cfg,params['combined_fir_cut_db'])
+    info['combined_fir_cut_db']=design['hat_workflow']['advanced'].get('combined_fir_cut_db',
+        design['hat_workflow']['advanced']['fir_max_cut_db'])
+    if all(k in fixed for k in keys[:2]):
+        phase=dict(limits,delay_weights=limits['delay_weights'][:1],
+                   release_db=[0.,*params['fir_release_db']],full_cut_db=params['release_full_cut_db'])
+        options=[(profile['input_eq'],np.ones_like(h),0.)]
+        for inputs,_,ratio,steps in eq_options(profile,keys,data,params,cfg):
+            if not any(steps[1:]) and steps[0]>0:
+                options.append((inputs,ratio,steps[0]))
+        for changed,signal,meta in variants(cfg,rows,profile,data,h,phase,quality):
+            if not changed:
+                continue
+            for inputs,ratio,step in options:
+                trial=signal*ratio*change
+                item=dict(meta,family='joint',sub_samples=choice['sub_samples'],frequency_hz=x,
+                          sections=sections,peq_db=[step,0,0],
+                          input_peqs={k:v['peq'] for k,v in inputs.items() if 'peq' in v})
+                consider(item,fixed|changed,trial,inputs,{},trial/h,design)
+    best=stable
+    if 'additional' in info:
+        info['additional']['used']=bool(best and 'extra_peak' in best[0])
     summary['trials'] += info['trials']
-    if best[0] is neutral:
+    if best is None:
         return None
     if best[0]['family']=='joint':
         summary['families']['joint'] = best[0]

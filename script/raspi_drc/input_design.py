@@ -111,8 +111,11 @@ def validate_input_eq(config, input_eq, filters=None, firs=None):
                 raise ValueError('入力・出力PEQ合計本数が上限を超えています')
             op,oh=realized(output_peq,output_fir)
             options=config['hat_workflow']['advanced']
+            cascade=options.get('combined_fir_cut_db',options['fir_max_cut_db'])
+            if cascade!=options['fir_max_cut_db'] and not (options['fir_max_cut_db']==3 and 3<=cascade<=4):
+                raise ValueError('入力・出力FIRの合算上限不正')
             if (np.min(p+op)<-config['peq']['max_total_cut_db']-1e-5
-                    or np.min(h+oh)<-options['fir_max_cut_db']-1e-5
+                    or np.min(h+oh)<-cascade-1e-5
                     or np.min(p+h+op+oh)<-options['fir_max_total_cut_db']-1e-5
                     or np.max(p+h+op+oh)>1e-5):
                 raise ValueError('入力・出力EQ合算カットまたは増幅制約違反')

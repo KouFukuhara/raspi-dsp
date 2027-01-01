@@ -3008,6 +3008,12 @@ function syncOptimization(){
 }
 function showJoint(box,s){
     const j=s.joint, winner=s.selected;
+    if(Number.isFinite(j.actual_fir_cut_db)){
+        box.append(node('p','入出力FIRの合算減衰 · 最大 '+j.actual_fir_cut_db.toFixed(3)+' dB / 上限 '+j.combined_fir_cut_db+' dB'));
+        const c=s.confirmation;
+        if(Number.isFinite(c?.sum_spread_after_db))box.append(node('p','確認用収録の合成予測 · 音量差を除いた凹凸 '+
+            c.sum_spread_before_db.toFixed(3)+' → '+c.sum_spread_after_db.toFixed(3)+' dB'));
+    }
     if(j.stereo)box.append(node('p','左右PEQとFIR位相 · '+j.stereo.tested+' 案のうち '+j.stereo.passed+' 案が設計時の条件を通過'));
     if(winner?.stereo){
         for(const [id,peaks] of Object.entries(winner.peqs)){

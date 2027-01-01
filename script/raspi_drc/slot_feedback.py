@@ -5,7 +5,7 @@ import json
 
 import numpy as np
 
-from . import combined, feedback, hat_profile as hp, input_design, slot_refinement, slot_transfer, spatial
+from . import combined, feedback, joint_refinement, hat_profile as hp, input_design, slot_refinement, slot_transfer, spatial
 from .model import atomic_json, fingerprint, number, require
 from .paths import CONFIG_DIR
 from .spatial import F, core
@@ -22,7 +22,7 @@ def policy():
     for step in steps:
         number(step,.01,1,'残差調整量')
     number(p['minimum_predicted_db'],.001,1,'残差改善幅')
-    return dict(p,limits=slot_refinement.settings(),spatial=hp.read(spatial.POLICY))
+    return dict(p,combined_fir_cut_db=joint_refinement.combined_limit(),limits=slot_refinement.settings(),spatial=hp.read(spatial.POLICY))
 
 
 def selection(config,options,request):
@@ -118,7 +118,7 @@ def residual(cfg,profile,result,p):
                 for side in input_design.SIDES:
                     trial['input_eq'][side]['peq'][i]=new
                 try:
-                    input_design.validate_input_eq(cfg,trial['input_eq'],
+                    input_design.validate_input_eq(joint_refinement.slot_budget(cfg),trial['input_eq'],
                         {k:v['peq'] for k,v in trial['outputs'].items()},
                         {k:v['fir'] for k,v in trial['outputs'].items() if v['fir'] is not None})
                 except ValueError:
