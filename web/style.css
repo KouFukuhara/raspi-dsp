@@ -365,19 +365,4 @@ html[lang=en] .console button { white-space:normal; }
 #transfer-slots label { display:grid; gap:.35rem; overflow-wrap:anywhere; }
 #transfer-map { display:grid; gap:.8rem; margin:1rem 0; grid-template-columns:minmax(0,1fr); }
 #transfer-map p { margin:0; overflow-wrap:anywhere; }
-
-.correction-view{color:#173954;background:#fff;min-width:0;font-variant-numeric:tabular-nums}
-.correction-view h3{font-size:1.2rem;margin:0 0 14px}
-.cv-tools,.cv-options{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
-.cv-tools{justify-content:space-between;margin-bottom:12px}
-.cv-options button,.cv-bands button,.cv-tools select{background:#eff5f6;color:#174056;border:1px solid #d2e0e5;border-radius:9px;cursor:pointer;padding:8px 12px;font:inherit;width:auto;min-height:40px}
-.cv-options button[aria-pressed=true]{background:#075b5b;color:white}
-.cv-bands{display:grid;grid-template-columns:repeat(auto-fit,minmax(116px,1fr));gap:6px;margin:12px 0}
-.cv-bands button{display:grid;text-align:left;gap:4px;padding:8px}
-.cv-bands button:hover{border-color:#00746f}
-.cv-bands b{font-size:1rem;color:#075b5b}
-.correction-view small{font-size:12px;color:#405f70;line-height:1.6}
-.cv-chart{overflow-x:auto}
-.cv-chart svg{display:block;width:100%;min-width:610px;cursor:crosshair;font:14px system-ui;fill:#405f70}
-.correction-view input[type=range]{width:100%;accent-color:#00746f;padding:0;margin:6px 0}
-.correction-view output{font-weight:650;display:block;text-align:center;color:#083f51}
+#hat-active-response label { display:block; margin:0 0 12px; }

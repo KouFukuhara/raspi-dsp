@@ -1,14 +1,9 @@
 // English labels for the local UI. Keys are the original Japanese text.
 window.dspEnglish = {
-  "補正効果を見る": "Correction effect",
+  "フィルターの適用帯域を見る": "Show filter bands",
+  "フィルターの適用帯域 ｜ 周波数別の補正量": "Filter bands | Correction by frequency",
   "表示する経路": "Response path",
-  "有効な周波数を選択": "Select a valid frequency",
-  "補正前後": "Before and after",
-  "変化量": "Change",
-  "出力別の補正量": "EQ by output",
-  "入力と出力のEQ・FIR合算（dB）": "Combined input and output EQ and FIR (dB)",
-  "保護・クロス・主音量を除くフィルター単体の計算値です。車内の音圧とは異なります。": "Calculated filter gain without protection, crossover or master volume. This does not represent cabin SPL.",
-  "運転席中央の保存測定2反復のdB平均。保護と基準クロスを含みます。空白は評価対象外です。帯域ごとの数字は有効点の平均変化です。": "Driver center, dB average of two archived repeats with protection and reference crossover. Gaps are unverified. Band values average valid changes only.",
+  "入力と出力のEQ・FIRを合算した補正量です。0 dBは変化なし。保護フィルター、クロス、主音量は含みません。": "Combined input and output EQ and FIR. 0 dB means no change. Protection, crossover and master volume are excluded.",
   "帯域別の凹凸": "Weighted ripple",
   "補正前実測": "Measured before",
   "補正後予測": "Predicted after",
