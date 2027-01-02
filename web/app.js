@@ -3014,6 +3014,27 @@ function showJoint(box,s){
         if(Number.isFinite(c?.sum_spread_after_db))box.append(node('p','確認用収録の合成予測 · 音量差を除いた凹凸 '+
             c.sum_spread_before_db.toFixed(3)+' → '+c.sum_spread_after_db.toFixed(3)+' dB'));
     }
+    if(j.stereo_search){
+        const stats=j.stereo_search;
+        box.append(node('p','低域3地点で '+stats.low_screened.toLocaleString()+' 組を事前評価 · 左右別のサブ遅延とクロスを含む '+stats.tested.toLocaleString()+' 案を全帯域で比較'));
+        if(winner?.allpass){
+            box.append(node('p','全域通過フィルター '+Object.keys(winner.allpass).join(' / ')+' · '+winner.ap_hz.toFixed(2)+' Hz · Q '+winner.ap_q.toFixed(3)));
+        }
+        if(Number.isFinite(s.confirmation?.sum_tail_after_db)){
+            const c=s.confirmation;
+            box.append(node('p','確認用収録の合成予測 · 深い谷のRMS '+c.sum_tail_before_db.toFixed(3)+' → '+c.sum_tail_after_db.toFixed(3)+' dB'));
+        }
+    }
+    if(j.frontier?.length){
+        const options=node('details');
+        options.append(node('summary','探索用収録で残した候補 '+j.frontier.length+' 案'),
+            node('p','先頭の案だけを確認用収録で判定します。サブ遅延は基準からの変更量です。'),
+            dataTable(['クロス Hz','サブ左 / 右（サンプル）','合成の凹凸 dB','深い谷 dB','左右差 dB','左右位相差 °','群遅延差 ms','低域位相差 °'],
+                j.frontier.map(v=>[(v.frequency_hz||s.crossover_hz).toFixed(2),
+                    (v.sub_pair||[v.sub_samples,v.sub_samples]).join(' / '),
+                    ...[v.sum_spread_after_db,v.sum_tail_after_db,...v.after.slice(1)].map(x=>x.toFixed(3))])));
+        box.append(options);
+    }
     if(j.stereo)box.append(node('p','左右PEQとFIR位相 · '+j.stereo.tested+' 案のうち '+j.stereo.passed+' 案が設計時の条件を通過'));
     if(winner?.stereo){
         for(const [id,peaks] of Object.entries(winner.peqs)){
@@ -3032,7 +3053,7 @@ function showJoint(box,s){
     more.append(node('summary','連携探索の内訳と測定範囲'),
         dataTable(['第1反復','目標差 dB','左右差 dB','位相差 °','群遅延差 ms','低域位相差 °'],
             Object.entries({overall:'総合',image:'定位',bass:'低音',tone:'音色'}).filter(([k])=>j.profiles[k])
-                .map(([k,v])=>[v,...j.profiles[k].after.map(x=>x.toFixed(3))])),
+                .map(([k,v])=>[v,...(k==='overall'&&j.frontier?.length?j.frontier[0]:j.profiles[k]).after.map(x=>x.toFixed(3))])),
         dataTable(['クロス Hz','方式','通過 / 試行','見送り理由'],j.crossovers.map(x=>[x.frequency_hz,
             (x.family==='linkwitz_riley'?'LR':'BW')+x.order,x.passed+' / '+x.tested,x.reason||'—'])),
         dataTable(['左右FIR','タップ','振幅差 dB','見送り理由'],j.fir.map(x=>[
@@ -3063,8 +3084,9 @@ function showRefinement(box,s){
     for(const [why,n] of Object.entries(s.rejected))detail.append(node('p',why+' · '+n+' 案'));
     box.append(detail);
     if(!result)return;
-    box.append(node('p','選定案 · '+names[s.selected.family]+' · サブ '+(s.selected.sub_samples>=0?'+':'')+
-        s.selected.sub_samples+' サンプル · 左右FIR振幅変化 最大 '+(s.selected.max_fir_delta_db||0).toFixed(3)+' dB'),
+    const shifts=s.selected.sub_pair||[s.selected.sub_samples,s.selected.sub_samples];
+    box.append(node('p','選定案 · '+names[s.selected.family]+' · サブ左 / 右 '+shifts.map(v=>(v>=0?'+':'')+v).join(' / ')+
+        ' サンプル · 左右FIR振幅変化 最大 '+(s.selected.max_fir_delta_db||0).toFixed(3)+' dB'),
         node('p',result.reason?'現行維持 · '+result.reason:'第2反復でも改善。保存測定による予測で、車内での確認は未実施です。'),
         dataTable(['第2反復','基準','候補','差'],['目標差 dB','左右差 dB','左右位相差 °','群遅延差 ms','低域位相差 °'].map((label,i)=>
             [label,result.before[i].toFixed(3),result.after[i].toFixed(3),(result.after[i]-result.before[i]).toFixed(3)])),

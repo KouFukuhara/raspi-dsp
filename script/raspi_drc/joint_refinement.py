@@ -5,7 +5,7 @@ import time
 import numpy as np
 from scipy.signal import sosfreqz
 
-from . import advanced, crossover, filters, input_design, model, optimization, spatial
+from . import advanced, crossover, filters, input_design, model, optimization, spatial, stereo_refinement
 from .model import require
 from .paths import CONFIG_DIR
 from .spatial import F, core, hp
@@ -65,6 +65,7 @@ def settings(cfg):
     require(isinstance(release,list) and 1<=len(release)<=3,'FIR調整数不正')
     for v in release:
         model.number(v,0,.1,'FIR調整幅')
+    stereo_refinement.validate(p['stereo_search'])
     edges = p['coverage_edges_hz']
     require(isinstance(edges,list) and 2<=len(edges)<=32 and edges==sorted(set(edges)),'評価帯域不正')
     for v in edges:
@@ -193,6 +194,8 @@ def stereo_options(profile,keys,data,h,params,cfg):
 
 
 def apply_changes(profile, record):
+    for key,bank in record.get('allpass',{}).items():
+        profile['outputs'][key]['phase']=bank
     for k,bank in record.get('peqs',{}).items():
         profile['outputs'][k]['peq'] = bank
     for side,bank in record.get('input_peqs',{}).items():
@@ -265,22 +268,27 @@ def expand(cfg,rows,profile,data,h,target,base_x,quality,stage,best,summary,para
 
     # A preliminary winner can seed the next pass even when its summed shape
     # deteriorates. Only a candidate passing both tests may leave this search.
-    stable=None
-    spread=None
+    tuning=params['stereo_search']
+    front=stereo_refinement.Frontier(tuning['front_size'])
+    reference_shape=None
     def retain(item,bank,trial):
-        nonlocal stable,spread
-        if spread is None:
-            spread=sum_shape(data,h,target,0)
-        value=sum_shape(data,trial,target,0)
-        if value>spread+1e-7:
-            reject('音量差を除いた合成の凹凸')
-            return
-        item.update(sum_spread_before_db=spread,sum_spread_after_db=value)
-        if stable is None or item['score']>stable[0]['score']+policy['min_improvement']:
-            stable=item,bank,trial
-
-    if seed is not neutral and np.all(np.asarray(seed['after'][:2])<=base[0][:2]+1e-7):
-        retain(seed,seed_bank,seed_h)
+        nonlocal reference_shape
+        if reference_shape is None:
+            reference_shape=stereo_refinement.shape(data,h,target,0,tuning)
+        shape=stereo_refinement.shape(data,trial,target,0,tuning)
+        if np.any(shape>reference_shape+1e-7):
+            return reject('音量差を除いた合成の凹凸または谷')
+        # Reward the weakest normalized gain so a narrowly passing axis
+        # does not win a near tie solely through a large change on another.
+        gains=(base[0]-np.asarray(item['after']))/policy['scales']
+        margin=max(0.,float(min(gains.min(),(reference_shape-shape).min())))
+        gain=float(np.dot(reference_shape-shape,tuning['sum_weights']))+tuning['balance_weight']*margin
+        item.update(sum_spread_before_db=float(reference_shape[0]),sum_spread_after_db=float(shape[0]),
+                    sum_tail_before_db=float(reference_shape[1]),sum_tail_after_db=float(shape[1]),
+                    joint_score=item['score']+gain)
+        front.include(item,bank,trial)
+        rank(item)
+        return None
 
     def consider(record,bank,trial,eq,peqs,ratio,design=cfg):
         nonlocal best
@@ -318,20 +326,20 @@ def expand(cfg,rows,profile,data,h,target,base_x,quality,stage,best,summary,para
                 return reject('入力・出力EQ制約')
         item = dict(record,**score)
         item['max_outer_db'] = float(delta[:,envelope].max())
-        retain(item,bank,trial)
-        rank(item)
+        reason = retain(item,bank,trial)
         if item['score']>best[0]['score']+policy['min_improvement']:
             best = item,bank,trial
-        return None
+        return reason
 
     def rank(item):
         a,b,c,d,e = item['after']
-        for name,value in [('overall',-item['score']),('image',b+c/30+d),('bass',e),('tone',a)]:
+        for name,value in [('overall',-item['joint_score']),('image',b+c/30+d),('bass',e),('tone',a)]:
             if name not in info['profiles'] or value<info['profiles'][name]['loss']:
                 info['profiles'][name] = dict(loss=value,after=item['after'],family=item['family'],
                                               shift=item['sub_samples'],peq_db=item.get('peq_db',[0,0,0]),
                                               hz=item.get('frequency_hz',base_x))
-    rank(seed)
+    if seed is not neutral and np.all(np.asarray(seed['after'][:2])<=base[0][:2]+1e-7):
+        retain(seed,seed_bank,seed_h)
     stage('左右差に合わせて既存PEQとFIR位相を同時に比較')
     from .slot_refinement import variants
     stereo = list(stereo_options(profile,keys,data,h,params,cfg))
@@ -468,7 +476,26 @@ def expand(cfg,rows,profile,data,h,target,base_x,quality,stage,best,summary,para
                           sections=sections,peq_db=[step,0,0],
                           input_peqs={k:v['peq'] for k,v in inputs.items() if 'peq' in v})
                 consider(item,fixed|changed,trial,inputs,{},trial/h,design)
-    best=stable
+    stereo_refinement.explore(cfg,rows,profile,data,h,target,base,base_x,policy,limits,
+                              params,quality,deadline,consider,info,stage)
+    # Refine several different compromises, always relative to the original PEQs.
+    # This prevents an early gain choice from blocking a better phase solution.
+    stage('複数候補の合成応答と左右バランスを再評価')
+    initial=[row for row in front.entries if 'sub_pair' in row[1]][:tuning['refine_count']]
+    fine=dict(params,peq_steps_db=[0,*tuning['fine_peq_db']])
+    info['fine_peq_trials']=0
+    if initial:
+        for eq,peqs,ratio,steps in eq_options(profile,keys,data,fine,cfg):
+            if steps[0]<0 or (0<steps[0]<max(tuning['fine_peq_db'])):
+                continue
+            for _,record,bank,signal in initial:
+                trial=signal*ratio
+                candidate=dict(record,peq_db=steps,peqs=peqs,
+                               input_peqs={k:v['peq'] for k,v in eq.items() if 'peq' in v})
+                info['fine_peq_trials']+=1
+                consider(candidate,fixed|bank,trial,eq,peqs,trial/h)
+    info['frontier']=front.summary()
+    best=front.best()
     if 'additional' in info:
         info['additional']['used']=bool(best and 'extra_peak' in best[0])
     summary['trials'] += info['trials']

@@ -7,7 +7,7 @@ import time
 import numpy as np
 from scipy.signal import freqz
 
-from . import advanced, joint_refinement, hat_profile as hp, input_design, model, optimization, slot_transfer, spatial
+from . import advanced, joint_refinement, hat_profile as hp, input_design, model, optimization, slot_transfer, spatial, stereo_refinement
 from .model import fingerprint, require
 from .paths import CONFIG_DIR
 from .spatial import F, core
@@ -65,7 +65,8 @@ def reference(cfg, slot, joint=False, extra=False):
                             atol=1e-9,rtol=1e-7),'入力変更で応答が変わりました')
         native = rebound
     pin = dict(slot=slot, name=entry['name'], id=entry['id'], entry_hash=fingerprint(entry),
-                native_hash=manifest['configuration_hash'], policy_hash=fingerprint(settings()))
+                native_hash=manifest['configuration_hash'], policy_hash=fingerprint(settings()),
+                combined_fir_cut_db=joint_refinement.combined_limit())
     if joint:
         pin['joint_hash'] = fingerprint(joint_refinement.settings(cfg))
     if extra:
@@ -267,14 +268,15 @@ def design(cfg,request,data,stage):
     keys = [row['id'] for row in rows]
     h = spatial.response(native,cfg)
     target = core.target(dict(cfg,target_points=request['target']))
-    best,summary = search(cfg,rows,profile,data,h,target,crossover,request['quality'],stage)
+    design_cfg=joint_refinement.slot_budget(cfg,request['reference'].get('combined_fir_cut_db'))
+    best,summary = search(design_cfg,rows,profile,data,h,target,crossover,request['quality'],stage)
     if 'joint_hash' in request['reference']:
         params = joint_refinement.settings(cfg)
         require(fingerprint(params)==request['reference']['joint_hash'],'連携探索条件が変更されました')
         if 'extra_hash' in request['reference']:
             params['extension'] = joint_refinement.extension()
             require(fingerprint(params['extension'])==request['reference']['extra_hash'],'追加PEQ条件が変更されました')
-        best = joint_refinement.expand(cfg,rows,profile,data,h,target,crossover,request['quality'],
+        best = joint_refinement.expand(design_cfg,rows,profile,data,h,target,crossover,request['quality'],
                                        stage,best,summary,params)
     summary.update(reference=request['reference'],sources=spatial.catalog(cfg),spatial=request['spatial'])
     if not best:
@@ -287,9 +289,11 @@ def design(cfg,request,data,stage):
     for key,a in firs.items():
         items[key]['fir'] = a
     joint_refinement.apply_changes(result,record)
-    for key in keys[2:4]:
-        items[key]['delay'] += record['sub_samples']
-    design_cfg = joint_refinement.design_budget(cfg,params['extension']) if 'extra_peak' in record else cfg
+    shifts=record.get('sub_pair',[record['sub_samples']]*len(keys[2:4]))
+    for key,shift in zip(keys[2:4],shifts,strict=True):
+        items[key]['delay'] += shift
+    if 'extra_peak' in record:
+        design_cfg=joint_refinement.design_budget(design_cfg,params['extension'])
     candidate,manifest = slot_transfer.compile_profile(design_cfg,result,{k:k for k in keys})
     actual = spatial.response(candidate,cfg)
     require(np.allclose(actual,expected,rtol=1e-6,atol=1e-8),'予測と再生成した候補の応答が異なります')
@@ -306,11 +310,13 @@ def design(cfg,request,data,stage):
         if 'joint' in summary and np.any(trial[0][:2]>base[0][:2]+1e-7):
             score['reason'] = '目標誤差または左右差の悪化'
         if 'joint' in summary:
-            a=joint_refinement.sum_shape(data,h,target,repeat)
-            b=joint_refinement.sum_shape(data,actual,target,repeat)
-            score.update(sum_spread_before_db=a,sum_spread_after_db=b)
-            if b>a+1e-7:
-                score['reason']=score['reason'] or '音量差を除いた合成の凹凸が悪化'
+            tuning=params['stereo_search']
+            a=stereo_refinement.shape(data,h,target,repeat,tuning)
+            b=stereo_refinement.shape(data,actual,target,repeat,tuning)
+            score.update(sum_spread_before_db=float(a[0]),sum_spread_after_db=float(b[0]),
+                         sum_tail_before_db=float(a[1]),sum_tail_after_db=float(b[1]))
+            if np.any(b>a+1e-7):
+                score['reason']=score['reason'] or '音量差を除いた合成の凹凸または谷が悪化'
         return score
     require(evaluate(0)['reason'] is None, '再生成後に改善条件が不一致')
     confirmation = evaluate(1)
