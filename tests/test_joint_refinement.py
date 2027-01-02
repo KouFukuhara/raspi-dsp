@@ -123,7 +123,9 @@ class JointTest(unittest.TestCase):
         rows=spatial.branches(self.cfg)
         profile=dict(input_eq={},outputs={r['id']:dict(delay=0,peq=[],fir=None) for r in rows})
         mask=(F>400)&(F<1300)
-        data=dict(lmask=(F>68)&(F<135),mask=mask,masks=np.array([mask]*3))
+        data=dict(lmask=(F>68)&(F<135),mask=mask,masks=np.array([mask]*3),
+                  relative=np.ones((2,2,len(F))),transfer=np.ones((len(rows),2,len(F))),
+                  e=np.ones((len(rows),len(F))),ref=np.zeros((3,2,len(F))))
         summary=dict(limits=slot_refinement.settings(),trials=0,families={})
         params=dict(self.p,extra_crossovers=[],plan=dict(trials=[]))
         with patch.object(spatial,'metrics',return_value=(np.ones(5),)), \

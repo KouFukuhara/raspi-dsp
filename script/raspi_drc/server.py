@@ -259,7 +259,10 @@ def playback_response(server, expected_hash):
         finally:
             client.close()
         cached = server.response_cache
-        if cached and cached['configuration_hash'] == expected_hash:
+        from . import correction_view
+        if (cached and cached['configuration_hash']==expected_hash and
+                ('measurement_key' not in cached.get('cabin',{}) or
+                 correction_view.compatible(load(),cached['cabin']))):
             return cached
         rate = native['devices']['samplerate']
         frequency = np.geomspace(20, min(20000, rate*.49), 1000)
@@ -283,6 +286,20 @@ def playback_response(server, expected_hash):
             curve = hat_profile.read(path)
             if curve['configuration_hash']==expected_hash:
                 result['cabin'] = curve
+        # Supplemental plots must never mask the active electrical response.
+        try:
+            cfg=load()
+            primary=cfg['input_channels'] if cfg['source']=='rca' else [1,2]
+            result['correction']=correction_view.electrical(native,primary,frequency)
+            chart=result.get('cabin',{})
+            if 'measurement_key' in chart and not correction_view.compatible(cfg,chart):
+                result.pop('cabin')
+            if 'cabin' not in result:
+                chart=correction_view.current(cfg,native,expected_hash)
+                if chart:
+                    result['cabin']=chart
+        except (OSError,ValueError,KeyError,IndexError,StopIteration):
+            result['effect_unavailable']=True
         server.response_cache = result
         return result
 

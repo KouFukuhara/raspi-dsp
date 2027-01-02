@@ -30,6 +30,26 @@
     "delay_count": {"quick": 4, "normal": 8, "deep": 12},
     "front_size": 12
   },
+  "response_quality": {
+    "edges_hz": [68, 136, 350, 750, 1300, 1730],
+    "weights": [0.5, 1, 2, 2, 1.5],
+    "min_bins": 10,
+    "cancellation_db": 3,
+    "min_repeat_fraction": 0.4,
+    "spread_weight": 2,
+    "worst_session_weight": 1,
+    "continuous": {
+      "width_hz": 25,
+      "phase_deg": 2.5,
+      "fir_db": 0.065,
+      "peq_db": 0.35,
+      "crossover_hz": 0.5,
+      "delay_samples": 8,
+      "rounds": {"quick": 1, "normal": 2, "deep": 3},
+      "steps": [1, 0.75, 0.5, 0.25]
+    },
+    "impulse": {"window_ms": 1, "late_ms": 5, "max_increase_db": 0.5}
+  },
   "max_path_change_db": 1,
   "max_outer_change_db": 0.25,
   "max_seconds": 120,

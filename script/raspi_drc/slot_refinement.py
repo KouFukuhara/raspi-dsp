@@ -7,7 +7,7 @@ import time
 import numpy as np
 from scipy.signal import freqz
 
-from . import advanced, joint_refinement, hat_profile as hp, input_design, model, optimization, slot_transfer, spatial, stereo_refinement
+from . import advanced, joint_refinement, hat_profile as hp, input_design, model, optimization, slot_transfer, spatial, stereo_refinement, response_quality as rq
 from .model import fingerprint, require
 from .paths import CONFIG_DIR
 from .spatial import F, core
@@ -317,9 +317,24 @@ def design(cfg,request,data,stage):
                          sum_tail_before_db=float(a[1]),sum_tail_after_db=float(b[1]))
             if np.any(b>a+1e-7):
                 score['reason']=score['reason'] or '音量差を除いた合成の凹凸または谷が悪化'
+            p=params['response_quality']
+            score.update(rq.Reference(data,h,target,repeat,p).compare(actual))
+            score['quality_gain']=rq.gains(score,p,policy)
+            score['shape_gain_db']=float(a[0]-b[0])
+            if score['weighted_after_db']>score['weighted_before_db']+1e-7:
+                score['reason']=score['reason'] or '帯域別の合成誤差が悪化'
         return score
-    require(evaluate(0)['reason'] is None, '再生成後に改善条件が不一致')
+    training=evaluate(0)
+    require(training['reason'] is None, '再生成後に改善条件が不一致')
     confirmation = evaluate(1)
+    if 'joint' in summary:
+        confirmation['repeat_issue']=rq.agreement(training,confirmation,params['response_quality'])
+        confirmation['reason']=confirmation['reason'] or confirmation['repeat_issue']
+        stage('全出力の主ピーク前後のエネルギーを確認')
+        energy=rq.impulse_check(native,candidate,cfg,params['response_quality']['impulse'])
+        summary['joint']['impulse']=energy
+        if not energy['passed']:
+            confirmation['reason']=confirmation['reason'] or '主ピーク前後のエネルギー増加'
     summary.update(selected=record,confirmation=confirmation,timing_result='holdout')
     if confirmation['reason']:
         return None,summary

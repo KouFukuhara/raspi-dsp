@@ -169,11 +169,15 @@ def phase_seeds(data,h,profile,keys,limits,policy,p,quality,check):
     return chosen
 
 
-def relief(data,h,target,grid):
+def relief(data,h,target,grid,policy=None):
     """Only ease existing cuts where the branch contributes constructively to a dip."""
     valid=data['masks'][2]
     error=spatial.predict(data,h,0)[2]-target
     error=error-error[valid].mean()
+    if policy is not None:
+        from .response_quality import classify
+        _,aligned=classify(data,h,0,policy['cancellation_db'])
+        valid=valid & aligned
     branches=data['transfer'][:,0]*h
     total=branches.sum(axis=0)
     # d(sum dB)/d(branch dB), clipped to avoid amplifying a near-null.
@@ -209,7 +213,7 @@ def door_paths(data,h,target,profile,rows,limits,params,quality,cfg,policy,check
     seeds=phase_seeds(data,h,profile,keys,limits,policy,p,quality,check)
     info['phase_seeds']=len(seeds)
     for _,path,curve,meta in seeds:
-        adjustment=relief(data,path,target,grid)
+        adjustment=relief(data,path,target,grid,params['response_quality'])
         phase=np.interp(grid,F,curve,left=0,right=0)
         for release in [0.,*p['release_db']]:
             check()

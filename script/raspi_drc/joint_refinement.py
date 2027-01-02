@@ -5,8 +5,9 @@ import time
 import numpy as np
 from scipy.signal import sosfreqz
 
-from . import advanced, crossover, filters, input_design, model, optimization, spatial, stereo_refinement
+from . import advanced, crossover, filters, input_design, model, optimization, spatial, stereo_refinement, response_quality as rq
 from .model import require
+from . import continuous_refinement
 from .paths import CONFIG_DIR
 from .spatial import F, core, hp
 
@@ -66,6 +67,8 @@ def settings(cfg):
     for v in release:
         model.number(v,0,.1,'FIR調整幅')
     stereo_refinement.validate(p['stereo_search'])
+    rq.validate(p['response_quality'])
+    continuous_refinement.validate(p['response_quality']['continuous'])
     edges = p['coverage_edges_hz']
     require(isinstance(edges,list) and 2<=len(edges)<=32 and edges==sorted(set(edges)),'評価帯域不正')
     for v in edges:
@@ -270,6 +273,8 @@ def expand(cfg,rows,profile,data,h,target,base_x,quality,stage,best,summary,para
     # deteriorates. Only a candidate passing both tests may leave this search.
     tuning=params['stereo_search']
     front=stereo_refinement.Frontier(tuning['front_size'])
+    quality_policy=params['response_quality']
+    ref=rq.Reference(data,h,target,0,quality_policy)
     reference_shape=None
     def retain(item,bank,trial):
         nonlocal reference_shape
@@ -278,14 +283,19 @@ def expand(cfg,rows,profile,data,h,target,base_x,quality,stage,best,summary,para
         shape=stereo_refinement.shape(data,trial,target,0,tuning)
         if np.any(shape>reference_shape+1e-7):
             return reject('音量差を除いた合成の凹凸または谷')
+        item.update(ref.compare(trial))
+        if item['weighted_after_db']>ref.spread+1e-7:
+            return reject('帯域別の合成誤差')
+        item['shape_gain_db']=float(reference_shape[0]-shape[0])
+        item['quality_gain']=rq.gains(item,quality_policy,policy)
         # Reward the weakest normalized gain so a narrowly passing axis
         # does not win a near tie solely through a large change on another.
         gains=(base[0]-np.asarray(item['after']))/policy['scales']
-        margin=max(0.,float(min(gains.min(),(reference_shape-shape).min())))
+        margin=max(0.,float(min(gains[1:].min(),(reference_shape-shape).min())))
         gain=float(np.dot(reference_shape-shape,tuning['sum_weights']))+tuning['balance_weight']*margin
         item.update(sum_spread_before_db=float(reference_shape[0]),sum_spread_after_db=float(shape[0]),
                     sum_tail_before_db=float(reference_shape[1]),sum_tail_after_db=float(shape[1]),
-                    joint_score=item['score']+gain)
+                    joint_score=item['quality_gain']+gain)
         front.include(item,bank,trial)
         rank(item)
         return None
@@ -494,6 +504,8 @@ def expand(cfg,rows,profile,data,h,target,base_x,quality,stage,best,summary,para
                                input_peqs={k:v['peq'] for k,v in eq.items() if 'peq' in v})
                 info['fine_peq_trials']+=1
                 consider(candidate,fixed|bank,trial,eq,peqs,trial/h)
+    continuous_refinement.explore(cfg,rows,profile,data,h,target,base_x,policy,limits,params,
+                                  quality,deadline,consider,info,stage,ref)
     info['frontier']=front.summary()
     best=front.best()
     if 'additional' in info:

@@ -142,6 +142,124 @@ function playbackSvg(chart, electrical=false){
     paths.forEach(draw=>draw());
     return svg+'</svg>';
 }
+// Response plots are read-only. Each point is from a valid bin, never a filled gap.
+function correctionView(panel, acoustic, eq, frequencies, compare=false){
+    const root=node('div'); root.className='correction-view';
+    const controls=node('div'); controls.className='cv-tools';
+    const chart=node('div');chart.className='cv-chart';
+    const buttons=node('div');buttons.className='cv-options';
+    const select=node('select');select.setAttribute('aria-label','表示する経路');
+    const readout=node('output'),legend=node('div'),note=node('small');
+    const slider=node('input');slider.type='range';slider.min='0';slider.step='1';
+    slider.setAttribute('aria-label','有効な周波数を選択');
+    const bands=node('div');bands.className='cv-bands';
+    controls.append(buttons,select);
+    root.append(node('h3',compare?'現行と見送り案の比較':'補正効果を見る'),controls,legend,chart,slider,readout,bands,note);
+    panel.append(root);
+    const groups=acoustic?.groups||[],tabs=[];
+    let mode='',wanted=1000;
+    const db=v=>(v>0?'+':'')+v.toFixed(compare?3:2)+' dB';
+    function tab(id,text){
+        const b=node('button',text);b.type='button';
+        b.onclick=()=>{
+            if((mode==='eq')!==(id==='eq')||!mode){
+                select.replaceChildren();
+                (id==='eq'?eq:groups).forEach((g,i)=>{
+                    const option=node('option',id==='eq'?'IN '+g.input+' → OUT '+g.output:g.label);
+                    option.value=String(i);select.append(option);
+                });
+                select.value=id==='eq'?'0':'2';
+            }
+            mode=id;
+            tabs.forEach(t=>t.setAttribute('aria-pressed',String(t===b)));
+            draw();
+        };
+        tabs.push(b);buttons.append(b);
+    }
+    function draw(){
+        const electrical=mode==='eq',overlay=mode==='overlay';
+        const f=electrical?frequencies:acoustic.frequency_hz;
+        const g=(electrical?eq:groups)[Number(select.value)];
+        const diff=electrical?g.db:g.after.map((v,i)=>Number.isFinite(v)&&Number.isFinite(g.before[i])?v-g.before[i]:null);
+        const valid=diff.map((v,i)=>Number.isFinite(v)?i:-1).filter(i=>i>=0);
+        chart.replaceChildren();bands.replaceChildren();slider.hidden=!valid.length;
+        if(!valid.length){legend.textContent='有効点なし';note.textContent=readout.textContent='';return;}
+        const a=compare?'現行予測':'補正前実測',b=compare?'見送り案予測':'補正後予測';
+        legend.textContent=overlay?'┄ '+a+'　　 ━ '+b:electrical?'入力と出力のEQ・FIR合算（dB）':b+' − '+a+'（dB）';
+        note.textContent=electrical?'保護・クロス・主音量を除くフィルター単体の計算値です。車内の音圧とは異なります。':
+            '運転席中央の保存測定2反復のdB平均。保護と基準クロスを含みます。空白は評価対象外です。帯域ごとの数字は有効点の平均変化です。';
+        const lo=electrical?20:75,hi=electrical?20000:4200;
+        const levels=overlay?[...g.before,...g.after].filter(Number.isFinite):valid.map(i=>diff[i]);
+        const step=overlay?5:compare ? .05 : electrical ? 3 : 4;
+        const max=Math.max(0,Math.ceil(Math.max(...levels)/step)*step);
+        const min=Math.min(-step,Math.floor(Math.min(...levels)/step)*step);
+        const x=v=>58+800*Math.log(v/lo)/Math.log(hi/lo),y=v=>20+260*(max-v)/(max-min);
+        const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+        svg.setAttribute('viewBox','0 0 890 324');svg.setAttribute('role','img');
+        svg.setAttribute('aria-label',legend.textContent+' · '+select.selectedOptions[0].textContent);
+        const add=(tag,attrs,txt)=>{
+            const el=document.createElementNS(svg.namespaceURI,tag);
+            for(const [k,v] of Object.entries(attrs))el.setAttribute(k,v);
+            if(txt!==undefined)el.textContent=txt;
+            svg.append(el);return el;
+        };
+        const line=(x1,y1,x2,y2,c)=>add('line',{x1,y1,x2,y2,stroke:c});
+        for(let j=0;j<=8;j++){
+            const v=min+(max-min)*j/8;
+            line(58,y(v),858,y(v),'#dfe8eb');
+            add('text',{x:48,y:y(v)+5,'text-anchor':'end'},Number(v.toFixed(2)));
+        }
+        for(const hz of [20,40,80,100,150,200,300,500,750,1000,1500,2000,3000,4000,8000,16000,20000]){
+            if(hz<lo||hz>hi||electrical&&[100,150,750,1500,3000,16000].includes(hz))continue;
+            line(x(hz),20,x(hz),280,'#e1e9ed');
+            add('text',{x:x(hz),y:304,'text-anchor':'middle'},hz<1000?hz:hz/1000+'k');
+        }
+        add('text',{x:8,y:15},'dB');add('text',{x:856,y:321},'Hz');
+        line(58,y(0),858,y(0),'#678294');
+        function trace(row,color,dash){
+            let path='',prev=-2;
+            for(const i of valid){
+                const xx=x(f[i]),yy=y(row[i]);
+                if(f[i]<lo||f[i]>hi)continue;
+                path+=(prev===i-1?'L':'M')+xx.toFixed(2)+' '+yy.toFixed(2);
+                if(prev!==i-1&&!Number.isFinite(diff[i+1]))add('circle',{cx:xx,cy:yy,r:2,fill:color});
+                prev=i;
+            }
+            add('path',{d:path,fill:'none',stroke:color,'stroke-width':2.7,'stroke-dasharray':dash});
+        }
+        if(overlay)trace(g.before,'#ac4a16','7 4');
+        trace(overlay?g.after:diff,'#00746f','none');
+        const cursor=line(0,20,0,280,'#173954');
+        const dot=add('circle',{r:5,fill:'#173954',stroke:'white','stroke-width':2});
+        chart.append(svg);
+        function point(n){
+            const i=valid[n];wanted=f[i];slider.value=String(n);
+            cursor.setAttribute('x1',x(wanted));cursor.setAttribute('x2',x(wanted));
+            dot.setAttribute('cx',x(wanted));dot.setAttribute('cy',y(overlay?g.after[i]:diff[i]));
+            readout.textContent=wanted.toFixed(1)+' Hz　'+(electrical?'':db(g.before[i])+' → '+db(g.after[i])+'　差 ')+db(diff[i]);
+            slider.setAttribute('aria-valuetext',readout.textContent);
+        }
+        const nearest=hz=>valid.reduce((a,i,n)=>Math.abs(f[i]-hz)<Math.abs(f[valid[a]]-hz)?n:a,0);
+        slider.max=String(valid.length-1);slider.oninput=()=>point(Number(slider.value));point(nearest(wanted));
+        svg.onpointerdown=e=>{
+            const box=svg.getBoundingClientRect();
+            point(nearest(lo*(hi/lo)**(((e.clientX-box.left)*890/box.width-58)/800)));
+        };
+        const edges=electrical?[20,80,250,500,2000,8000,20001]:[75,135,350,750,1300,2000,4200];
+        edges.slice(1).forEach((end,n)=>{
+            const start=edges[n],idx=valid.filter(i=>f[i]>=start&&f[i]<end);
+            const card=node('button');card.type='button';card.disabled=!idx.length;
+            card.append(node('small',start+'–'+Math.min(end,20000)+' Hz'),
+                node('b',idx.length?db(idx.reduce((sum,i)=>sum+diff[i],0)/idx.length):'—'),node('small',idx.length+' 点'));
+            card.onclick=()=>point(valid.indexOf(idx[Math.floor(idx.length/2)]));
+            bands.append(card);
+        });
+    }
+    if(groups.length===3){tab(compare?'delta':'overlay',compare?'変化量':'補正前後');tab(compare?'overlay':'delta',compare?'重ねて表示':'変化量');}
+    if(eq?.length)tab('eq','出力別の補正量');
+    select.onchange=draw;
+    tabs[0]?.click();
+}
 let responseHash='',responseRequest=0;
 async function renderActiveResponse(live){
     const panel=$('hat-active-response');
@@ -165,9 +283,12 @@ async function renderActiveResponse(live){
         };
         panel.replaceChildren();
         const cabin=data.cabin?.configuration_hash===hash;
-        if(cabin)add(panel,data.cabin,false);
-        const holder=cabin?node('details'):panel;
-        if(cabin){holder.append(node('summary','出力別の電気応答を見る'));panel.append(holder);}
+        const chart=cabin?data.cabin:null;
+        const eq=data.correction?.length?data.correction:chart?.correction;
+        if(chart?.groups||eq?.length)correctionView(panel,chart,eq,data.correction?.length?data.frequency_hz:chart.frequency_hz);
+        if(cabin&&!chart.groups)add(panel,data.cabin,false);
+        const holder=cabin||eq?.length?node('details'):panel;
+        if(holder!==panel){holder.append(node('summary','出力別の電気応答を見る'));panel.append(holder);}
         add(holder,{frequency_hz:data.frequency_hz,series:data.paths.map(p=>({label:'IN '+p.input+' → OUT '+p.output,db:p.db})),
             note:'稼働中のDSP設定から計算した電気応答。保護・帯域分割を含み、主音量とリミッターの動作は含みません。'},true);
     }catch(e){
@@ -3013,6 +3134,20 @@ function showJoint(box,s){
         const c=s.confirmation;
         if(Number.isFinite(c?.sum_spread_after_db))box.append(node('p','確認用収録の合成予測 · 音量差を除いた凹凸 '+
             c.sum_spread_before_db.toFixed(3)+' → '+c.sum_spread_after_db.toFixed(3)+' dB'));
+    }
+    if(j.continuous){
+        const c=s.confirmation;
+        box.append(node('p','連続探索 · 実際の係数と整数遅延で '+j.continuous.tested+' 案を確認'));
+        if(Number.isFinite(c?.weighted_after_db)){
+            box.append(node('p','確認用収録 · 帯域別の凹凸 '+c.weighted_before_db.toFixed(3)+' → '+c.weighted_after_db.toFixed(3)+' dB'),
+                node('p','目標より低い点の分類（平均レベル差を除外） · 干渉の可能性 '+c.dips.opposed+' 点 · 同方向 '+c.dips.aligned+' 点 · 判定保留 '+c.dips.unknown+' 点'));
+        }
+        if(j.impulse){
+            const e=j.impulse;
+            box.append(node('p','電気インパルス · ピークの '+e.window_ms+' ms前までと '+e.late_ms+' ms後以降のエネルギー比'),
+                dataTable(['出力順','先行 dB','後続 dB'],e.before_db[0].map((_,i)=>[String(i+1),
+                    ...[0,1].map(k=>e.before_db[k][i].toFixed(3)+' → '+e.after_db[k][i].toFixed(3))])));
+        }
     }
     if(j.stereo_search){
         const stats=j.stereo_search;

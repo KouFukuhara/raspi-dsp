@@ -119,7 +119,9 @@ class StereoRefinement(unittest.TestCase):
         request=dict(reference={'joint_hash':model.fingerprint(self.params)},target=cfg['target_points'],
                      quality='quick',spatial='mock',id='mock')
         low=(F>68)&(F<135)
-        data=dict(lmask=low)
+        data=dict(lmask=low,mask=self.mask,masks=np.array([self.mask]*3),
+                  relative=np.ones((2,2,len(F))),transfer=np.ones((len(self.rows),2,len(F))),
+                  e=np.ones((len(self.rows),len(F))),ref=np.zeros((3,2,len(F))))
         h=np.ones((len(self.rows),len(F)),complex)
         def metric(v):
             return np.full(5,v),np.full(7,v),np.zeros((3,low.sum()))
@@ -131,6 +133,7 @@ class StereoRefinement(unittest.TestCase):
              patch.object(spatial,'catalog'),patch.object(spatial,'response',return_value=h), \
              patch.object(slot.slot_transfer,'compile_profile',return_value=({},{})) as compile_path, \
              patch.object(spatial,'metrics',side_effect=[metric(1),metric(.9)]*2), \
+             patch.object(slot.rq,'impulse_check',return_value={'passed':True}), \
              patch.object(stereo,'shape',side_effect=[np.array(x) for x in [(2,4),(1,3),(2,4),(1,5)]]):
             result,summary=slot.design(cfg,request,data,lambda label:None)
         self.assertIsNone(result)
