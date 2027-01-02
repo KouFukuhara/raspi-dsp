@@ -13,6 +13,29 @@ class ResponseTests(unittest.TestCase):
     def setUp(self):
         self.p=joint.settings(model.load())['response_quality']
 
+    def test_complete_path_includes_tone_and_only_routed_eq(self):
+        cfg=model.load()
+        rows=[dict(id='L',route=[1,0]),dict(id='R',route=[0,1])]
+        base=dict(shelves=[[.5,0,0,0,0]],input_eq=dict(left=dict(fir=[.75])),
+                  outputs={'L':{},'R':dict(fir=[.9])})
+        check=joint.check_path_cuts(base,base,rows,cfg)
+        self.assertFalse(check['exceeded'])
+        self.assertAlmostEqual(check['before']['L']['cut_db'],-20*np.log10(.5*.75))
+        self.assertAlmostEqual(check['before']['R']['cut_db'],-20*np.log10(.5*.9))
+        trial=deepcopy(base)
+        trial['outputs']['L']['fir']=[.99]
+        trial['outputs']['R']['fir']=[.89]
+        self.assertEqual(joint.check_path_cuts(base,trial,rows,cfg)['exceeded'],['L'])
+        trial['outputs']['L']['fir']=[1.]
+        trial['outputs']['R']['fir']=[.78]
+        self.assertEqual(joint.check_path_cuts(base,trial,rows,cfg)['exceeded'],['R'])
+
+    def test_cut_is_peak_of_sum_not_sum_of_peaks(self):
+        profile=dict(shelves=[[.8,.2,0,0,0]],outputs={'out':dict(fir=[.8,-.2])})
+        peak=joint.path_cuts(profile,[dict(id='out',route=[1,0])],48000)['out']
+        self.assertAlmostEqual(peak['cut_db'],-20*np.log10(.6))
+        self.assertAlmostEqual(peak['cut_db'],-peak['tone_db']-peak['fir_db'])
+
     def test_bands_and_constant_offset(self):
         m=np.ones(len(F),bool)
         weights=rq.weights(m,~m,self.p)

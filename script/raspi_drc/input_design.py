@@ -79,6 +79,12 @@ def filter_response(peq, fir, rate, grid=core.GRID):
     return response
 
 
+def realized_eq(peq, fir, rate, grid):
+    p=core.db(filter_response(peq,None,rate,grid))
+    h=core.db(np.fft.rfft(fir,2*(len(grid)-1))) if fir is not None else np.zeros(len(grid))
+    return p,h
+
+
 def validate_input_eq(config, input_eq, filters=None, firs=None):
     """Shared PEQ count and realized cascade cut budgets per routed branch."""
     if input_eq is None:
@@ -88,10 +94,6 @@ def validate_input_eq(config, input_eq, filters=None, firs=None):
     filters,firs=filters or {},firs or {}
     rate=config['sample_rate'];grid=np.fft.rfftfreq(65536,1/rate)
     result={}
-    def realized(peq,fir):
-        p=core.db(filter_response(peq,None,rate,grid))
-        h=core.db(np.fft.rfft(fir,65536)) if fir is not None else np.zeros(len(grid))
-        return p,h
     for side, value in input_eq.items():
         if not isinstance(value,dict) or set(value)-{'peq','fir'}:
             raise ValueError('入力EQ項目不正')
@@ -102,14 +104,14 @@ def validate_input_eq(config, input_eq, filters=None, firs=None):
             fir=advanced.validate_fir(config,virtual,fir,peq).tolist()
         if not peq and fir is None:
             continue
-        p,h=realized(peq,fir)
+        p,h=realized_eq(peq,fir,rate,grid)
         for row in output_plan(config):
             if not row['route'][SIDES.index(side)]:continue
             output_peq=filters.get(row['id'],[])
             output_fir=firs.get(row['id'])
             if len(peq)+len(output_peq)>config['peq']['max_filters']:
                 raise ValueError('入力・出力PEQ合計本数が上限を超えています')
-            op,oh=realized(output_peq,output_fir)
+            op,oh=realized_eq(output_peq,output_fir,rate,grid)
             options=config['hat_workflow']['advanced']
             cascade=options.get('combined_fir_cut_db',options['fir_max_cut_db'])
             if cascade!=options['fir_max_cut_db'] and not (options['fir_max_cut_db']==3 and 3<=cascade<=4):

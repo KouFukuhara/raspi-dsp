@@ -327,6 +327,10 @@ def design(cfg,request,data,stage):
     training=evaluate(0)
     require(training['reason'] is None, '再生成後に改善条件が不一致')
     confirmation = evaluate(1)
+    cuts=joint_refinement.check_path_cuts(profile,result,rows,design_cfg)
+    summary['path_cuts']=cuts
+    if cuts['exceeded']:
+        confirmation['reason']=confirmation['reason'] or '音色調整を含む合算減衰が上限を超えて増加'
     if 'joint' in summary:
         confirmation['repeat_issue']=rq.agreement(training,confirmation,params['response_quality'])
         confirmation['reason']=confirmation['reason'] or confirmation['repeat_issue']

@@ -69,7 +69,7 @@ class RefinementTest(unittest.TestCase):
         data={'lmask':(r.F>=68)&(r.F<=135)}
         def metrics(score):
             return (np.full(5,score),np.ones(7),np.zeros((3,data['lmask'].sum())))
-        with patch.object(r,'baseline',return_value=({},profile,[dict(id='x')],95)), \
+        with patch.object(r,'baseline',return_value=({},profile,[dict(id='x',route=[1,0])],95)), \
                 patch.object(r,'search',return_value=(winner,dict(limits=self.limits))) as search, \
                 patch.object(spatial,'response',return_value=h),patch.object(spatial,'catalog'), \
                 patch.object(r.slot_transfer,'compile_profile',return_value=({},{})), \

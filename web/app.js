@@ -126,7 +126,7 @@ function playbackSvg(chart, electrical=false){
     text(715,bottom+66,'周波数（Hz）',18,'middle');
     const paths=[];
     rows.forEach((row,i)=>{
-        const style=!electrical&&row.label==='目標カーブ'?2:i;
+        const style=!electrical&&['目標カーブ','ターゲットカーブ'].includes(row.label)?2:i;
         const col=colors[style%colors.length],dash=electrical?(i%2?'10 5':'none'):['none','none','10 6','6 5'][style];
         const a=50+330*(i%4),b=104+38*Math.floor(i/4);
         line('M'+a+' '+b+'h46',col,4,dash);text(a+58,b+7,row.label,20);
@@ -160,6 +160,39 @@ function addCorrectionPlot(panel,rows,frequency,add){
     details.ontoggle=()=>{if(details.open&&!plot.firstChild)draw();};
     panel.append(details);
 }
+// Match the logarithmic interpolation and constant endpoints of core.target.
+function playbackTarget(points,grid){
+    if(!Array.isArray(points)||points.length<2||!points.every((p,i)=>
+        Array.isArray(p)&&Number.isFinite(p[0])&&p[0]>0&&Number.isFinite(p[1])&&(!i||p[0]>points[i-1][0])))return null;
+    return grid.map(hz=>{
+        const i=points.findIndex(p=>p[0]>=hz);
+        if(i<0)return points[points.length-1][1];
+        if(!i)return points[0][1];
+        const [a,x]=points[i-1],[b,y]=points[i];
+        return x+(y-x)*Math.log(hz/a)/Math.log(b/a);
+    });
+}
+let playbackReportSource=null;
+async function playbackOverlay(chart,hash){
+    const isTarget=row=>['目標カーブ','ターゲットカーブ'].includes(row.label);
+    const series=chart.series.filter(row=>!isTarget(row)).slice(0,2);
+    let target=chart.series.find(isTarget)?.db;
+    let note=chart.note||'';
+    if(!target){
+        const source=playbackReportSource;
+        const report=source?.hash===hash?(await source.promise.catch(()=>null))?.report:null;
+        const points=report?.configuration_hash===hash?report.target_points:null;
+        target=playbackTarget(points,chart.frequency_hz);
+        if(!target){
+            const cfg=hatConfig||await api('/api/settings').catch(()=>null);
+            target=playbackTarget(cfg?.target_points,chart.frequency_hz);
+            if(target)note+=' 破線は設定のターゲットです。';
+        }
+    }
+    if(target?.length===chart.frequency_hz.length)series.push({label:'ターゲットカーブ',db:target});
+    if(chart.groups)note+=' 0 dBは補正前の500 Hz〜2 kHzの有効点の中央値（第1反復）です。';
+    return {...chart,series,note};
+}
 let responseHash='',responseRequest=0;
 async function renderActiveResponse(live){
     const panel=$('hat-active-response');
@@ -186,8 +219,9 @@ async function renderActiveResponse(live){
         const chart=cabin?data.cabin:null;
         const eq=data.correction?.length?data.correction:chart?.correction;
         if(chart?.series?.length){
-            const series=chart.series.filter(row=>row.label!=='目標カーブ').slice(0,2);
-            if(series.length)add(panel,{...chart,series},false);
+            const overlay=await playbackOverlay(chart,hash);
+            if(request!==responseRequest)return;
+            if(overlay.series.length)add(panel,overlay,false);
         }
         if(eq?.length)addCorrectionPlot(panel,eq,data.correction?.length?data.frequency_hz:chart.frequency_hz,add);
         const holder=cabin||eq?.length?node('details'):panel;
@@ -214,10 +248,12 @@ async function renderPlaybackReport(live){
     const request=++playbackRequest;
     panel.replaceChildren();
     panel.hidden=!key;
+    playbackReportSource=null;
     if(!key)return;
     panel.append(node('small','適用中の設定を照合しています…'));
     try{
-        const {report,manifest}=await api('/api/hat/report?id='+encodeURIComponent(id),undefined,12000);
+        playbackReportSource={hash,promise:api('/api/hat/report?id='+encodeURIComponent(id),undefined,12000)};
+        const {report,manifest}=await playbackReportSource.promise;
         if(request!==playbackRequest)return;
         if(report?.configuration_hash!==hash||!manifest){
             panel.replaceChildren(node('small','適用中の構成に一致するレポートがありません。'));return;
@@ -3105,6 +3141,15 @@ function showRefinement(box,s){
     box.append(node('h4','基準スロット '+ref.slot+' · '+ref.name),
         node('p',s.trials+' 案を比較 · 基準クロス '+s.crossover_hz+' Hz · 補正後は予測値です。'));
     const names={delay:'サブ遅延のみ',phase:'左右FIR位相のみ',both:'位相と遅延'};
+    if(s.path_cuts){
+        const cuts=s.path_cuts,detail=node('details');
+        detail.append(node('summary','音色調整を含む最大減衰（保護・クロスを除く）'),
+            dataTable(['出力','基準 dB','候補 dB','候補 Hz','音色 dB','PEQ dB','FIR dB'],
+                Object.entries(cuts.after).map(([key,v])=>[key,cuts.before[key].cut_db.toFixed(2),
+                    v.cut_db.toFixed(2),v.hz.toFixed(1),...[-v.tone_db,-v.peq_db,-v.fir_db].map(x=>x.toFixed(2))])),
+            node('small','内訳は候補の最大減衰点での値です。減衰を正の値で示します。'));
+        box.append(detail);
+    }
     if(s.joint){
         names.joint='連携探索';
         showJoint(box,s);

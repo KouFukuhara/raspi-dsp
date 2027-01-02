@@ -3,7 +3,7 @@ from itertools import product
 import time
 
 import numpy as np
-from scipy.signal import sosfreqz
+from scipy.signal import freqz, sosfreqz
 
 from . import advanced, crossover, filters, input_design, model, optimization, spatial, stereo_refinement, response_quality as rq
 from .model import require
@@ -41,6 +41,38 @@ def cascade_cut(profile,rows):
     inputs=[response(profile['input_eq'].get(s,{})) for s in input_design.SIDES]
     return max(float(-np.min(inputs[row['route'].index(1)]+response(profile['outputs'][row['id']])))
                for row in rows)
+
+
+def path_cuts(profile,rows,rate):
+    """Evaluate the complete EQ at each frequency, excluding protection and crossover."""
+    grid=np.fft.rfftfreq(65536,1/rate)
+    tone=np.zeros_like(grid)
+    for b0,b1,b2,a1,a2 in profile.get('shelves',[]):
+        tone+=core.db(freqz([b0,b1,b2],[1,a1,a2],worN=grid,fs=rate)[1])
+
+    def eq(item):
+        return input_design.realized_eq(item.get('peq',[]),item.get('fir'),rate,grid)
+
+    inputs=[eq(profile.get('input_eq',{}).get(side,{})) for side in input_design.SIDES]
+    result={}
+    for row in rows:
+        key=row['id']
+        ip,ih=inputs[row['route'].index(1)]
+        op,oh=eq(profile['outputs'][key])
+        total=tone+ip+ih+op+oh
+        require(np.isfinite(total).all(),'経路別の合算減衰が不正です')
+        i=total.argmin()
+        result[key]=dict(cut_db=float(-total[i]),hz=float(grid[i]),tone_db=float(tone[i]),
+                         peq_db=float(ip[i]+op[i]),fir_db=float(ih[i]+oh[i]))
+    return result
+
+
+def check_path_cuts(before,after,rows,cfg):
+    # Preserve existing voicing, but don't use it to deepen an already large cut.
+    limit=cfg['hat_workflow']['advanced']['fir_max_total_cut_db']
+    a,b=[path_cuts(profile,rows,cfg['sample_rate']) for profile in (before,after)]
+    exceeded=[key for key in a if b[key]['cut_db']>max(limit,a[key]['cut_db'])+1e-5]
+    return dict(before=a,after=b,limit_db=limit,exceeded=exceeded)
 
 
 def settings(cfg):
